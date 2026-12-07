@@ -1,0 +1,1084 @@
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, stream};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    future::Future,
+    io,
+    pin::Pin,
+};
+
+#[derive(Clone, Debug)]
+pub enum StreamMode {
+    AnthropicToOpenAi { model: String, include_usage: bool },
+    OpenAiToAnthropic { model: String },
+    AnthropicPassthrough { model: String },
+}
+
+pub fn relay<S>(
+    upstream: S,
+    mode: StreamMode,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    let state = RelayState {
+        upstream: Box::pin(upstream),
+        translator: SseTranslator::new(mode),
+        ended: false,
+    };
+    stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(output) = state.translator.outputs.pop_front() {
+                return Some((Ok(Bytes::from(output)), state));
+            }
+            if state.ended {
+                return None;
+            }
+            match state.upstream.next().await {
+                Some(Ok(chunk)) => state.translator.push(&chunk),
+                Some(Err(error)) => {
+                    state.ended = true;
+                    return Some((Err(io::Error::other(error)), state));
+                }
+                None => {
+                    state.translator.finish();
+                    state.ended = true;
+                }
+            }
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub input_tokens_reported: bool,
+    pub output_tokens_reported: bool,
+}
+
+pub fn track_usage<S, F, Fut>(
+    upstream: S,
+    on_usage: F,
+) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    F: FnOnce(TokenUsage) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let state = UsageRelayState {
+        upstream: Box::pin(upstream),
+        parser: UsageParser::default(),
+        on_usage: Some(Box::new(move |usage| Box::pin(on_usage(usage)))),
+        ended: false,
+    };
+    stream::unfold(state, |mut state| async move {
+        if state.ended {
+            return None;
+        }
+        match state.upstream.next().await {
+            Some(Ok(chunk)) => {
+                state.parser.push(&chunk);
+                Some((Ok(chunk), state))
+            }
+            Some(Err(error)) => {
+                finish_usage(&mut state.parser, &mut state.on_usage).await;
+                state.ended = true;
+                Some((Err(error), state))
+            }
+            None => {
+                finish_usage(&mut state.parser, &mut state.on_usage).await;
+                None
+            }
+        }
+    })
+}
+
+type UsageCallback = Box<dyn FnOnce(TokenUsage) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+struct UsageRelayState<S> {
+    upstream: Pin<Box<S>>,
+    parser: UsageParser,
+    on_usage: Option<UsageCallback>,
+    ended: bool,
+}
+
+async fn finish_usage(parser: &mut UsageParser, callback: &mut Option<UsageCallback>) {
+    parser.finish();
+    if let Some((usage, callback)) = take_usage(parser, callback) {
+        callback(usage).await;
+    }
+}
+
+fn take_usage(
+    parser: &mut UsageParser,
+    callback: &mut Option<UsageCallback>,
+) -> Option<(TokenUsage, UsageCallback)> {
+    parser.finish();
+    parser.usage().zip(callback.take())
+}
+
+impl<S> Drop for UsageRelayState<S> {
+    fn drop(&mut self) {
+        let Some((usage, callback)) = take_usage(&mut self.parser, &mut self.on_usage) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(callback(usage));
+    }
+}
+
+#[derive(Default)]
+struct UsageParser {
+    input: Vec<u8>,
+    usage: TokenUsage,
+    has_input: bool,
+    has_output: bool,
+}
+
+impl UsageParser {
+    fn push(&mut self, bytes: &[u8]) {
+        self.input.extend_from_slice(bytes);
+        while let Some((position, length)) = find_frame_end(&self.input) {
+            let frame = self.input.drain(..position).collect::<Vec<_>>();
+            self.input.drain(..length);
+            self.process_frame(&frame);
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.input.is_empty() {
+            let frame = std::mem::take(&mut self.input);
+            self.process_frame(&frame);
+        }
+    }
+
+    fn usage(&self) -> Option<TokenUsage> {
+        (self.has_input || self.has_output).then_some(self.usage)
+    }
+
+    fn process_frame(&mut self, raw: &[u8]) {
+        let Some(frame) = parse_frame(raw) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
+            return;
+        };
+        let event = event_name(&frame, &value);
+        if event == "message_start" || event == "message_delta" {
+            let usage = if event == "message_start" {
+                value.pointer("/message/usage")
+            } else {
+                value.get("usage")
+            };
+            self.observe(
+                usage.and_then(|usage| usage.get("input_tokens").and_then(Value::as_u64)),
+                usage.and_then(|usage| usage.get("output_tokens").and_then(Value::as_u64)),
+            );
+        } else if let Some(usage) = value.get("usage") {
+            self.observe(
+                usage
+                    .get("prompt_tokens")
+                    .or_else(|| usage.get("input_tokens"))
+                    .and_then(Value::as_u64),
+                usage
+                    .get("completion_tokens")
+                    .or_else(|| usage.get("output_tokens"))
+                    .and_then(Value::as_u64),
+            );
+        }
+    }
+
+    fn observe(&mut self, input_tokens: Option<u64>, output_tokens: Option<u64>) {
+        if let Some(input_tokens) = input_tokens {
+            self.usage.input_tokens = input_tokens;
+            self.usage.input_tokens_reported = true;
+            self.has_input = true;
+        }
+        if let Some(output_tokens) = output_tokens {
+            self.usage.output_tokens = output_tokens;
+            self.usage.output_tokens_reported = true;
+            self.has_output = true;
+        }
+    }
+}
+
+struct RelayState<S> {
+    upstream: Pin<Box<S>>,
+    translator: SseTranslator,
+    ended: bool,
+}
+
+struct SseTranslator {
+    mode: Translator,
+    input: Vec<u8>,
+    outputs: VecDeque<Vec<u8>>,
+}
+
+enum Translator {
+    AnthropicToOpenAi(AnthropicToOpenAi),
+    OpenAiToAnthropic(OpenAiToAnthropic),
+    AnthropicPassthrough { model: String },
+}
+
+impl SseTranslator {
+    fn new(mode: StreamMode) -> Self {
+        let mode = match mode {
+            StreamMode::AnthropicToOpenAi {
+                model,
+                include_usage,
+            } => Translator::AnthropicToOpenAi(AnthropicToOpenAi::new(model, include_usage)),
+            StreamMode::OpenAiToAnthropic { model } => {
+                Translator::OpenAiToAnthropic(OpenAiToAnthropic::new(model))
+            }
+            StreamMode::AnthropicPassthrough { model } => {
+                Translator::AnthropicPassthrough { model }
+            }
+        };
+        Self {
+            mode,
+            input: Vec::new(),
+            outputs: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.input.extend_from_slice(bytes);
+        while let Some((position, length)) = find_frame_end(&self.input) {
+            let frame = self.input.drain(..position).collect::<Vec<_>>();
+            self.input.drain(..length);
+            self.process_frame(&frame);
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.input.is_empty() {
+            let frame = std::mem::take(&mut self.input);
+            self.process_frame(&frame);
+        }
+        let output = match &mut self.mode {
+            Translator::AnthropicToOpenAi(translator) => translator.finish(),
+            Translator::OpenAiToAnthropic(translator) => translator.finish(),
+            Translator::AnthropicPassthrough { .. } => Vec::new(),
+        };
+        self.outputs
+            .extend(output.into_iter().map(String::into_bytes));
+    }
+
+    fn process_frame(&mut self, raw: &[u8]) {
+        let Some(frame) = parse_frame(raw) else {
+            return;
+        };
+        let output = match &mut self.mode {
+            Translator::AnthropicToOpenAi(translator) => translator.process(&frame),
+            Translator::OpenAiToAnthropic(translator) => translator.process(&frame),
+            Translator::AnthropicPassthrough { model } => {
+                if frame.data.trim() == "[DONE]" {
+                    vec!["data: [DONE]\n\n".to_owned()]
+                } else if let Ok(mut value) = serde_json::from_str::<Value>(&frame.data) {
+                    let event = frame
+                        .event
+                        .clone()
+                        .or_else(|| value.get("type").and_then(Value::as_str).map(str::to_owned))
+                        .unwrap_or_else(|| "message".to_owned());
+                    if event == "message_start" {
+                        value["message"]["model"] = json!(model);
+                    }
+                    vec![format_anthropic(&event, &value)]
+                } else {
+                    vec![format!("data: {}\n\n", frame.data)]
+                }
+            }
+        };
+        self.outputs
+            .extend(output.into_iter().map(String::into_bytes));
+    }
+}
+
+fn find_frame_end(input: &[u8]) -> Option<(usize, usize)> {
+    let lf = input
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|p| (p, 2));
+    let crlf = input
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|p| (p, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(found), None) | (None, Some(found)) => Some(found),
+        (None, None) => None,
+    }
+}
+
+struct SseFrame {
+    event: Option<String>,
+    data: String,
+}
+
+fn parse_frame(raw: &[u8]) -> Option<SseFrame> {
+    let text = String::from_utf8_lossy(raw);
+    let mut event = None;
+    let mut data = Vec::new();
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("event:") {
+            event = Some(value.strip_prefix(' ').unwrap_or(value).to_owned());
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
+        }
+    }
+    if data.is_empty() {
+        None
+    } else {
+        Some(SseFrame {
+            event,
+            data: data.join("\n"),
+        })
+    }
+}
+
+fn event_name(frame: &SseFrame, value: &Value) -> String {
+    frame
+        .event
+        .clone()
+        .or_else(|| value.get("type").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn format_openai(value: &Value) -> String {
+    format!("data: {}\n\n", value)
+}
+
+fn format_anthropic(event: &str, value: &Value) -> String {
+    format!("event: {event}\ndata: {value}\n\n")
+}
+
+fn openai_stop_reason(reason: &str) -> &'static str {
+    match reason {
+        "length" => "max_tokens",
+        "tool_calls" | "function_call" => "tool_use",
+        _ => "end_turn",
+    }
+}
+
+fn anthropic_stop_reason(reason: &str) -> &'static str {
+    match reason {
+        "max_tokens" => "length",
+        "tool_use" => "tool_calls",
+        _ => "stop",
+    }
+}
+
+struct AnthropicToOpenAi {
+    model: String,
+    include_usage: bool,
+    id: String,
+    created: i64,
+    started: bool,
+    finished: bool,
+    done_sent: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+    tool_indices: BTreeMap<u64, usize>,
+    next_tool_index: usize,
+}
+
+impl AnthropicToOpenAi {
+    fn new(model: String, include_usage: bool) -> Self {
+        Self {
+            model,
+            include_usage,
+            id: "chatcmpl-d-router".to_owned(),
+            created: chrono::Utc::now().timestamp(),
+            started: false,
+            finished: false,
+            done_sent: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            tool_indices: BTreeMap::new(),
+            next_tool_index: 0,
+        }
+    }
+
+    fn ensure_started(&mut self, value: &Value) -> Vec<String> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        if let Some(id) = value.pointer("/message/id").and_then(Value::as_str) {
+            self.id = id.to_owned();
+        }
+        self.input_tokens = value
+            .pointer("/message/usage/input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        vec![format_openai(&json!({
+            "id": self.id,
+            "object":"chat.completion.chunk",
+            "created":self.created,
+            "model":self.model,
+            "choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":Value::Null}]
+        }))]
+    }
+
+    fn chunk(&self, delta: Value) -> String {
+        format_openai(&json!({
+            "id":self.id,
+            "object":"chat.completion.chunk",
+            "created":self.created,
+            "model":self.model,
+            "choices":[{"index":0,"delta":delta,"finish_reason":Value::Null}]
+        }))
+    }
+
+    fn process(&mut self, frame: &SseFrame) -> Vec<String> {
+        if frame.data.trim() == "[DONE]" {
+            return self.finish();
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
+            return Vec::new();
+        };
+        let event = event_name(frame, &value);
+        if event == "error" {
+            return vec![format!(
+                "data: {}\n\n",
+                json!({"error":value.get("error").cloned().unwrap_or(value)})
+            )];
+        }
+        let mut output = self.ensure_started(&value);
+        match event.as_str() {
+            "content_block_delta" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let delta = value.get("delta").unwrap_or(&Value::Null);
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            output.push(self.chunk(json!({"content":text})));
+                        }
+                    }
+                    "input_json_delta" => {
+                        let tool_index = *self.tool_indices.entry(index).or_insert_with(|| {
+                            let current = self.next_tool_index;
+                            self.next_tool_index += 1;
+                            current
+                        });
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
+                            && !partial.is_empty()
+                        {
+                            output.push(self.chunk(json!({"tool_calls":[{
+                                "index":tool_index,
+                                "function":{"arguments":partial}
+                            }]})));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_start" => {
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let block = value.get("content_block").unwrap_or(&Value::Null);
+                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            output.push(self.chunk(json!({"content":text})));
+                        }
+                    }
+                    "tool_use" => {
+                        let tool_index = *self.tool_indices.entry(index).or_insert_with(|| {
+                            let current = self.next_tool_index;
+                            self.next_tool_index += 1;
+                            current
+                        });
+                        let arguments = block
+                            .get("input")
+                            .filter(|input| {
+                                !input.as_object().is_some_and(serde_json::Map::is_empty)
+                            })
+                            .map(Value::to_string)
+                            .unwrap_or_default();
+                        output.push(self.chunk(json!({"tool_calls":[{
+                            "index":tool_index,
+                            "id":block.get("id").and_then(Value::as_str).unwrap_or("tool_call"),
+                            "type":"function",
+                            "function":{
+                                "name":block.get("name").and_then(Value::as_str).unwrap_or("tool"),
+                                "arguments":arguments
+                            }
+                        }]})));
+                    }
+                    _ => {}
+                }
+            }
+            "message_start" => {
+                self.input_tokens = value
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.input_tokens);
+            }
+            "message_delta" => {
+                self.output_tokens = value
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.output_tokens);
+                let reason = value
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                    .map(anthropic_stop_reason)
+                    .unwrap_or("stop");
+                output.extend(self.finish_with_reason(reason));
+            }
+            "message_stop" => {
+                output.extend(self.finish());
+            }
+            _ => {}
+        }
+        output
+    }
+
+    fn finish_with_reason(&mut self, reason: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut output = Vec::new();
+        output.push(format_openai(&json!({
+            "id":self.id,
+            "object":"chat.completion.chunk",
+            "created":self.created,
+            "model":self.model,
+            "choices":[{"index":0,"delta":{},"finish_reason":reason}]
+        })));
+        if self.include_usage {
+            output.push(format_openai(&json!({
+                "id":self.id,
+                "object":"chat.completion.chunk",
+                "created":self.created,
+                "model":self.model,
+                "choices":[],
+                "usage":{
+                    "prompt_tokens":self.input_tokens,
+                    "completion_tokens":self.output_tokens,
+                    "total_tokens":self.input_tokens + self.output_tokens
+                }
+            })));
+        }
+        output
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        if self.done_sent || !self.started {
+            return Vec::new();
+        }
+        let mut output = Vec::new();
+        if !self.finished {
+            output.extend(self.finish_with_reason("stop"));
+        }
+        output.push("data: [DONE]\n\n".to_owned());
+        self.done_sent = true;
+        output
+    }
+}
+
+struct ToolBlock {
+    block_index: usize,
+    id: String,
+    name: String,
+    started: bool,
+}
+
+struct OpenAiToAnthropic {
+    model: String,
+    id: String,
+    started: bool,
+    finished: bool,
+    next_block_index: usize,
+    text_block: Option<usize>,
+    open_blocks: BTreeSet<usize>,
+    tools: BTreeMap<u64, ToolBlock>,
+    input_tokens: u64,
+    output_tokens: u64,
+    finish_reason: Option<String>,
+}
+
+impl OpenAiToAnthropic {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            id: "msg_d_router".to_owned(),
+            started: false,
+            finished: false,
+            next_block_index: 0,
+            text_block: None,
+            open_blocks: BTreeSet::new(),
+            tools: BTreeMap::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            finish_reason: None,
+        }
+    }
+
+    fn ensure_started(&mut self, value: &Value) -> Vec<String> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        if let Some(id) = value.get("id").and_then(Value::as_str) {
+            self.id = id.to_owned();
+        }
+        self.input_tokens = value
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        vec![format_anthropic(
+            "message_start",
+            &json!({"type":"message_start","message":{
+                "id":self.id,"type":"message","role":"assistant","model":self.model,
+                "content":[],"stop_reason":Value::Null,"stop_sequence":Value::Null,
+                "usage":{"input_tokens":self.input_tokens,"output_tokens":0}
+            }}),
+        )]
+    }
+
+    fn process(&mut self, frame: &SseFrame) -> Vec<String> {
+        if frame.data.trim() == "[DONE]" {
+            return self.finish();
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
+            return Vec::new();
+        };
+        if let Some(error) = value.get("error") {
+            return vec![format_anthropic(
+                "error",
+                &json!({"type":"error","error":error}),
+            )];
+        }
+        let mut output = self.ensure_started(&value);
+        self.input_tokens = value
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.input_tokens);
+        self.output_tokens = value
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.output_tokens);
+        let Some(choice) = value.pointer("/choices/0") else {
+            return output;
+        };
+        let delta = choice.get("delta").unwrap_or(&Value::Null);
+        if let Some(text) = delta.get("content").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            let index = *self.text_block.get_or_insert_with(|| {
+                let index = self.next_block_index;
+                self.next_block_index += 1;
+                self.open_blocks.insert(index);
+                output.push(format_anthropic(
+                    "content_block_start",
+                    &json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}),
+                ));
+                index
+            });
+            output.push(format_anthropic(
+                "content_block_delta",
+                &json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}),
+            ));
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for (position, call) in tool_calls.iter().enumerate() {
+                let source_index = call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(position as u64);
+                let entry = self.tools.entry(source_index).or_insert_with(|| {
+                    let index = self.next_block_index;
+                    self.next_block_index += 1;
+                    ToolBlock {
+                        block_index: index,
+                        id: String::new(),
+                        name: String::new(),
+                        started: false,
+                    }
+                });
+                if let Some(id) = call.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    entry.id = id.to_owned();
+                }
+                if let Some(name) = call.pointer("/function/name").and_then(Value::as_str)
+                    && !name.is_empty()
+                {
+                    entry.name.push_str(name);
+                }
+                if !entry.started && (!entry.id.is_empty() || !entry.name.is_empty()) {
+                    entry.started = true;
+                    let id = if entry.id.is_empty() {
+                        "tool_call"
+                    } else {
+                        entry.id.as_str()
+                    };
+                    let name = if entry.name.is_empty() {
+                        "tool"
+                    } else {
+                        entry.name.as_str()
+                    };
+                    self.open_blocks.insert(entry.block_index);
+                    output.push(format_anthropic(
+                        "content_block_start",
+                        &json!({"type":"content_block_start","index":entry.block_index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}),
+                    ));
+                }
+                if let Some(arguments) = call
+                    .pointer("/function/arguments")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    && entry.started
+                {
+                    output.push(format_anthropic(
+                        "content_block_delta",
+                        &json!({"type":"content_block_delta","index":entry.block_index,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+                    ));
+                }
+            }
+        }
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(reason.to_owned());
+        }
+        output
+    }
+
+    fn finish_with_reason(&mut self, reason: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let mut output = Vec::new();
+        for index in std::mem::take(&mut self.open_blocks) {
+            output.push(format_anthropic(
+                "content_block_stop",
+                &json!({"type":"content_block_stop","index":index}),
+            ));
+        }
+        output.push(format_anthropic(
+            "message_delta",
+            &json!({"type":"message_delta","delta":{
+                "stop_reason":openai_stop_reason(reason),"stop_sequence":Value::Null
+            },"usage":{"output_tokens":self.output_tokens}}),
+        ));
+        output.push(format_anthropic(
+            "message_stop",
+            &json!({"type":"message_stop"}),
+        ));
+        output
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        if !self.started {
+            return Vec::new();
+        }
+        let mut output = self.ensure_started(&Value::Null);
+        let reason = self
+            .finish_reason
+            .clone()
+            .unwrap_or_else(|| "stop".to_owned());
+        output.extend(self.finish_with_reason(&reason));
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain(translator: &mut SseTranslator, chunks: &[&[u8]]) -> String {
+        for chunk in chunks {
+            translator.push(chunk);
+        }
+        translator.finish();
+        let mut output = String::new();
+        while let Some(bytes) = translator.outputs.pop_front() {
+            output.push_str(&String::from_utf8(bytes).unwrap());
+        }
+        output
+    }
+
+    fn events(output: &str) -> Vec<(String, Value)> {
+        output
+            .split("\n\n")
+            .filter_map(|frame| {
+                let mut event = String::new();
+                let mut data = String::new();
+                for line in frame.lines() {
+                    if let Some(value) = line.strip_prefix("event: ") {
+                        event = value.to_owned();
+                    } else if let Some(value) = line.strip_prefix("data: ") {
+                        data = value.to_owned();
+                    }
+                }
+                if data.is_empty() || data == "[DONE]" {
+                    None
+                } else {
+                    Some((event, serde_json::from_str(&data).unwrap()))
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_stream_becomes_openai_text_and_tool_chunks() {
+        let mut translator = SseTranslator::new(StreamMode::AnthropicToOpenAi {
+            model: "public-model".to_owned(),
+            include_usage: true,
+        });
+        let input = [
+            ("message_start", json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":5}}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}})),
+            ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"x\"}"}})),
+            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}})),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]
+        .iter()
+        .map(|(event, value)| format!("event: {event}\ndata: {value}\n\n"))
+        .collect::<String>();
+        let output = drain(&mut translator, &[input.as_bytes()]);
+        assert!(output.contains("data: [DONE]"));
+        assert_eq!(output.matches("data: [DONE]").count(), 1);
+        let chunks = output
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["choices"][0]["delta"]["content"] == "hello")
+        );
+        assert!(chunks.iter().any(
+            |chunk| chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                == "{\"q\":\"x\"}"
+        ));
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls")
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["usage"]["total_tokens"] == 8)
+        );
+    }
+
+    #[test]
+    fn openai_stream_becomes_anthropic_events_with_tool_arguments() {
+        let mut translator = SseTranslator::new(StreamMode::OpenAiToAnthropic {
+            model: "alias".to_owned(),
+        });
+        let input = [
+            json!({"id":"chatcmpl-1","model":"upstream","choices":[{"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"x\"}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":9,"total_tokens":14}}),
+        ]
+        .iter()
+        .map(|value| format!("data: {value}\n\n"))
+        .collect::<String>();
+        let input = format!("{input}data: [DONE]\n\n");
+        let output = drain(&mut translator, &[input.as_bytes()]);
+        let events = events(&output);
+        assert_eq!(events[0].0, "message_start");
+        assert_eq!(events[0].1["message"]["model"], "alias");
+        assert!(
+            events.iter().any(
+                |(name, value)| name == "content_block_delta" && value["delta"]["text"] == "Hi"
+            )
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(name, value)| name == "content_block_start"
+                    && value["content_block"]["name"] == "lookup")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(name, value)| name == "content_block_delta"
+                    && value["delta"]["partial_json"] == "{\"q\":")
+        );
+        assert!(
+            events.iter().any(|(name, value)| name == "message_delta"
+                && value["delta"]["stop_reason"] == "tool_use")
+        );
+        assert!(
+            events.iter().any(
+                |(name, value)| name == "message_delta" && value["usage"]["output_tokens"] == 9
+            )
+        );
+        assert_eq!(events.last().unwrap().0, "message_stop");
+    }
+
+    #[test]
+    fn parser_handles_crlf_and_splits_inside_a_utf8_character() {
+        let mut translator = SseTranslator::new(StreamMode::AnthropicToOpenAi {
+            model: "alias".to_owned(),
+            include_usage: false,
+        });
+        let input = "event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"café\"}}\r\n\r\n";
+        let bytes = input.as_bytes();
+        let split = bytes.iter().position(|byte| *byte == 0xc3).unwrap() + 1;
+        let output = drain(&mut translator, &[&bytes[..split], &bytes[split..]]);
+        assert!(output.contains("café"));
+        assert!(output.contains("chat.completion.chunk"));
+    }
+
+    #[test]
+    fn anthropic_passthrough_rewrites_public_model_name() {
+        let mut translator = SseTranslator::new(StreamMode::AnthropicPassthrough {
+            model: "public".to_owned(),
+        });
+        let input = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"vendor-model\"}}\n\n";
+        let output = drain(&mut translator, &[input]);
+        let parsed = events(&output);
+        assert_eq!(parsed[0].1["message"]["model"], "public");
+    }
+
+    #[tokio::test]
+    async fn tracks_openai_compatible_usage_from_mock_stream_without_changing_bytes() {
+        let input = b"data: {\"choices\":[{\"delta\":{\"content\":\"message-content-canary\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\ndata: [DONE]\n\n";
+        let chunks = input
+            .chunks(17)
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let tracked = track_usage(stream::iter(chunks), move |usage| async move {
+            sender.send(usage).unwrap();
+        });
+        futures_util::pin_mut!(tracked);
+        let mut forwarded = Vec::new();
+        while let Some(chunk) = tracked.next().await {
+            forwarded.extend_from_slice(&chunk.unwrap());
+        }
+
+        assert_eq!(forwarded, input);
+        assert_eq!(
+            receiver.await.unwrap(),
+            TokenUsage {
+                input_tokens: 11,
+                output_tokens: 7,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tracks_anthropic_message_usage_from_mock_stream() {
+        let input = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":13,\"cache_read_input_tokens\":99}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"message-content-canary\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let chunks = input
+            .chunks(19)
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let tracked = track_usage(stream::iter(chunks), move |usage| async move {
+            sender.send(usage).unwrap();
+        });
+        futures_util::pin_mut!(tracked);
+        let mut forwarded = Vec::new();
+        while let Some(chunk) = tracked.next().await {
+            forwarded.extend_from_slice(&chunk.unwrap());
+        }
+
+        assert_eq!(forwarded, input);
+        assert_eq!(
+            receiver.await.unwrap(),
+            TokenUsage {
+                input_tokens: 13,
+                output_tokens: 9,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_report_tokens_when_mock_stream_omits_usage() {
+        let input = b"data: {\"choices\":[{\"delta\":{\"content\":\"message-content-canary\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let chunks = input
+            .chunks(21)
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let tracked = track_usage(stream::iter(chunks), move |usage| async move {
+            sender.send(usage).unwrap();
+        });
+        futures_util::pin_mut!(tracked);
+        while let Some(chunk) = tracked.next().await {
+            chunk.unwrap();
+        }
+
+        assert!(receiver.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn marks_partial_usage_without_inventing_the_missing_counter() {
+        let input = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11}}\n\ndata: [DONE]\n\n";
+        let chunks = input
+            .chunks(19)
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let tracked = track_usage(stream::iter(chunks), move |usage| async move {
+            sender.send(usage).unwrap();
+        });
+        futures_util::pin_mut!(tracked);
+        while let Some(chunk) = tracked.next().await {
+            chunk.unwrap();
+        }
+
+        let usage = receiver.await.unwrap();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 0);
+        assert!(usage.input_tokens_reported);
+        assert!(!usage.output_tokens_reported);
+    }
+
+    #[tokio::test]
+    async fn reports_received_usage_when_stream_is_dropped_before_eof() {
+        let input = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":17}}\n\n";
+        let chunks = input
+            .chunks(input.len())
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut tracked = Box::pin(track_usage(stream::iter(chunks), move |usage| async move {
+            sender.send(usage).unwrap();
+        }));
+
+        assert!(tracked.next().await.unwrap().is_ok());
+        drop(tracked);
+
+        assert_eq!(
+            receiver.await.unwrap(),
+            TokenUsage {
+                input_tokens: 17,
+                output_tokens: 0,
+                input_tokens_reported: true,
+                output_tokens_reported: false,
+            }
+        );
+    }
+}

@@ -1,0 +1,5422 @@
+use crate::{
+    config::{
+        AccountInput, AccountSelectionInput, AccountSummary, ApiFormat, AppConfig, BudgetInput,
+        ClientApiKey, ComboInput, ComboTarget, CredentialAccount, ModelCombo, ModelMapping,
+        OAuthConfig, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput,
+        Tier,
+    },
+    oauth::{
+        CALLBACK_PATH, FLOW_TTL, PendingOAuth, build_authorization_url, parse_callback_query,
+        pkce_challenge, validate_callback_host, validate_endpoint, validate_redirect_uri,
+    },
+    quota::retry_after_delay,
+    store::{AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
+    streaming::{StreamMode, relay, track_usage},
+    tool_compaction::compact_tool_results,
+    translate::{
+        anthropic_to_openai, anthropic_to_openai_response, openai_to_anthropic_request,
+        openai_to_anthropic_response,
+    },
+    webhook::{self, AlertBatchInput, WebhookError, WebhookTargetInput},
+};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Query, RawQuery, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashSet, net::IpAddr, time::Instant};
+use uuid::Uuid;
+
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/assets/app.css", get(styles))
+        .route("/assets/app.js", get(script))
+        .route("/assets/quota-dashboard.js", get(quota_dashboard_script))
+        .route("/assets/request-log.js", get(request_log_script))
+        .route("/assets/budget-dashboard.js", get(budget_dashboard_script))
+        .route("/assets/alerts-dashboard.js", get(alerts_dashboard_script))
+        .route("/assets/model-catalog.js", get(model_catalog_script))
+        .route(
+            "/assets/latency-dashboard.js",
+            get(latency_dashboard_script),
+        )
+        .route("/assets/client-setup.js", get(client_setup_script))
+        .route(
+            "/assets/request-playground.js",
+            get(request_playground_script),
+        )
+        .route("/healthz", get(health))
+        .route("/api/overview", get(overview))
+        .route("/api/analytics", get(analytics))
+        .route("/api/latency", get(latency))
+        .route("/api/model-prices", get(list_model_prices))
+        .route(
+            "/api/model-prices/{model}",
+            axum::routing::put(put_model_price).delete(delete_model_price),
+        )
+        .route(
+            "/api/client-keys",
+            get(list_client_api_keys).post(create_client_api_key),
+        )
+        .route(
+            "/api/client-keys/settings",
+            axum::routing::put(update_client_api_key_settings),
+        )
+        .route(
+            "/api/client-keys/{id}",
+            axum::routing::put(update_client_api_key).delete(delete_client_api_key),
+        )
+        .route("/api/providers", get(list_providers).post(create_provider))
+        .route(
+            "/api/providers/{id}/accounts",
+            get(list_accounts).post(create_account),
+        )
+        .route(
+            "/api/providers/{id}/accounts/selection",
+            axum::routing::put(update_account_selection),
+        )
+        .route(
+            "/api/providers/{id}/budget",
+            axum::routing::put(put_provider_budget),
+        )
+        .route(
+            "/api/providers/{id}/accounts/{account_id}",
+            axum::routing::put(update_account).delete(delete_account),
+        )
+        .route("/api/combos", get(list_combos).post(create_combo))
+        .route(
+            "/api/combos/{id}",
+            axum::routing::put(update_combo).delete(delete_combo),
+        )
+        .route(
+            "/api/providers/{id}",
+            axum::routing::put(update_provider).delete(delete_provider),
+        )
+        .route(
+            "/api/providers/{id}/models/discover",
+            post(discover_provider_models),
+        )
+        .route(
+            "/api/providers/{id}/models/import",
+            post(import_provider_models),
+        )
+        .route("/api/providers/{id}/test", post(test_provider))
+        .route("/api/providers/{id}/oauth/start", post(start_oauth))
+        .route(CALLBACK_PATH, get(oauth_callback))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/budget", get(get_budget).put(put_budget))
+        .route(
+            "/api/alerts/webhook",
+            get(get_alert_webhook)
+                .put(put_alert_webhook)
+                .delete(delete_alert_webhook),
+        )
+        .route("/api/alerts/webhook/test", post(test_alert_webhook))
+        .route("/api/alerts/webhook/send", post(send_alert_webhook))
+        .route("/api/logs", get(logs))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_messages))
+        .with_state(state)
+}
+
+async fn index() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("../web/index.html"),
+    )
+}
+async fn styles() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../web/app.css"),
+    )
+}
+async fn script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/app.js"),
+    )
+}
+async fn quota_dashboard_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/quota-dashboard.js"),
+    )
+}
+async fn request_log_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/request-log.js"),
+    )
+}
+async fn budget_dashboard_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/budget-dashboard.js"),
+    )
+}
+async fn alerts_dashboard_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/alerts-dashboard.js"),
+    )
+}
+async fn model_catalog_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/model-catalog.js"),
+    )
+}
+async fn latency_dashboard_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/latency-dashboard.js"),
+    )
+}
+async fn client_setup_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/client-setup.js"),
+    )
+}
+async fn request_playground_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/request-playground.js"),
+    )
+}
+async fn health() -> Json<Value> {
+    Json(json!({"ok":true,"service":"d-router"}))
+}
+
+fn unauthorized(message: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"error":{"message":message,"type":"authentication_error"}})),
+    )
+        .into_response()
+}
+fn error(status: StatusCode, message: impl Into<String>, kind: &str) -> Response {
+    (
+        status,
+        Json(json!({"error":{"message":message.into(),"type":kind}})),
+    )
+        .into_response()
+}
+fn has_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|token| token == expected)
+}
+async fn api_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    state.api_request_allowed(presented).await
+}
+fn admin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    state
+        .0
+        .admin_token
+        .as_deref()
+        .is_none_or(|key| has_bearer(headers, key))
+}
+
+#[derive(Deserialize)]
+struct ClientApiKeyInput {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ClientApiKeyEnabledInput {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ClientApiKeySettingsInput {
+    require_api_key: bool,
+}
+
+async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    let keys = config
+        .client_api_keys
+        .iter()
+        .map(|key| {
+            json!({
+                "id": key.id,
+                "name": key.name,
+                "prefix": key.prefix,
+                "enabled": key.enabled,
+                "created_at": key.created_at,
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"require_api_key":config.require_api_key,"keys":keys})).into_response()
+}
+
+async fn create_client_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ClientApiKeyInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Client API key name is required (max 80 characters)",
+            "invalid_request_error",
+        );
+    }
+    let config = state.config_snapshot().await;
+    if config
+        .client_api_keys
+        .iter()
+        .any(|key| key.name.eq_ignore_ascii_case(name))
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "A client API key with this name already exists",
+            "conflict_error",
+        );
+    }
+    if config.client_api_keys.len() >= 100 {
+        return error(
+            StatusCode::CONFLICT,
+            "A maximum of 100 client API keys can be saved",
+            "conflict_error",
+        );
+    }
+    let secret = format!("drk_{}", Uuid::new_v4().simple());
+    let id = Uuid::new_v4().to_string();
+    let key = ClientApiKey {
+        id: id.clone(),
+        name: name.to_owned(),
+        prefix: secret.chars().take(12).collect(),
+        key_hash: hash_client_api_key(&secret),
+        enabled: true,
+        created_at: now_iso(),
+    };
+    match state.add_client_api_key(key).await {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(json!({"ok":true,"id":id,"key":secret})),
+        )
+            .into_response(),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not save client API key");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save client API key",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn update_client_api_key_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ClientApiKeySettingsInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.set_require_api_key(input.require_api_key).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not update API key requirement");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update API key requirement",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn update_client_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ClientApiKeyEnabledInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.set_client_api_key_enabled(&id, input.enabled).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Client API key not found",
+            "not_found_error",
+        ),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not update client API key");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update client API key",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn delete_client_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.delete_client_api_key(&id).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Client API key not found",
+            "not_found_error",
+        ),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not delete client API key");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not delete client API key",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    Json(state.overview().await).into_response()
+}
+
+#[derive(Deserialize)]
+struct AnalyticsQuery {
+    period: Option<String>,
+}
+
+async fn analytics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AnalyticsQuery>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let period = query.period.as_deref().unwrap_or("7d");
+    if !matches!(period, "24h" | "7d" | "30d" | "all") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Period must be one of: 24h, 7d, 30d, all",
+            "invalid_request_error",
+        );
+    }
+    match state.analytics(period).await {
+        Ok(data) => Json(data).into_response(),
+        Err(db_error) => {
+            tracing::error!(%db_error, "could not load usage analytics");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Usage analytics are temporarily unavailable",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn latency(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AnalyticsQuery>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let period = query.period.as_deref().unwrap_or("7d");
+    if !matches!(period, "24h" | "7d" | "30d" | "all") {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Period must be one of: 24h, 7d, 30d, all",
+            "invalid_request_error",
+        );
+    }
+    match state.latency(period).await {
+        Ok(data) => Json(data).into_response(),
+        Err(db_error) => {
+            tracing::error!(%db_error, "could not load latency analytics");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Latency analytics are temporarily unavailable",
+                "server_error",
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelPriceInput {
+    input_usd_per_million: f64,
+    output_usd_per_million: f64,
+}
+
+async fn list_model_prices(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.model_prices().await {
+        Ok(prices) => Json(prices).into_response(),
+        Err(db_error) => {
+            tracing::error!(%db_error, "could not load model prices");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Model prices are temporarily unavailable",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn put_model_price(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model): Path<String>,
+    Json(input): Json<ModelPriceInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let model = model.trim();
+    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Model name is required (max 200 characters)",
+            "invalid_request_error",
+        );
+    }
+    if !input.input_usd_per_million.is_finite()
+        || input.input_usd_per_million < 0.0
+        || !input.output_usd_per_million.is_finite()
+        || input.output_usd_per_million < 0.0
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Rates must be finite, non-negative USD amounts per million tokens",
+            "invalid_request_error",
+        );
+    }
+    let price = ModelPrice {
+        model: model.to_owned(),
+        input_usd_per_million: input.input_usd_per_million,
+        output_usd_per_million: input.output_usd_per_million,
+    };
+    match state.save_model_price(price).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(db_error) => {
+            tracing::error!(%db_error, "could not save model price");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save model price",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn delete_model_price(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.delete_model_price(&model).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Model price not found",
+            "not_found_error",
+        ),
+        Err(db_error) => {
+            tracing::error!(%db_error, "could not delete model price");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not delete model price",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn list_providers(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let providers = state.config_snapshot().await.providers;
+    let mut summaries = Vec::with_capacity(providers.len());
+    for provider in &providers {
+        let mut summary = ProviderSummary::from(provider);
+        let runtime = state.provider_runtime_status(&provider.id).await;
+        summary.cooldown_remaining_seconds = runtime.cooldown_remaining_seconds;
+        summary.consecutive_failures = runtime.consecutive_failures;
+        summary.quota_status = state.provider_quota_status(&provider.id).await;
+        summary.accounts = Vec::new();
+        for account in provider.credential_accounts() {
+            let runtime = state
+                .account_runtime_status(&provider.id, &account.id)
+                .await;
+            let mut account_summary = AccountSummary::from(&account);
+            account_summary.cooldown_remaining_seconds = runtime.cooldown_remaining_seconds;
+            account_summary.consecutive_failures = runtime.consecutive_failures;
+            summary.accounts.push(account_summary);
+        }
+        summaries.push(summary);
+    }
+    Json(summaries).into_response()
+}
+
+fn validate_account_input(input: &AccountInput) -> Result<(), String> {
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+        return Err("Account name is required (max 80 characters)".to_owned());
+    }
+    if !(-100..=100).contains(&input.priority) {
+        return Err("Account priority must be between -100 and 100".to_owned());
+    }
+    if input
+        .api_key
+        .as_deref()
+        .is_some_and(|key| key.len() > 16_384 || key.chars().any(char::is_control))
+    {
+        return Err("API key is too long or contains control characters".to_owned());
+    }
+    validate_oauth_config(input.oauth.as_ref())
+}
+
+fn validate_embedded_accounts(accounts: &[CredentialAccount]) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for account in accounts {
+        if account.id.trim().is_empty()
+            || account.id.len() > 128
+            || account.id.chars().any(char::is_control)
+            || !ids.insert(&account.id)
+        {
+            return Err("Account IDs must be unique and no longer than 128 characters".to_owned());
+        }
+        let input = AccountInput {
+            name: account.name.clone(),
+            enabled: account.enabled,
+            priority: account.priority,
+            api_key: account.api_key.clone(),
+            oauth: account.oauth.clone(),
+        };
+        validate_account_input(&input)?;
+        if !account.has_credentials() {
+            return Err("Each account needs an API key or OAuth credential".to_owned());
+        }
+    }
+    Ok(())
+}
+
+async fn list_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let Some(provider) = state.find_provider(&id).await else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    let mut accounts = Vec::new();
+    for account in provider.credential_accounts() {
+        let runtime = state
+            .account_runtime_status(&provider.id, &account.id)
+            .await;
+        let mut summary = AccountSummary::from(&account);
+        summary.cooldown_remaining_seconds = runtime.cooldown_remaining_seconds;
+        summary.consecutive_failures = runtime.consecutive_failures;
+        accounts.push(summary);
+    }
+    Json(json!({"selection":provider.account_selection,"accounts":accounts})).into_response()
+}
+
+async fn create_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+    Json(input): Json<AccountInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    if let Err(message) = validate_account_input(&input) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    let mut account = CredentialAccount {
+        id: Uuid::new_v4().to_string(),
+        name: input.name.trim().to_owned(),
+        enabled: input.enabled,
+        priority: input.priority,
+        api_key: input.api_key.filter(|key| !key.trim().is_empty()),
+        oauth: input.oauth,
+    };
+    if let Some(key) = account.api_key.as_mut() {
+        *key = key.trim().to_owned();
+    }
+    if !account.has_credentials() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "An account needs an API key or OAuth credential",
+            "invalid_request_error",
+        );
+    }
+    let id = account.id.clone();
+    match state.add_account(&provider_id, account).await {
+        Ok(true) => (StatusCode::CREATED, Json(json!({"id":id,"ok":true}))).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        ),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save account",
+            "server_error",
+        ),
+    }
+}
+
+async fn update_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((provider_id, account_id)): Path<(String, String)>,
+    Json(input): Json<AccountInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    if let Err(message) = validate_account_input(&input) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    let Some(provider) = state.find_provider(&provider_id).await else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    let Some(mut account) = provider
+        .credential_accounts()
+        .into_iter()
+        .find(|account| account.id == account_id)
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Account not found",
+            "not_found_error",
+        );
+    };
+    account.name = input.name.trim().to_owned();
+    account.enabled = input.enabled;
+    account.priority = input.priority;
+    if let Some(key) = input.api_key.filter(|key| !key.trim().is_empty()) {
+        account.api_key = Some(key.trim().to_owned());
+    }
+    if input.oauth.is_some() {
+        account.oauth = input.oauth;
+    }
+    if !account.has_credentials() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "An account needs an API key or OAuth credential",
+            "invalid_request_error",
+        );
+    }
+    match state.replace_account(&provider_id, account).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Account not found",
+            "not_found_error",
+        ),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save account",
+            "server_error",
+        ),
+    }
+}
+
+async fn delete_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((provider_id, account_id)): Path<(String, String)>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.delete_account(&provider_id, &account_id).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Account not found",
+            "not_found_error",
+        ),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not delete account",
+            "server_error",
+        ),
+    }
+}
+
+async fn update_account_selection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+    Json(input): Json<AccountSelectionInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state
+        .set_account_selection(&provider_id, input.selection)
+        .await
+    {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        ),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save account selection",
+            "server_error",
+        ),
+    }
+}
+
+async fn list_combos(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    Json(state.config_snapshot().await.combos).into_response()
+}
+
+async fn create_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ProviderInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let name = input.name.trim();
+    let base_url = input.base_url.trim();
+    if name.is_empty() || name.len() > 80 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provider name is required (max 80 characters)",
+            "invalid_request_error",
+        );
+    }
+    if input
+        .models
+        .iter()
+        .any(|m| m.alias.trim().is_empty() || m.upstream.trim().is_empty())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Each model mapping needs a public alias and upstream model",
+            "invalid_request_error",
+        );
+    }
+    if let Err(message) = validate_base_url(base_url) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    if let Err(message) = validate_oauth_config(input.oauth.as_ref()) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    if input
+        .api_key
+        .as_deref()
+        .is_some_and(|key| key.len() > 16_384 || key.chars().any(char::is_control))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "API key is too long or contains control characters",
+            "invalid_request_error",
+        );
+    }
+    if let Err(message) = validate_embedded_accounts(&input.accounts) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    let provider = input.into_provider();
+    let config = state.config_snapshot().await;
+    if provider
+        .models
+        .iter()
+        .any(|model| config.combos.iter().any(|combo| combo.name == model.alias))
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "A provider model alias cannot use an existing combo name",
+            "invalid_request_error",
+        );
+    }
+    let id = provider.id.clone();
+    match state.add_provider(provider).await {
+        Ok(()) => (StatusCode::CREATED, Json(json!({"id":id,"ok":true}))).into_response(),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save provider: {e}"),
+            "server_error",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProviderMetadataInput {
+    name: String,
+    base_url: String,
+    format: ApiFormat,
+    tier: Tier,
+    priority: i32,
+    enabled: bool,
+    models: Vec<ModelMapping>,
+}
+
+async fn update_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ProviderMetadataInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let name = input.name.trim();
+    let base_url = input.base_url.trim();
+    if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provider name is required (max 80 characters) and cannot contain control characters",
+            "invalid_request_error",
+        );
+    }
+    if !(-100..=100).contains(&input.priority) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provider priority must be between -100 and 100",
+            "invalid_request_error",
+        );
+    }
+    if input.models.iter().any(|model| {
+        model.alias.trim().is_empty()
+            || model.upstream.trim().is_empty()
+            || model.alias.chars().any(char::is_control)
+            || model.upstream.chars().any(char::is_control)
+    }) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Each model mapping needs a valid public alias and upstream model",
+            "invalid_request_error",
+        );
+    }
+    let aliases: HashSet<_> = input
+        .models
+        .iter()
+        .map(|model| model.alias.trim())
+        .collect();
+    if aliases.len() != input.models.len() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Model aliases must be unique",
+            "invalid_request_error",
+        );
+    }
+    if let Err(message) = validate_base_url(base_url) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+
+    let config = state.config_snapshot().await;
+    let Some(mut provider) = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == id)
+        .cloned()
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    if input.models.iter().any(|model| {
+        config
+            .combos
+            .iter()
+            .any(|combo| combo.name == model.alias.trim())
+    }) {
+        return error(
+            StatusCode::CONFLICT,
+            "A provider model alias cannot use an existing combo name",
+            "invalid_request_error",
+        );
+    }
+    if config.combos.iter().any(|combo| {
+        combo.targets.iter().any(|target| {
+            target.provider_id == id
+                && !input
+                    .models
+                    .iter()
+                    .any(|model| model.alias.trim() == target.model_alias)
+        })
+    }) {
+        return error(
+            StatusCode::CONFLICT,
+            "A model alias used by a combo cannot be removed; update the combo first",
+            "invalid_request_error",
+        );
+    }
+
+    provider.name = name.to_owned();
+    provider.base_url = base_url.trim_end_matches('/').to_owned();
+    provider.format = input.format;
+    provider.tier = input.tier;
+    provider.priority = input.priority;
+    provider.enabled = input.enabled;
+    provider.models = input
+        .models
+        .into_iter()
+        .map(|model| ModelMapping {
+            alias: model.alias.trim().to_owned(),
+            upstream: model.upstream.trim().to_owned(),
+        })
+        .collect();
+    match state.replace_provider(provider).await {
+        Ok(()) => Json(json!({"id":id,"ok":true})).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save provider",
+            "server_error",
+        ),
+    }
+}
+
+const MAX_COMBO_TARGETS: usize = 12;
+
+fn validate_combo_input(
+    input: ComboInput,
+    config: &AppConfig,
+    editing_id: Option<&str>,
+) -> Result<ModelCombo, String> {
+    let name = input.name.trim();
+    if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+        return Err(
+            "Combo name is required (max 80 characters) and cannot contain control characters"
+                .to_owned(),
+        );
+    }
+    if config
+        .combos
+        .iter()
+        .any(|combo| combo.id != editing_id.unwrap_or_default() && combo.name == name)
+    {
+        return Err("A combo with this model name already exists".to_owned());
+    }
+    if config
+        .providers
+        .iter()
+        .flat_map(|provider| &provider.models)
+        .any(|model| model.alias == name)
+    {
+        return Err("Combo name conflicts with an existing provider model alias".to_owned());
+    }
+    if !(2..=MAX_COMBO_TARGETS).contains(&input.targets.len()) {
+        return Err(format!(
+            "A combo must contain between 2 and {MAX_COMBO_TARGETS} ordered targets"
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::with_capacity(input.targets.len());
+    for target in input.targets {
+        let provider_id = target.provider_id.trim();
+        let model_alias = target.model_alias.as_str();
+        if provider_id.is_empty()
+            || model_alias.trim().is_empty()
+            || !seen.insert((provider_id.to_owned(), model_alias.to_owned()))
+        {
+            return Err(
+                "Combo targets must be complete and cannot repeat the same provider/model"
+                    .to_owned(),
+            );
+        }
+        let provider = config
+            .providers
+            .iter()
+            .find(|provider| provider.id == provider_id)
+            .ok_or_else(|| format!("Combo target provider '{provider_id}' does not exist"))?;
+        if !provider
+            .models
+            .iter()
+            .any(|model| model.alias == model_alias)
+        {
+            return Err(format!(
+                "Provider '{}' has no model alias '{model_alias}'",
+                provider.name
+            ));
+        }
+        targets.push(ComboTarget {
+            provider_id: provider_id.to_owned(),
+            model_alias: model_alias.to_owned(),
+        });
+    }
+
+    Ok(ModelCombo {
+        id: editing_id.map(str::to_owned).unwrap_or_default(),
+        name: name.to_owned(),
+        strategy: input.strategy,
+        targets,
+    })
+}
+
+async fn create_combo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ComboInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    let mut combo = match validate_combo_input(input, &config, None) {
+        Ok(combo) => combo,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    combo.id = Uuid::new_v4().to_string();
+    let id = combo.id.clone();
+    match state.add_combo(combo).await {
+        Ok(()) => (StatusCode::CREATED, Json(json!({"id":id,"ok":true}))).into_response(),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save combo: {e}"),
+            "server_error",
+        ),
+    }
+}
+
+async fn update_combo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ComboInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    if !config.combos.iter().any(|combo| combo.id == id) {
+        return error(StatusCode::NOT_FOUND, "Combo not found", "not_found_error");
+    }
+    let combo = match validate_combo_input(input, &config, Some(&id)) {
+        Ok(combo) => combo,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    match state.replace_combo(combo).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "Combo not found", "not_found_error"),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save combo: {e}"),
+            "server_error",
+        ),
+    }
+}
+
+async fn delete_combo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.delete_combo(&id).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "Combo not found", "not_found_error"),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save configuration: {e}"),
+            "server_error",
+        ),
+    }
+}
+
+fn validate_base_url(value: &str) -> Result<(), String> {
+    let parsed =
+        url::Url::parse(value).map_err(|_| "Enter a valid provider base URL".to_owned())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Do not put credentials in the URL; use the API key field".to_owned());
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or_default();
+            let loopback = host == "localhost"
+                || host == "127.0.0.1"
+                || host == "[::1]"
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            if loopback {
+                Ok(())
+            } else {
+                Err(
+                    "Use HTTPS for remote providers; plain HTTP is allowed only for localhost"
+                        .to_owned(),
+                )
+            }
+        }
+        _ => Err("Provider URL must use HTTPS (or HTTP on localhost)".to_owned()),
+    }
+}
+
+fn validate_oauth_config(config: Option<&OAuthConfig>) -> Result<(), String> {
+    let Some(config) = config else {
+        return Ok(());
+    };
+    if let Some(token_url) = config
+        .token_url
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let parsed = validate_endpoint(token_url)?;
+        if parsed.query().is_some() {
+            return Err("OAuth token endpoint must not contain a query string".to_owned());
+        }
+    }
+    for (label, value, limit) in [
+        ("OAuth client ID", config.client_id.as_deref(), 1024),
+        ("OAuth client secret", config.client_secret.as_deref(), 4096),
+        ("OAuth scope", config.scope.as_deref(), 2048),
+    ] {
+        if let Some(value) = value
+            && (value.len() > limit || value.chars().any(char::is_control))
+        {
+            return Err(format!(
+                "{label} is too long or contains control characters"
+            ));
+        }
+    }
+    let flow_started = config.authorization_url.is_some()
+        || config.redirect_uri.is_some()
+        || config.scope.is_some();
+    if !flow_started {
+        return Ok(());
+    }
+    let auth_url = config
+        .authorization_url
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("OAuth authorization endpoint is required for Authorization Code flow")?;
+    validate_endpoint(auth_url)?;
+    let token_url = config
+        .token_url
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("OAuth token endpoint is required for Authorization Code flow")?;
+    let parsed_token_url = validate_endpoint(token_url)?;
+    if parsed_token_url.query().is_some() {
+        return Err("OAuth token endpoint must not contain a query string".to_owned());
+    }
+    if config
+        .client_id
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+    {
+        return Err("OAuth client ID is required for Authorization Code flow".to_owned());
+    }
+    let redirect_uri = config
+        .redirect_uri
+        .as_deref()
+        .ok_or("OAuth redirect URI is required for Authorization Code flow")?;
+    validate_redirect_uri(redirect_uri)?;
+    Ok(())
+}
+
+async fn delete_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    if config
+        .combos
+        .iter()
+        .any(|combo| combo.targets.iter().any(|target| target.provider_id == id))
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "This provider is used by a combo; edit or delete that combo first",
+            "conflict_error",
+        );
+    }
+    match state.delete_provider(&id).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        ),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save configuration: {e}"),
+            "server_error",
+        ),
+    }
+}
+
+async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let cfg = state.config_snapshot().await;
+    Json(json!({"compact_tool_output":cfg.compact_tool_output,"command_aware_tool_output":cfg.command_aware_tool_output,"max_attempts":cfg.max_attempts}))
+        .into_response()
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SettingsInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.update_settings(input).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not save settings: {e}"),
+            "server_error",
+        ),
+    }
+}
+
+async fn get_budget(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match state.budget_dashboard().await {
+        Ok(data) => Json(data).into_response(),
+        Err(db_error) => {
+            tracing::error!(%db_error, "could not load monthly budget dashboard");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Monthly budget data are temporarily unavailable",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn put_budget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<BudgetInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    if input
+        .monthly_budget_usd
+        .is_some_and(|budget| !budget.is_finite() || budget <= 0.0)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Monthly budget must be a finite amount greater than zero, or null to clear it",
+            "invalid_request_error",
+        );
+    }
+    match state.set_monthly_budget(input.monthly_budget_usd).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not save monthly budget");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save monthly budget",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn get_alert_webhook(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    Json(json!({"configured":config.alert_webhook_url.is_some()})).into_response()
+}
+
+async fn put_alert_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<WebhookTargetInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    if webhook::validate_target(&input.url).is_err() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Use an HTTPS webhook URL; HTTP is allowed only for loopback testing",
+            "invalid_request_error",
+        );
+    }
+    let mut config = state.config_snapshot().await;
+    config.alert_webhook_url = Some(input.url.trim().to_owned());
+    match state.save_config(config).await {
+        Ok(()) => Json(json!({"ok":true,"configured":true})).into_response(),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not save alert webhook configuration");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save alert webhook configuration",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn delete_alert_webhook(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let mut config = state.config_snapshot().await;
+    config.alert_webhook_url = None;
+    match state.save_config(config).await {
+        Ok(()) => Json(json!({"ok":true,"configured":false})).into_response(),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not remove alert webhook configuration");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not remove alert webhook configuration",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn test_alert_webhook(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let Some(url) = state.config_snapshot().await.alert_webhook_url else {
+        return error(
+            StatusCode::CONFLICT,
+            "Save a webhook URL before testing delivery",
+            "invalid_request_error",
+        );
+    };
+    webhook_delivery_response("test", webhook::send_test(&url).await)
+}
+
+async fn send_alert_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<AlertBatchInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let Some(url) = state.config_snapshot().await.alert_webhook_url else {
+        return error(
+            StatusCode::CONFLICT,
+            "Save a webhook URL before sending alerts",
+            "invalid_request_error",
+        );
+    };
+    webhook_delivery_response(
+        "active_alerts",
+        webhook::send_alerts(&url, input.alerts).await,
+    )
+}
+
+fn webhook_delivery_response(event: &str, result: Result<u16, WebhookError>) -> Response {
+    match result {
+        Ok(status) => {
+            tracing::info!(event, status, "alert webhook delivery succeeded");
+            Json(json!({"ok":true,"status":status})).into_response()
+        }
+        Err(delivery_error) => {
+            tracing::warn!(event, error = ?delivery_error, "alert webhook delivery failed");
+            let (status, message) = match delivery_error {
+                WebhookError::InvalidPayload => (
+                    StatusCode::BAD_REQUEST,
+                    "Alert payload is invalid or exceeds the delivery limit",
+                ),
+                WebhookError::InvalidTarget => (
+                    StatusCode::BAD_REQUEST,
+                    "Webhook destination is not allowed",
+                ),
+                WebhookError::Unreachable => (
+                    StatusCode::BAD_GATEWAY,
+                    "Could not reach the configured webhook",
+                ),
+                WebhookError::Rejected => (
+                    StatusCode::BAD_GATEWAY,
+                    "Webhook endpoint returned an unsuccessful status",
+                ),
+            };
+            error(status, message, "webhook_delivery_error")
+        }
+    }
+}
+
+async fn put_provider_budget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ProviderBudgetInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    if input
+        .monthly_budget_usd
+        .is_some_and(|budget| !budget.is_finite() || budget <= 0.0)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provider monthly cap must be a finite amount greater than zero, or null to clear it",
+            "invalid_request_error",
+        );
+    }
+    match state
+        .set_provider_monthly_budget(&id, input.monthly_budget_usd)
+        .await
+    {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        ),
+        Err(save_error) => {
+            tracing::error!(%save_error, provider_id = %id, "could not save provider monthly cap");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save provider monthly cap",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    Json(state.recent_events().await).into_response()
+}
+
+async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !api_allowed(&state, &headers).await {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    let cfg = state.config_snapshot().await;
+    let mut found = std::collections::BTreeSet::new();
+    for provider in cfg.providers.iter().filter(|p| p.enabled) {
+        for model in &provider.models {
+            found.insert(model.alias.clone());
+        }
+    }
+    for combo in &cfg.combos {
+        if combo.targets.iter().any(|target| {
+            cfg.providers.iter().any(|provider| {
+                provider.id == target.provider_id
+                    && provider.enabled
+                    && provider
+                        .models
+                        .iter()
+                        .any(|model| model.alias == target.model_alias)
+            })
+        }) {
+            found.insert(combo.name.clone());
+        }
+    }
+    let list = found
+        .into_iter()
+        .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"d-router"}))
+        .collect::<Vec<_>>();
+    Json(json!({"object":"list","data":list})).into_response()
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !api_allowed(&state, &headers).await {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    if let Err(message) = normalize_request(&mut body, &state).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    execute_chat(state, body, false).await
+}
+
+async fn anthropic_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    if !api_allowed(&state, &headers).await {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    let mut body = anthropic_to_openai(&input);
+    if let Err(message) = normalize_request(&mut body, &state).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    execute_chat(state, body, true).await
+}
+
+async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), String> {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("A model name is required")?;
+    if model.trim().is_empty() {
+        return Err("A model name is required".to_owned());
+    }
+    let cfg = state.config_snapshot().await;
+    if cfg.compact_tool_output {
+        let stats = compact_tool_results(body, cfg.command_aware_tool_output);
+        if stats.compacted_results > 0 {
+            tracing::info!(
+                compacted_results = stats.compacted_results,
+                input_bytes = stats.input_bytes,
+                output_bytes = stats.output_bytes,
+                bytes_removed = stats.input_bytes - stats.output_bytes,
+                "compacted textual tool results"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> Response {
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let request_id = Uuid::new_v4().to_string();
+    let cfg = state.config_snapshot().await;
+    let route = state.candidates_for_model(&requested_model).await;
+    let is_combo = route.is_combo;
+    let route_configured = route.configured;
+    let route_had_candidates = !route.candidates.is_empty();
+    let budget_limited = route.budget_limited;
+    let budget_unknown = route.budget_unknown;
+    let mut candidates = Vec::new();
+    let mut retry_after_seconds = route.retry_after_seconds;
+    for (provider, mapping) in route.candidates {
+        let (accounts, account_retry) = state.account_candidates(&provider).await;
+        if accounts.is_empty() {
+            if let Some(seconds) = account_retry {
+                retry_after_seconds =
+                    Some(retry_after_seconds.map_or(seconds, |old| old.min(seconds)));
+            }
+            continue;
+        }
+        candidates.extend(
+            accounts
+                .into_iter()
+                .map(|account| (provider.clone(), mapping.clone(), account)),
+        );
+    }
+    if candidates.is_empty() && route_configured {
+        if !route_had_candidates && retry_after_seconds.is_none() && budget_unknown > 0 {
+            tracing::warn!(model = %requested_model, budget_unknown, "request blocked because capped provider spend is unavailable");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "A configured provider cap cannot be checked because this month's estimated spend is unavailable; add complete model prices and usage data or remove the cap",
+                "provider_budget_unavailable",
+            );
+        }
+        if !route_had_candidates && retry_after_seconds.is_none() && budget_limited > 0 {
+            tracing::info!(model = %requested_model, budget_limited, "request has no provider under its monthly spending cap");
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "All enabled providers for this model have reached their monthly spending caps",
+                "provider_budget_exceeded",
+            );
+        }
+        if let Some(seconds) = retry_after_seconds {
+            return cooldown_error(seconds);
+        }
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No enabled credential accounts are available for this model",
+            "provider_unavailable",
+        );
+    }
+    if candidates.is_empty() {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("No enabled provider is configured for model '{requested_model}'"),
+            "model_not_found",
+        );
+    }
+    let attempts = cfg.max_attempts.clamp(1, 12);
+    let mut last_error = String::from("All configured providers failed");
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut last_retry_after_seconds = retry_after_seconds;
+    let mut tried = 0usize;
+    let mut blocked_providers = std::collections::HashSet::new();
+
+    for (provider, mapping, account) in candidates {
+        if tried >= attempts {
+            break;
+        }
+        if blocked_providers.contains(&provider.id) {
+            continue;
+        }
+        tried += 1;
+        let attempt_started = Instant::now();
+        let original_provider_name = provider.name.clone();
+        let trace = AttemptTrace {
+            request_id: request_id.clone(),
+            model: requested_model.clone(),
+            attempt_index: tried as u32,
+            provider_id: provider.id.clone(),
+            account_name: account.name.clone(),
+            upstream_model: mapping.upstream.clone(),
+        };
+        let provider_id = trace.provider_id.clone();
+        let account_id = account.id.clone();
+        let (provider, account, token) =
+            match credential_for_account(&state, provider, account).await {
+                Ok(credentials) => credentials,
+                Err(message) => {
+                    state
+                        .mark_account_failure(&provider_id, &account_id, None)
+                        .await;
+                    last_retry_after_seconds = state
+                        .account_runtime_status(&provider_id, &account_id)
+                        .await
+                        .cooldown_remaining_seconds;
+                    last_error = message;
+                    state
+                        .record(event(
+                            &original_provider_name,
+                            "failure",
+                            None,
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("credential_error"),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+        let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        let upstream_body = if provider.format == ApiFormat::Anthropic {
+            openai_to_anthropic_request(&body, &mapping.upstream)
+        } else {
+            let mut cloned = body.clone();
+            cloned["model"] = json!(mapping.upstream);
+            cloned
+        };
+        let url = endpoint(&provider.base_url, provider.format, false);
+        let mut request = state.0.client.post(url).json(&upstream_body);
+        request = auth_headers(request, provider.format, &token);
+        let upstream = match request.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                state.mark_provider_failure(&provider.id, None).await;
+                blocked_providers.insert(provider.id.clone());
+                last_retry_after_seconds = state
+                    .provider_runtime_status(&provider.id)
+                    .await
+                    .cooldown_remaining_seconds;
+                last_error = format!("Provider '{}' could not be reached", provider.name);
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        None,
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("transport_error"),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let status = upstream.status();
+        state
+            .observe_provider_quota(&provider.id, upstream.headers())
+            .await;
+        if !status.is_success() {
+            let status_code = status.as_u16();
+            if account_cooldown_status(status) {
+                let retry_after = retry_after_delay(upstream.headers());
+                state
+                    .mark_account_failure(&provider.id, &account.id, retry_after)
+                    .await;
+                last_retry_after_seconds = state
+                    .account_runtime_status(&provider.id, &account.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            } else if cooldown_status(status) {
+                let retry_after = retry_after_delay(upstream.headers());
+                state.mark_provider_failure(&provider.id, retry_after).await;
+                blocked_providers.insert(provider.id.clone());
+                last_retry_after_seconds = state
+                    .provider_runtime_status(&provider.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            } else {
+                last_retry_after_seconds = None;
+            }
+            let message = upstream.text().await.unwrap_or_default();
+            last_error = format!(
+                "Provider '{}' returned HTTP {}: {}",
+                provider.name,
+                status_code,
+                safe_upstream_text(&message, 450, &provider)
+            );
+            last_status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+            state
+                .record(event(
+                    &provider.name,
+                    "failure",
+                    Some(status_code),
+                    (None, None),
+                    attempt_started.elapsed().as_millis() as u64,
+                    &trace,
+                    Some("http_error"),
+                ))
+                .await;
+            if !retryable(status) && !is_combo {
+                break;
+            }
+            continue;
+        }
+
+        if stream {
+            let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+            state.mark_account_success(&provider.id, &account.id).await;
+            state.mark_provider_success(&provider.id).await;
+            state
+                .record(event(
+                    &provider.name,
+                    "success",
+                    Some(status.as_u16()),
+                    (None, None),
+                    attempt_started.elapsed().as_millis() as u64,
+                    &trace,
+                    None,
+                ))
+                .await;
+            let content_type = upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+            let tracked = track_usage(upstream.bytes_stream(), {
+                let state = state.clone();
+                let request_id = request_id.clone();
+                let provider_name = provider.name.clone();
+                move |usage| async move {
+                    state
+                        .update_stream_usage(&request_id, &provider_name, usage)
+                        .await;
+                }
+            });
+            if provider.format == ApiFormat::OpenAi && !caller_anthropic {
+                let stream = tracked.map(|chunk| chunk.map_err(std::io::Error::other));
+                return Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|_| {
+                        error(
+                            StatusCode::BAD_GATEWAY,
+                            "Could not relay provider stream",
+                            "upstream_error",
+                        )
+                    });
+            }
+            let mode = match (caller_anthropic, provider.format) {
+                (false, ApiFormat::Anthropic) => StreamMode::AnthropicToOpenAi {
+                    model: requested_model.clone(),
+                    include_usage: body
+                        .pointer("/stream_options/include_usage")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                },
+                (true, ApiFormat::OpenAi) => StreamMode::OpenAiToAnthropic {
+                    model: requested_model.clone(),
+                },
+                (true, ApiFormat::Anthropic) => StreamMode::AnthropicPassthrough {
+                    model: requested_model.clone(),
+                },
+                (false, ApiFormat::OpenAi) => unreachable!("OpenAI passthrough returned above"),
+            };
+            let stream = relay(tracked, mode);
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-accel-buffering", "no")
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| {
+                    error(
+                        StatusCode::BAD_GATEWAY,
+                        "Could not relay provider stream",
+                        "upstream_error",
+                    )
+                });
+        }
+
+        let bytes = match upstream.bytes().await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                state.mark_provider_failure(&provider.id, None).await;
+                last_retry_after_seconds = state
+                    .provider_runtime_status(&provider.id)
+                    .await
+                    .cooldown_remaining_seconds;
+                last_error = format!(
+                    "Provider '{}' returned an unreadable response: {}",
+                    provider.name,
+                    safe_text(&e.to_string(), 200)
+                );
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("response_read_error"),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let parsed: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                last_retry_after_seconds = None;
+                last_error = format!("Provider '{}' returned a non-JSON response", provider.name);
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("invalid_json"),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let input_tokens = parsed
+            .pointer("/usage/prompt_tokens")
+            .or_else(|| parsed.pointer("/usage/input_tokens"))
+            .and_then(Value::as_u64);
+        let output_tokens = parsed
+            .pointer("/usage/completion_tokens")
+            .or_else(|| parsed.pointer("/usage/output_tokens"))
+            .and_then(Value::as_u64);
+        let openai_response = if provider.format == ApiFormat::Anthropic {
+            anthropic_to_openai_response(&parsed, &requested_model)
+        } else {
+            let mut normalized = parsed;
+            normalized["model"] = json!(requested_model);
+            normalized
+        };
+        let response_body = if caller_anthropic {
+            openai_to_anthropic_response(&openai_response, &requested_model)
+        } else {
+            openai_response.clone()
+        };
+        state.mark_account_success(&provider.id, &account.id).await;
+        state.mark_provider_success(&provider.id).await;
+        state
+            .record(event(
+                &provider.name,
+                "success",
+                Some(StatusCode::OK.as_u16()),
+                (input_tokens, output_tokens),
+                attempt_started.elapsed().as_millis() as u64,
+                &trace,
+                None,
+            ))
+            .await;
+        return Json(response_body).into_response();
+    }
+    if tried == 0 {
+        last_error = "No provider attempts were made".to_owned();
+    }
+    let mut response = error(last_status, last_error, "upstream_error");
+    if let Some(seconds) = last_retry_after_seconds {
+        set_retry_after(&mut response, seconds);
+    }
+    response
+}
+
+#[derive(Clone, Debug)]
+struct AttemptTrace {
+    request_id: String,
+    model: String,
+    attempt_index: u32,
+    provider_id: String,
+    account_name: String,
+    upstream_model: String,
+}
+
+fn event(
+    provider: &str,
+    outcome: &str,
+    status: Option<u16>,
+    tokens: (Option<u64>, Option<u64>),
+    duration: u64,
+    trace: &AttemptTrace,
+    failure_kind: Option<&str>,
+) -> UsageEvent {
+    UsageEvent {
+        request_id: trace.request_id.clone(),
+        attempt_index: trace.attempt_index,
+        at: now_iso(),
+        model: trace.model.clone(),
+        provider: provider.to_owned(),
+        provider_id: trace.provider_id.clone(),
+        account_name: trace.account_name.clone(),
+        upstream_model: trace.upstream_model.clone(),
+        outcome: outcome.to_owned(),
+        http_status: status,
+        failure_kind: failure_kind.map(str::to_owned),
+        input_tokens: tokens.0.unwrap_or_default(),
+        output_tokens: tokens.1.unwrap_or_default(),
+        input_tokens_reported: tokens.0.is_some(),
+        output_tokens_reported: tokens.1.is_some(),
+        duration_ms: duration,
+    }
+}
+
+fn retryable(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::PAYMENT_REQUIRED
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status.is_server_error()
+}
+
+fn cooldown_status(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::BAD_GATEWAY
+        || status == StatusCode::SERVICE_UNAVAILABLE
+        || status == StatusCode::GATEWAY_TIMEOUT
+}
+
+fn account_cooldown_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::PAYMENT_REQUIRED
+            | StatusCode::FORBIDDEN
+            | StatusCode::TOO_MANY_REQUESTS
+    )
+}
+
+fn cooldown_error(retry_after_seconds: u64) -> Response {
+    let seconds = retry_after_seconds.clamp(1, 300);
+    let mut response = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("All providers for this model are cooling down; retry in {seconds} seconds"),
+        "provider_cooldown",
+    );
+    set_retry_after(&mut response, seconds);
+    response
+}
+
+fn set_retry_after(response: &mut Response, seconds: u64) {
+    let seconds = seconds.clamp(1, 300);
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+}
+
+fn endpoint(base: &str, format: ApiFormat, models: bool) -> String {
+    let path = match format {
+        ApiFormat::OpenAi => {
+            if models {
+                "models"
+            } else {
+                "chat/completions"
+            }
+        }
+        ApiFormat::Anthropic => {
+            if models {
+                "models"
+            } else {
+                "messages"
+            }
+        }
+    };
+    let trimmed = base.trim_end_matches('/');
+    let trimmed = trimmed
+        .strip_suffix("/chat/completions")
+        .or_else(|| trimmed.strip_suffix("/messages"))
+        .or_else(|| trimmed.strip_suffix("/models"))
+        .unwrap_or(trimmed);
+    let path_is_root = url::Url::parse(trimmed)
+        .ok()
+        .is_some_and(|url| url.path().trim_matches('/').is_empty());
+    if path_is_root {
+        format!("{trimmed}/v1/{path}")
+    } else {
+        format!("{trimmed}/{path}")
+    }
+}
+
+fn auth_headers(
+    request: reqwest::RequestBuilder,
+    format: ApiFormat,
+    token: &str,
+) -> reqwest::RequestBuilder {
+    if token.is_empty() {
+        return request;
+    }
+    match format {
+        ApiFormat::OpenAi => request.bearer_auth(token),
+        ApiFormat::Anthropic => request
+            .header("x-api-key", token)
+            .header("anthropic-version", "2023-06-01"),
+    }
+}
+
+async fn credential_for(
+    state: &AppState,
+    provider: Provider,
+) -> Result<(Provider, String), String> {
+    let (accounts, _) = state.account_candidates(&provider).await;
+    let Some(account) = accounts.into_iter().next() else {
+        return Err("No enabled credential account is available".to_owned());
+    };
+    let (provider, _, token) = credential_for_account(state, provider, account).await?;
+    Ok((provider, token))
+}
+
+async fn credential_for_account(
+    state: &AppState,
+    provider: Provider,
+    mut account: CredentialAccount,
+) -> Result<(Provider, CredentialAccount, String), String> {
+    let mut credential_provider = provider.clone();
+    credential_provider.api_key = account.api_key.clone();
+    credential_provider.oauth = account.oauth.clone();
+    let (credential_provider, token) = credential_for_single(credential_provider).await?;
+    let changed = account.api_key != credential_provider.api_key
+        || account
+            .oauth
+            .as_ref()
+            .and_then(|o| o.access_token.as_deref())
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|o| o.access_token.as_deref())
+        || account
+            .oauth
+            .as_ref()
+            .and_then(|o| o.refresh_token.as_deref())
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|o| o.refresh_token.as_deref())
+        || account.oauth.as_ref().and_then(|o| o.expires_at)
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|o| o.expires_at);
+    if changed {
+        account.api_key = credential_provider.api_key;
+        account.oauth = credential_provider.oauth;
+        state
+            .replace_account(&provider.id, account.clone())
+            .await
+            .map_err(|_| "OAuth token refreshed but could not persist configuration".to_owned())?;
+    }
+    Ok((provider, account, token))
+}
+
+async fn credential_for_single(mut provider: Provider) -> Result<(Provider, String), String> {
+    let needs_refresh = provider.oauth.as_ref().is_some_and(|oauth| {
+        oauth
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+            && (oauth.access_token.as_deref().is_none_or(str::is_empty)
+                || oauth
+                    .expires_at
+                    .is_some_and(|expiry| expiry <= Utc::now() + ChronoDuration::seconds(60)))
+    });
+    if needs_refresh {
+        let oauth = provider
+            .oauth
+            .clone()
+            .ok_or("OAuth credentials are missing")?;
+        let token_url = oauth
+            .token_url
+            .as_deref()
+            .ok_or("OAuth token URL is not configured")?;
+        let parsed_token_url = validate_endpoint(token_url)
+            .map_err(|_| "OAuth token URL must use HTTPS or localhost")?;
+        if parsed_token_url.query().is_some() {
+            return Err("OAuth token URL must not contain a query string".to_owned());
+        }
+        let refresh_token = oauth
+            .refresh_token
+            .as_deref()
+            .ok_or("OAuth refresh token is missing")?;
+        let mut form = vec![
+            ("grant_type", "refresh_token".to_owned()),
+            ("refresh_token", refresh_token.to_owned()),
+        ];
+        if let Some(value) = oauth.client_id.as_deref() {
+            form.push(("client_id", value.to_owned()));
+        }
+        if let Some(value) = oauth.client_secret.as_deref() {
+            form.push(("client_secret", value.to_owned()));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "OAuth token refresh client could not be initialized".to_owned())?;
+        let response = client
+            .post(parsed_token_url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|_| "OAuth token refresh request failed".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "OAuth token refresh returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        const TOKEN_RESPONSE_LIMIT: usize = 1_048_576;
+        if response
+            .content_length()
+            .is_some_and(|length| length > TOKEN_RESPONSE_LIMIT as u64)
+        {
+            return Err("OAuth token refresh response is too large".to_owned());
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|_| "OAuth token refresh response could not be read".to_owned())?;
+            if bytes.len().saturating_add(chunk.len()) > TOKEN_RESPONSE_LIMIT {
+                return Err("OAuth token refresh response is too large".to_owned());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "OAuth token refresh returned invalid JSON".to_owned())?;
+        let access = body
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|token| {
+                !token.is_empty() && token.len() <= 16_384 && !token.chars().any(char::is_control)
+            })
+            .ok_or("OAuth refresh response has no valid access_token")?
+            .to_owned();
+        let expires_at = body
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .map(|seconds| Utc::now() + ChronoDuration::seconds(seconds.min(315_360_000) as i64));
+        let mut updated = oauth;
+        updated.access_token = Some(access);
+        if let Some(token) = body.get("refresh_token").and_then(Value::as_str) {
+            if token.is_empty() || token.len() > 16_384 || token.chars().any(char::is_control) {
+                return Err("OAuth refresh response has an invalid refresh_token".to_owned());
+            }
+            updated.refresh_token = Some(token.to_owned());
+        }
+        updated.expires_at = expires_at;
+        provider.oauth = Some(updated);
+    }
+    let token = provider
+        .oauth
+        .as_ref()
+        .filter(|oauth| {
+            oauth
+                .expires_at
+                .is_none_or(|expiry| expiry > Utc::now() + ChronoDuration::seconds(60))
+        })
+        .and_then(|oauth| oauth.access_token.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| provider.api_key.clone())
+        .unwrap_or_default();
+    if token.is_empty()
+        && provider.oauth.as_ref().is_some_and(|oauth| {
+            oauth
+                .access_token
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+                && oauth
+                    .expires_at
+                    .is_some_and(|expiry| expiry <= Utc::now() + ChronoDuration::seconds(60))
+        })
+    {
+        return Err("OAuth access token expired and no refresh token is available".to_owned());
+    }
+    if token.is_empty()
+        && provider.oauth.as_ref().is_some_and(|oauth| {
+            oauth
+                .authorization_url
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+        })
+    {
+        return Err(
+            "OAuth authorization has not been completed or the access token expired".to_owned(),
+        );
+    }
+    Ok((provider, token))
+}
+
+async fn test_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let Some(provider) = state.find_provider(&id).await else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    let (provider, token) = match credential_for(&state, provider).await {
+        Ok(pair) => pair,
+        Err(message) => return error(StatusCode::BAD_GATEWAY, message, "upstream_error"),
+    };
+    let request = auth_headers(
+        state
+            .0
+            .client
+            .get(endpoint(&provider.base_url, provider.format, true)),
+        provider.format,
+        &token,
+    );
+    match request.send().await {
+        Ok(response) => {
+            state
+                .observe_provider_quota(&provider.id, response.headers())
+                .await;
+            let status = response.status();
+            Json(json!({"ok":status.is_success(),"status":status.as_u16(),"message":if status.is_success() { "Provider responded to a non-billable models check" } else { "Provider returned an error" }})).into_response()
+        }
+        Err(_) => Json(json!({"ok":false,"message":"Could not reach provider"})).into_response(),
+    }
+}
+
+const MODEL_LIST_RESPONSE_LIMIT: usize = 1_048_576;
+const MAX_DISCOVERED_MODELS: usize = 500;
+
+#[derive(Deserialize)]
+struct ImportModelsInput {
+    models: Vec<crate::config::ModelMapping>,
+}
+
+async fn discover_provider_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let Some(provider) = state.find_provider(&id).await else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    if provider.format != ApiFormat::OpenAi {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Model discovery is available for OpenAI-compatible providers only",
+            "invalid_request_error",
+        );
+    }
+    if provider.base_url.len() > 2048 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provider base URL is too long",
+            "invalid_request_error",
+        );
+    }
+    if validate_base_url(&provider.base_url).is_err() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provider base URL is invalid for model discovery",
+            "invalid_request_error",
+        );
+    }
+    let parsed = match url::Url::parse(&provider.base_url) {
+        Ok(url) => url,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Provider base URL is invalid",
+                "invalid_request_error",
+            );
+        }
+    };
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provider base URL must not contain a query or fragment",
+            "invalid_request_error",
+        );
+    }
+
+    let (provider, token) = match credential_for(&state, provider).await {
+        Ok(credentials) => credentials,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider credentials are unavailable",
+                "upstream_error",
+            );
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Model discovery is temporarily unavailable",
+                "server_error",
+            );
+        }
+    };
+    let request = auth_headers(
+        client.get(endpoint(&provider.base_url, ApiFormat::OpenAi, true)),
+        ApiFormat::OpenAi,
+        &token,
+    );
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not reach the provider models endpoint",
+                "upstream_error",
+            );
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            format!("Provider models endpoint returned HTTP {}", status.as_u16()),
+            "upstream_error",
+        );
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MODEL_LIST_RESPONSE_LIMIT as u64)
+    {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "Provider models response exceeds the 1 MiB limit",
+            "upstream_error",
+        );
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Provider models response could not be read",
+                    "upstream_error",
+                );
+            }
+        };
+        if body.len().saturating_add(chunk.len()) > MODEL_LIST_RESPONSE_LIMIT {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider models response exceeds the 1 MiB limit",
+                "upstream_error",
+            );
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body: Value = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider returned an invalid models response",
+                "upstream_error",
+            );
+        }
+    };
+    let Some(entries) = body.get("data").and_then(Value::as_array) else {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "Provider returned an unsupported models response",
+            "upstream_error",
+        );
+    };
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let secrets = [
+        Some(token.as_str()),
+        provider.api_key.as_deref(),
+        provider
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.access_token.as_deref()),
+        provider
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.refresh_token.as_deref()),
+        provider
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.client_secret.as_deref()),
+    ];
+    for entry in entries {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.is_empty()
+            || id.len() > 512
+            || id.chars().any(char::is_control)
+            || secrets
+                .iter()
+                .flatten()
+                .any(|secret| !secret.is_empty() && id.contains(secret))
+        {
+            continue;
+        }
+        if seen.insert(id.to_owned()) {
+            if models.len() >= MAX_DISCOVERED_MODELS {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Provider returned more than 500 models",
+                    "upstream_error",
+                );
+            }
+            models.push(id.to_owned());
+        }
+    }
+    Json(json!({"models":models})).into_response()
+}
+
+async fn import_provider_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ImportModelsInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    if input.models.is_empty() || input.models.len() > MAX_DISCOVERED_MODELS {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Select between 1 and 500 model mappings to import",
+            "invalid_request_error",
+        );
+    }
+    let mut aliases = std::collections::HashSet::new();
+    let mut models = Vec::with_capacity(input.models.len());
+    for model in input.models {
+        let alias = model.alias.trim();
+        if alias.is_empty()
+            || alias.len() > 80
+            || alias.chars().any(char::is_control)
+            || model.upstream.is_empty()
+            || model.upstream.len() > 512
+            || model.upstream.chars().any(char::is_control)
+            || !aliases.insert(alias.to_owned())
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Model aliases must be unique and mappings must contain valid values",
+                "invalid_request_error",
+            );
+        }
+        models.push(crate::config::ModelMapping {
+            alias: alias.to_owned(),
+            upstream: model.upstream,
+        });
+    }
+
+    let config = state.config_snapshot().await;
+    if models
+        .iter()
+        .any(|model| config.combos.iter().any(|combo| combo.name == model.alias))
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "A model alias cannot use an existing combo name",
+            "invalid_request_error",
+        );
+    }
+    let Some(mut provider) = config
+        .providers
+        .into_iter()
+        .find(|provider| provider.id == id)
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    for model in &models {
+        if let Some(existing) = provider
+            .models
+            .iter_mut()
+            .find(|existing| existing.alias == model.alias)
+        {
+            existing.upstream = model.upstream.clone();
+        } else {
+            provider.models.push(model.clone());
+        }
+    }
+    match state.replace_provider(provider).await {
+        Ok(()) => Json(json!({"ok":true,"imported":models.len()})).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save imported model mappings",
+            "server_error",
+        ),
+    }
+}
+
+async fn start_oauth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let Some(provider) = state.find_provider(&id).await else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    let Some(account) = provider
+        .credential_accounts()
+        .into_iter()
+        .find(|account| account.oauth.is_some())
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "OAuth is not configured for this provider",
+            "invalid_request_error",
+        );
+    };
+    let Some(oauth) = account.oauth.clone() else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "OAuth is not configured for this account",
+            "invalid_request_error",
+        );
+    };
+    if let Err(message) = validate_oauth_config(Some(&oauth)) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+
+    let flow_state = Uuid::new_v4().simple().to_string();
+    let code_verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let authorization_url =
+        match build_authorization_url(&oauth, &flow_state, &pkce_challenge(&code_verifier)) {
+            Ok(url) => url,
+            Err(message) => {
+                return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+            }
+        };
+    let mut pending = state.0.oauth_pending.lock().await;
+    let now = std::time::Instant::now();
+    pending.retain(|_, flow| flow.expires_at > now);
+    if pending.len() >= 128 {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pending OAuth flows; wait a few minutes and retry",
+            "rate_limit_error",
+        );
+    }
+    pending.insert(
+        flow_state,
+        PendingOAuth {
+            provider_id: provider.id,
+            account_id: account.id,
+            config: oauth,
+            code_verifier,
+            expires_at: now + FLOW_TTL,
+        },
+    );
+    let mut response = Json(json!({"authorization_url":authorization_url})).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn oauth_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let params = match parse_callback_query(raw_query.as_deref()) {
+        Ok(params) => params,
+        Err(_) => return oauth_callback_error(StatusCode::BAD_REQUEST),
+    };
+    let pending_flow = {
+        let mut flows = state.0.oauth_pending.lock().await;
+        let Some(flow) = flows.get(&params.state).cloned() else {
+            return oauth_callback_error(StatusCode::BAD_REQUEST);
+        };
+        if flow.expires_at <= std::time::Instant::now() {
+            flows.remove(&params.state);
+            return oauth_callback_error(StatusCode::BAD_REQUEST);
+        }
+        if !validate_callback_host(
+            headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok()),
+            flow.config.redirect_uri.as_deref().unwrap_or_default(),
+        ) {
+            return oauth_callback_error(StatusCode::BAD_REQUEST);
+        }
+        flows.remove(&params.state);
+        flow
+    };
+    if params.error.is_some() {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    }
+    let Some(code) = params.code else {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    };
+    let Some(mut provider) = state.find_provider(&pending_flow.provider_id).await else {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    };
+    let Some(mut account) = provider
+        .credential_accounts()
+        .into_iter()
+        .find(|account| account.id == pending_flow.account_id)
+    else {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    };
+    let Some(current_oauth) = account.oauth.as_ref() else {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    };
+    if !same_oauth_setup(current_oauth, &pending_flow.config) {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    }
+    let token_url = match pending_flow.config.token_url.as_deref() {
+        Some(url) => match validate_endpoint(url) {
+            Ok(parsed) if parsed.query().is_none() => parsed,
+            _ => return oauth_callback_error(StatusCode::BAD_REQUEST),
+        },
+        None => return oauth_callback_error(StatusCode::BAD_REQUEST),
+    };
+    let redirect_uri = pending_flow
+        .config
+        .redirect_uri
+        .as_deref()
+        .unwrap_or_default();
+    let client_id = pending_flow.config.client_id.as_deref().unwrap_or_default();
+    let mut form = vec![
+        ("grant_type", "authorization_code".to_owned()),
+        ("code", code),
+        ("redirect_uri", redirect_uri.to_owned()),
+        ("client_id", client_id.to_owned()),
+        ("code_verifier", pending_flow.code_verifier),
+    ];
+    if let Some(client_secret) = pending_flow.config.client_secret.as_deref() {
+        form.push(("client_secret", client_secret.to_owned()));
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return oauth_callback_error(StatusCode::BAD_GATEWAY),
+    };
+    let response = match client.post(token_url).form(&form).send().await {
+        Ok(response) if response.status().is_success() => response,
+        _ => return oauth_callback_error(StatusCode::BAD_GATEWAY),
+    };
+    const TOKEN_RESPONSE_LIMIT: usize = 1_048_576;
+    if response
+        .content_length()
+        .is_some_and(|length| length > TOKEN_RESPONSE_LIMIT as u64)
+    {
+        return oauth_callback_error(StatusCode::BAD_GATEWAY);
+    }
+    let bytes = match response.bytes().await {
+        Ok(bytes) if bytes.len() <= TOKEN_RESPONSE_LIMIT => bytes,
+        _ => return oauth_callback_error(StatusCode::BAD_GATEWAY),
+    };
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(_) => return oauth_callback_error(StatusCode::BAD_GATEWAY),
+    };
+    let Some(access_token) = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|token| {
+            !token.is_empty() && token.len() <= 16_384 && !token.chars().any(char::is_control)
+        })
+    else {
+        return oauth_callback_error(StatusCode::BAD_GATEWAY);
+    };
+    let mut updated = pending_flow.config;
+    updated.access_token = Some(access_token.to_owned());
+    if let Some(refresh_token) = body.get("refresh_token").and_then(Value::as_str) {
+        if refresh_token.is_empty()
+            || refresh_token.len() > 16_384
+            || refresh_token.chars().any(char::is_control)
+        {
+            return oauth_callback_error(StatusCode::BAD_GATEWAY);
+        }
+        updated.refresh_token = Some(refresh_token.to_owned());
+    }
+    if let Some(seconds) = body.get("expires_in").and_then(Value::as_u64) {
+        let capped = seconds.min(315_360_000);
+        updated.expires_at = Some(Utc::now() + ChronoDuration::seconds(capped as i64));
+    } else {
+        updated.expires_at = None;
+    }
+    account.oauth = Some(updated);
+    provider.materialize_legacy_account();
+    let Some(stored) = provider
+        .accounts
+        .iter_mut()
+        .find(|stored| stored.id == account.id)
+    else {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    };
+    *stored = account;
+    if state.replace_provider(provider).await.is_err() {
+        return oauth_callback_error(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    oauth_callback_success()
+}
+
+fn same_oauth_setup(current: &OAuthConfig, pending: &OAuthConfig) -> bool {
+    current.authorization_url == pending.authorization_url
+        && current.token_url == pending.token_url
+        && current.client_id == pending.client_id
+        && current.client_secret == pending.client_secret
+        && current.redirect_uri == pending.redirect_uri
+        && current.scope == pending.scope
+}
+
+fn oauth_callback_success() -> Response {
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, "/")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("referrer-policy", "no-referrer")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
+}
+
+fn oauth_callback_error(status: StatusCode) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("referrer-policy", "no-referrer")
+        .body(Body::from(
+            "OAuth authorization failed. Return to D-router and try again.",
+        ))
+        .unwrap_or_else(|_| status.into_response())
+}
+
+fn safe_text(text: &str, limit: usize) -> String {
+    let mut output: String = text.chars().take(limit).collect();
+    if text.chars().count() > limit {
+        output.push('…');
+    }
+    output.replace(['\n', '\r'], " ")
+}
+
+fn safe_upstream_text(text: &str, limit: usize, provider: &Provider) -> String {
+    let mut redacted = text.to_owned();
+    for account in provider.credential_accounts() {
+        let oauth = account.oauth.as_ref();
+        for secret in [
+            account.api_key.as_deref(),
+            oauth.and_then(|value| value.access_token.as_deref()),
+            oauth.and_then(|value| value.refresh_token.as_deref()),
+            oauth.and_then(|value| value.client_secret.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|secret| !secret.is_empty())
+        {
+            redacted = redacted.replace(secret, "[redacted]");
+        }
+    }
+    safe_text(&redacted, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        ApiFormat, AppConfig, ComboStrategy, ComboTarget, ModelCombo, ModelMapping, OAuthConfig,
+        Provider, Tier,
+    };
+    use axum::extract::Form;
+    use std::time::Duration;
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+    use tower::ServiceExt;
+    use url::Url;
+
+    async fn capture_webhook(
+        State(seen): State<Arc<Mutex<Vec<Value>>>>,
+        Json(payload): Json<Value>,
+    ) -> StatusCode {
+        seen.lock().unwrap().push(payload);
+        StatusCode::NO_CONTENT
+    }
+
+    #[test]
+    fn embedded_account_validation_requires_unique_ids_and_credentials() {
+        let account = CredentialAccount {
+            id: "acct-1".to_owned(),
+            name: "Primary".to_owned(),
+            api_key: Some("key-value-that-must-not-appear-in-errors".to_owned()),
+            ..CredentialAccount::default()
+        };
+        assert!(validate_embedded_accounts(std::slice::from_ref(&account)).is_ok());
+
+        let mut duplicate = account.clone();
+        duplicate.name = "Secondary".to_owned();
+        let error = validate_embedded_accounts(&[account, duplicate]).unwrap_err();
+        assert!(error.contains("unique"));
+        assert!(!error.contains("key-value-that-must-not-appear-in-errors"));
+
+        let empty = CredentialAccount {
+            id: "acct-empty".to_owned(),
+            ..CredentialAccount::default()
+        };
+        let error = validate_embedded_accounts(&[empty]).unwrap_err();
+        assert!(error.contains("credential"));
+    }
+
+    async fn mock_oauth_token(
+        State(verifier_seen): State<Arc<Mutex<Option<String>>>>,
+        Form(fields): Form<HashMap<String, String>>,
+    ) -> Json<Value> {
+        assert_eq!(
+            fields.get("grant_type").map(String::as_str),
+            Some("authorization_code")
+        );
+        assert_eq!(
+            fields.get("client_id").map(String::as_str),
+            Some("client-test")
+        );
+        assert_eq!(fields.get("code").map(String::as_str), Some("mock-code"));
+        assert!(
+            fields
+                .get("client_secret")
+                .is_some_and(|secret| secret == "client-secret")
+        );
+        *verifier_seen.lock().unwrap() = fields.get("code_verifier").cloned();
+        Json(json!({
+            "access_token":"access-test-token",
+            "refresh_token":"refresh-test-token",
+            "expires_in":3600,
+            "token_type":"Bearer"
+        }))
+    }
+
+    #[derive(Clone)]
+    struct ModelsMockState {
+        authorization: Arc<Mutex<Option<String>>>,
+        status: Arc<Mutex<StatusCode>>,
+        body: Arc<Mutex<String>>,
+        chunked: Arc<std::sync::atomic::AtomicBool>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn mock_models_endpoint(
+        State(mock): State<ModelsMockState>,
+        headers: HeaderMap,
+    ) -> Response {
+        mock.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *mock.authorization.lock().unwrap() = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let status = *mock.status.lock().unwrap();
+        let body = mock.body.lock().unwrap().clone();
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json");
+        if status.is_redirection() {
+            builder = builder.header(header::LOCATION, "/redirect-target");
+        }
+        if mock.chunked.load(std::sync::atomic::Ordering::SeqCst) {
+            let chunks: Vec<_> = body
+                .as_bytes()
+                .chunks(32_768)
+                .map(|chunk| {
+                    Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::copy_from_slice(
+                        chunk,
+                    ))
+                })
+                .collect();
+            builder
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap()
+        } else {
+            builder.body(Body::from(body)).unwrap()
+        }
+    }
+
+    #[derive(Clone)]
+    struct ComboMockState {
+        calls: Arc<Mutex<Vec<String>>>,
+        first_status: Arc<Mutex<StatusCode>>,
+    }
+
+    #[derive(Clone)]
+    struct AccountMockState {
+        calls: Arc<Mutex<Vec<String>>>,
+        reject_all: bool,
+    }
+
+    async fn mock_account_chat(
+        State(mock): State<AccountMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        mock.calls.lock().unwrap().push(token.clone());
+        if mock.reject_all || token == "bad-account-secret" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":{"message":format!("rejected {token}")}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "id":"account-test",
+            "object":"chat.completion",
+            "created":1,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"account fallback ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response()
+    }
+
+    async fn mock_combo_openai(
+        State(mock): State<ComboMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        mock.calls.lock().unwrap().push(format!("openai:{model}"));
+        if model == "first-upstream" {
+            let status = *mock.first_status.lock().unwrap();
+            return (
+                status,
+                Json(json!({"error":{"message":"first target failed"}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "id":"chatcmpl-mock",
+            "object":"chat.completion",
+            "created":1,
+            "model":model,
+            "choices":[{"index":0,"message":{"role":"assistant","content":"openai fallback"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
+        }))
+        .into_response()
+    }
+
+    async fn mock_combo_anthropic(
+        State(mock): State<ComboMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        mock.calls
+            .lock()
+            .unwrap()
+            .push(format!("anthropic:{model}"));
+        Json(json!({
+            "id":"msg-mock",
+            "type":"message",
+            "role":"assistant",
+            "model":model,
+            "content":[{"type":"text","text":"anthropic fallback"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":2,"output_tokens":3}
+        }))
+        .into_response()
+    }
+
+    fn mock_sse_response(body: &str) -> Response {
+        let chunks = body
+            .as_bytes()
+            .chunks(23)
+            .map(|chunk| Ok::<_, std::convert::Infallible>(bytes::Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .unwrap()
+    }
+
+    async fn mock_openai_stream() -> Response {
+        mock_sse_response(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"openai-message-canary\"},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n\
+             data: [DONE]\n\n",
+        )
+    }
+
+    async fn mock_anthropic_stream() -> Response {
+        mock_sse_response(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"usage\":{\"input_tokens\":13}}}\n\n\
+             event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+             event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"anthropic-message-canary\"}}\n\n\
+             event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+             event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n\
+             event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        )
+    }
+
+    fn combo_provider(
+        id: &str,
+        name: &str,
+        base_url: &str,
+        format: ApiFormat,
+        alias: &str,
+        upstream: &str,
+    ) -> Provider {
+        Provider {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            base_url: base_url.to_owned(),
+            format,
+            tier: Tier::Subscription,
+            priority: 0,
+            enabled: true,
+            models: vec![ModelMapping {
+                alias: alias.to_owned(),
+                upstream: upstream.to_owned(),
+            }],
+            api_key: None,
+            oauth: None,
+            accounts: Vec::new(),
+            account_selection: crate::config::AccountSelection::RoundRobin,
+            monthly_budget_usd: None,
+        }
+    }
+
+    fn combo_targets() -> Vec<ComboTarget> {
+        vec![
+            ComboTarget {
+                provider_id: "p-openai".to_owned(),
+                model_alias: "primary".to_owned(),
+            },
+            ComboTarget {
+                provider_id: "p-anthropic".to_owned(),
+                model_alias: "backup".to_owned(),
+            },
+        ]
+    }
+
+    fn combo_config(base_url: &str, combos: Vec<ModelCombo>) -> AppConfig {
+        AppConfig {
+            providers: vec![
+                combo_provider(
+                    "p-openai",
+                    "OpenAI test",
+                    base_url,
+                    ApiFormat::OpenAi,
+                    "primary",
+                    "first-upstream",
+                ),
+                combo_provider(
+                    "p-anthropic",
+                    "Anthropic test",
+                    base_url,
+                    ApiFormat::Anthropic,
+                    "backup",
+                    "backup-upstream",
+                ),
+            ],
+            combos,
+            max_attempts: 12,
+            ..AppConfig::default()
+        }
+    }
+
+    fn json_request(method: &str, uri: &str, body: &Value) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap()
+    }
+
+    fn bearer_json_request(
+        method: &str,
+        uri: &str,
+        body: &Value,
+        token: &str,
+    ) -> axum::http::Request<Body> {
+        let mut request = json_request(method, uri, body);
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        request
+    }
+
+    async fn response_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn oauth_configuration_requires_secure_complete_code_flow_endpoints() {
+        let mut oauth = OAuthConfig {
+            authorization_url: Some("https://auth.example.test/authorize".to_owned()),
+            token_url: Some("https://auth.example.test/token".to_owned()),
+            client_id: Some("client".to_owned()),
+            redirect_uri: Some("http://127.0.0.1:20128/oauth/callback".to_owned()),
+            ..OAuthConfig::default()
+        };
+        assert!(validate_oauth_config(Some(&oauth)).is_ok());
+
+        oauth.token_url = Some("https://auth.example.test/token?access=bad".to_owned());
+        assert!(validate_oauth_config(Some(&oauth)).is_err());
+        oauth.token_url = Some("http://auth.example.test/token".to_owned());
+        assert!(validate_oauth_config(Some(&oauth)).is_err());
+        oauth.token_url = Some("https://auth.example.test/token".to_owned());
+        oauth.redirect_uri = None;
+        assert!(validate_oauth_config(Some(&oauth)).is_err());
+    }
+
+    #[test]
+    fn endpoint_adds_v1_for_standard_bases() {
+        assert_eq!(
+            endpoint("https://example.test/v1", ApiFormat::OpenAi, false),
+            "https://example.test/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://example.test", ApiFormat::Anthropic, false),
+            "https://example.test/v1/messages"
+        );
+        assert_eq!(
+            endpoint(
+                "https://example.test/v1/messages",
+                ApiFormat::Anthropic,
+                false
+            ),
+            "https://example.test/v1/messages"
+        );
+        assert_eq!(
+            endpoint(
+                "https://example.test/v1/messages",
+                ApiFormat::Anthropic,
+                true
+            ),
+            "https://example.test/v1/models"
+        );
+        assert_eq!(
+            endpoint("https://example.test/v1/models", ApiFormat::OpenAi, false),
+            "https://example.test/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint(
+                "https://example.test/v1/chat/completions",
+                ApiFormat::OpenAi,
+                true
+            ),
+            "https://example.test/v1/models"
+        );
+        assert_eq!(
+            endpoint(
+                "https://generativelanguage.googleapis.com/v1beta/openai/",
+                ApiFormat::OpenAi,
+                true
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        );
+        assert_eq!(
+            endpoint(
+                "https://generativelanguage.googleapis.com/v1beta/openai/",
+                ApiFormat::OpenAi,
+                false
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_discovery_uses_saved_auth_parses_gemini_shape_and_imports_aliases() {
+        let gemini_models = json!({
+            "object":"list",
+            "data":[
+                {"id":"gemini-2.5-flash","object":"model","owned_by":"google"},
+                {"id":"gemini-2.5-pro","object":"model","owned_by":"google"},
+                {"id":"gemini-2.5-flash","object":"model","owned_by":"google"}
+            ]
+        });
+        let mock = ModelsMockState {
+            authorization: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(StatusCode::OK)),
+            body: Arc::new(Mutex::new(gemini_models.to_string())),
+            chunked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_mock = mock.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1beta/openai/models", get(mock_models_endpoint))
+                    .route("/redirect-target", get(mock_models_endpoint))
+                    .with_state(server_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let mut provider = combo_provider(
+            "gemini",
+            "Gemini compatible",
+            &format!("http://{address}/v1beta/openai/"),
+            ApiFormat::OpenAi,
+            "old-alias",
+            "old-model",
+        );
+        provider.models.clear();
+        provider.api_key = Some("provider-secret-for-test".to_owned());
+        let config = AppConfig {
+            providers: vec![provider],
+            ..AppConfig::default()
+        };
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-models-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(config, config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-test-token".to_owned());
+
+        let unauthorized_request =
+            json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        assert_eq!(
+            app(state.clone())
+                .oneshot(unauthorized_request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let response = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = response_json(response).await;
+        assert_eq!(
+            response["models"],
+            json!(["gemini-2.5-flash", "gemini-2.5-pro"])
+        );
+        assert!(!response.to_string().contains("provider-secret-for-test"));
+        assert_eq!(
+            mock.authorization.lock().unwrap().as_deref(),
+            Some("Bearer provider-secret-for-test")
+        );
+
+        let mut oauth_provider = state.find_provider("gemini").await.unwrap();
+        oauth_provider.oauth = Some(OAuthConfig {
+            access_token: Some("oauth-secret-for-test".to_owned()),
+            ..OAuthConfig::default()
+        });
+        state.replace_provider(oauth_provider).await.unwrap();
+        let mut oauth_request =
+            json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        oauth_request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        assert_eq!(
+            app(state.clone())
+                .oneshot(oauth_request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            mock.authorization.lock().unwrap().as_deref(),
+            Some("Bearer oauth-secret-for-test")
+        );
+
+        let mut request = json_request(
+            "POST",
+            "/api/providers/gemini/models/import",
+            &json!({"models":[{"alias":"flash","upstream":"gemini-2.5-flash"}]}),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let imported = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(imported.status(), StatusCode::OK);
+        assert_eq!(response_json(imported).await["imported"], 1);
+        let saved = state.find_provider("gemini").await.unwrap();
+        assert_eq!(saved.models[0].alias, "flash");
+        assert_eq!(saved.models[0].upstream, "gemini-2.5-flash");
+
+        *mock.status.lock().unwrap() = StatusCode::UNAUTHORIZED;
+        *mock.body.lock().unwrap() = r#"{"error":"provider-secret-in-error-body"}"#.to_owned();
+        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let failed = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+        let failed = response_json(failed).await.to_string();
+        assert!(!failed.contains("provider-secret-for-test"));
+        assert!(!failed.contains("provider-secret-in-error-body"));
+
+        *mock.status.lock().unwrap() = StatusCode::OK;
+        *mock.body.lock().unwrap() =
+            format!("{{\"data\":[]}}{}", " ".repeat(MODEL_LIST_RESPONSE_LIMIT));
+        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let oversized = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(oversized.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            response_json(oversized).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 MiB")
+        );
+        mock.chunked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let oversized_stream = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(oversized_stream.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            response_json(oversized_stream).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 MiB")
+        );
+
+        mock.chunked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *mock.status.lock().unwrap() = StatusCode::FOUND;
+        let calls_before = mock.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let redirect = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(redirect.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            mock.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before + 1
+        );
+
+        *mock.status.lock().unwrap() = StatusCode::OK;
+        *mock.body.lock().unwrap() = "not valid JSON provider-secret-for-test".to_owned();
+        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let invalid = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            !response_json(invalid)
+                .await
+                .to_string()
+                .contains("provider-secret-for-test")
+        );
+
+        *mock.body.lock().unwrap() = json!({"data":[{"id":"provider-secret-for-test"},{"id":"oauth-secret-for-test"},{"id":"safe-id"}]}).to_string();
+        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        let reflected = app(state).oneshot(request).await.unwrap();
+        assert_eq!(response_json(reflected).await["models"], json!(["safe-id"]));
+        server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[test]
+    fn retries_quota_and_provider_failures_but_not_bad_requests() {
+        assert!(retryable(StatusCode::PAYMENT_REQUIRED));
+        assert!(retryable(StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable(StatusCode::BAD_GATEWAY));
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::PAYMENT_REQUIRED,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(account_cooldown_status(status));
+        }
+        assert!(!retryable(StatusCode::BAD_REQUEST));
+        assert!(!retryable(StatusCode::UNPROCESSABLE_ENTITY));
+    }
+
+    #[test]
+    fn cooldown_is_limited_to_transient_upstream_failures() {
+        assert!(cooldown_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(cooldown_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(cooldown_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(!cooldown_status(StatusCode::UNAUTHORIZED));
+        assert!(!cooldown_status(StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn retry_after_is_parsed_and_capped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("45"));
+        assert_eq!(retry_after_delay(&headers), Some(Duration::from_secs(45)));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("900"));
+        assert_eq!(retry_after_delay(&headers), Some(Duration::from_secs(300)));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("invalid"));
+        assert_eq!(retry_after_delay(&headers), None);
+    }
+
+    #[test]
+    fn cooldown_error_returns_bounded_retry_after_header() {
+        let response = cooldown_error(900);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "300");
+    }
+
+    fn multi_account_config(base_url: &str) -> AppConfig {
+        let mut provider = combo_provider(
+            "account-provider",
+            "Account provider",
+            base_url,
+            ApiFormat::OpenAi,
+            "account-model",
+            "upstream-model",
+        );
+        provider.account_selection = crate::config::AccountSelection::Priority;
+        provider.accounts = vec![
+            CredentialAccount {
+                id: "bad".into(),
+                name: "Rejected key".into(),
+                enabled: true,
+                priority: 0,
+                api_key: Some("bad-account-secret".into()),
+                oauth: None,
+            },
+            CredentialAccount {
+                id: "good".into(),
+                name: "Backup key".into(),
+                enabled: true,
+                priority: 1,
+                api_key: Some("good-account-secret".into()),
+                oauth: None,
+            },
+        ];
+        AppConfig {
+            providers: vec![provider],
+            max_attempts: 4,
+            ..AppConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn account_auth_failure_falls_back_and_credentials_are_redacted() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock_calls = calls.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_account_chat))
+                    .with_state(AccountMockState {
+                        calls: mock_calls,
+                        reject_all: false,
+                    }),
+            )
+            .await
+            .unwrap();
+        });
+        let state = AppState::test_with_config(
+            multi_account_config(&format!("http://{address}/v1")),
+            std::path::PathBuf::new(),
+        );
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"account-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "account fallback ok"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["bad-account-secret", "good-account-secret"]
+        );
+        assert!(
+            state
+                .account_runtime_status("account-provider", "bad")
+                .await
+                .cooldown_remaining_seconds
+                .is_some()
+        );
+        upstream.abort();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock_calls = calls.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_account_chat))
+                    .with_state(AccountMockState {
+                        calls: mock_calls,
+                        reject_all: true,
+                    }),
+            )
+            .await
+            .unwrap();
+        });
+        let state = AppState::test_with_config(
+            multi_account_config(&format!("http://{address}/v1")),
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"account-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 32_768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("[redacted]"));
+        assert!(!body.contains("bad-account-secret"));
+        assert!(!body.contains("good-account-secret"));
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn named_combo_falls_back_in_order_for_openai_and_anthropic_clients() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first_status = Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS));
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status: first_status.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .route("/v1/messages", post(mock_combo_anthropic))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let state = AppState::test_with_config(
+            combo_config(
+                &base_url,
+                vec![ModelCombo {
+                    id: "combo-1".to_owned(),
+                    name: "named-combo".to_owned(),
+                    strategy: ComboStrategy::Sequential,
+                    targets: combo_targets(),
+                }],
+            ),
+            std::path::PathBuf::new(),
+        );
+
+        let models = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let models = response_json(models).await;
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "named-combo")
+        );
+
+        let openai = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"named-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(openai.status(), StatusCode::OK);
+        let openai = response_json(openai).await;
+        assert_eq!(openai["model"], "named-combo");
+        assert_eq!(
+            openai["choices"][0]["message"]["content"],
+            "anthropic fallback"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["openai:first-upstream", "anthropic:backup-upstream"]
+        );
+        let trace = state.recent_events().await;
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0].request_id, trace[1].request_id);
+        assert_eq!(trace[0].attempt_index, 2);
+        assert_eq!(trace[0].provider, "Anthropic test");
+        assert_eq!(trace[0].account_name, "Default account");
+        assert_eq!(trace[0].upstream_model, "backup-upstream");
+        assert_eq!(trace[0].failure_kind, None);
+        assert_eq!(trace[1].attempt_index, 1);
+        assert_eq!(trace[1].provider, "OpenAI test");
+        assert_eq!(trace[1].upstream_model, "first-upstream");
+        assert_eq!(trace[1].failure_kind.as_deref(), Some("http_error"));
+
+        calls.lock().unwrap().clear();
+        state.mark_provider_success("p-openai").await;
+        state.mark_account_success("p-openai", "default").await;
+        *first_status.lock().unwrap() = StatusCode::BAD_REQUEST;
+        let anthropic = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/messages",
+                &json!({"model":"named-combo","max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anthropic.status(), StatusCode::OK);
+        let anthropic = response_json(anthropic).await;
+        assert_eq!(anthropic["type"], "message");
+        assert_eq!(anthropic["model"], "named-combo");
+        assert_eq!(anthropic["content"][0]["text"], "anthropic fallback");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["openai:first-upstream", "anthropic:backup-upstream"]
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn round_robin_combo_falls_through_errors_and_skips_cooling_accounts() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first_status = Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS));
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .route("/v1/messages", post(mock_combo_anthropic))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let state = AppState::test_with_config(
+            combo_config(
+                &base_url,
+                vec![ModelCombo {
+                    id: "combo-rr".to_owned(),
+                    name: "rotating-combo".to_owned(),
+                    strategy: ComboStrategy::RoundRobin,
+                    targets: combo_targets(),
+                }],
+            ),
+            std::path::PathBuf::new(),
+        );
+
+        for expected_calls in [
+            vec!["openai:first-upstream", "anthropic:backup-upstream"],
+            vec![
+                "openai:first-upstream",
+                "anthropic:backup-upstream",
+                "anthropic:backup-upstream",
+            ],
+            vec![
+                "openai:first-upstream",
+                "anthropic:backup-upstream",
+                "anthropic:backup-upstream",
+                "anthropic:backup-upstream",
+            ],
+        ] {
+            let response = app(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    &json!({"model":"rotating-combo","messages":[{"role":"user","content":"hello"}]}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response_json(response).await;
+            assert_eq!(
+                body["choices"][0]["message"]["content"],
+                "anthropic fallback"
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                expected_calls
+                    .iter()
+                    .map(|call| call.to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let account_status = state.account_runtime_status("p-openai", "default").await;
+        assert_eq!(account_status.consecutive_failures, 1);
+        assert!(account_status.cooldown_remaining_seconds.is_some());
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_usage_from_both_mock_protocols_is_persisted_without_content_or_credentials()
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_openai_stream))
+                    .route("/v1/messages", post(mock_anthropic_stream)),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let mut openai = combo_provider(
+            "p-openai-stream",
+            "OpenAI stream",
+            &base_url,
+            ApiFormat::OpenAi,
+            "openai-stream",
+            "mock-openai",
+        );
+        openai.api_key = Some("openai-credential-canary".to_owned());
+        let mut anthropic = combo_provider(
+            "p-anthropic-stream",
+            "Anthropic stream",
+            &base_url,
+            ApiFormat::Anthropic,
+            "anthropic-stream",
+            "mock-anthropic",
+        );
+        anthropic.api_key = Some("anthropic-credential-canary".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![openai, anthropic],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        for model in ["openai-stream", "anthropic-stream"] {
+            let response = app(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    &json!({
+                        "model":model,
+                        "stream":true,
+                        "messages":[{"role":"user","content":"private-user-prompt-canary"}]
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 32_768)
+                .await
+                .unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            let expected = if model == "openai-stream" {
+                "openai-message-canary"
+            } else {
+                "anthropic-message-canary"
+            };
+            assert!(body.contains(expected));
+        }
+
+        let analytics = state.analytics("all").await.unwrap();
+        assert_eq!(analytics["summary"]["requests"], 2);
+        assert_eq!(analytics["summary"]["input_tokens"], 24);
+        assert_eq!(analytics["summary"]["output_tokens"], 16);
+        let recent = state.recent_events().await;
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().any(|event| {
+            event.model == "openai-stream" && event.input_tokens == 11 && event.output_tokens == 7
+        }));
+        assert!(recent.iter().any(|event| {
+            event.model == "anthropic-stream"
+                && event.input_tokens == 13
+                && event.output_tokens == 9
+        }));
+        let persisted = serde_json::to_string(&recent).unwrap();
+        for canary in [
+            "private-user-prompt-canary",
+            "openai-message-canary",
+            "anthropic-message-canary",
+            "openai-credential-canary",
+            "anthropic-credential-canary",
+        ] {
+            assert!(!persisted.contains(canary));
+        }
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn client_api_keys_are_admin_managed_hash_only_and_enforce_gateway_auth() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-client-keys-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(AppConfig::default(), config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-test-token".to_owned());
+
+        let unauthorized_list = app(state.clone())
+            .oneshot(json_request("GET", "/api/client-keys", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_list.status(), StatusCode::UNAUTHORIZED);
+
+        let created = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/client-keys",
+                &json!({"name":"Mobile app"}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = response_json(created).await;
+        let key_id = created["id"].as_str().unwrap().to_owned();
+        let secret = created["key"].as_str().unwrap().to_owned();
+        assert!(secret.starts_with("drk_"));
+
+        let listed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/api/client-keys",
+                &json!({}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        let listed = response_json(listed).await;
+        assert_eq!(listed["require_api_key"], true);
+        assert_eq!(listed["keys"][0]["id"], key_id);
+        assert_eq!(listed["keys"][0]["name"], "Mobile app");
+        let listed_text = listed.to_string();
+        assert!(!listed_text.contains(&secret));
+        assert!(!listed_text.contains("key_hash"));
+
+        let persisted = std::fs::read_to_string(&config_path).unwrap();
+        let stored: AppConfig = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(
+            stored.client_api_keys[0].key_hash,
+            hash_client_api_key(&secret)
+        );
+        assert!(!persisted.contains(&secret));
+
+        for token in [None, Some("drk_wrong-key")] {
+            let request = match token {
+                Some(token) => bearer_json_request("GET", "/v1/models", &json!({}), token),
+                None => json_request("GET", "/v1/models", &json!({})),
+            };
+            let response = app(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let accepted = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/v1/models",
+                &json!({}),
+                &secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+
+        let duplicate = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/client-keys",
+                &json!({"name":"mobile APP"}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
+        let disabled = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}"),
+                &json!({"enabled":false}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::OK);
+        let rejected = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/v1/models",
+                &json!({}),
+                &secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
+        let enabled = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}"),
+                &json!({"enabled":true}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(enabled.status(), StatusCode::OK);
+        let revoked = app(state.clone())
+            .oneshot(bearer_json_request(
+                "DELETE",
+                &format!("/api/client-keys/{key_id}"),
+                &json!({}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::OK);
+        let rejected = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/v1/models",
+                &json!({}),
+                &secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
+        let opened = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/client-keys/settings",
+                &json!({"require_api_key":false}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), StatusCode::OK);
+        let open_request = app(state)
+            .oneshot(json_request("GET", "/v1/models", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(open_request.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(config_path);
+
+        let legacy_path =
+            std::env::temp_dir().join(format!("d-router-legacy-key-{}.json", Uuid::new_v4()));
+        let mut legacy_state =
+            AppState::test_with_config(AppConfig::default(), legacy_path.clone());
+        Arc::get_mut(&mut legacy_state.0).unwrap().api_key = Some("legacy-master-key".to_owned());
+        let legacy_denied = app(legacy_state.clone())
+            .oneshot(json_request("GET", "/v1/models", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(legacy_denied.status(), StatusCode::UNAUTHORIZED);
+        let legacy_accepted = app(legacy_state)
+            .oneshot(bearer_json_request(
+                "GET",
+                "/v1/models",
+                &json!({}),
+                "legacy-master-key",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy_accepted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn provider_metadata_update_preserves_credentials_and_protects_combo_aliases() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-provider-update-{}.json", Uuid::new_v4()));
+        let mut config = combo_config("https://provider.example/v1", Vec::new());
+        config.providers[0].api_key = Some("preserved-provider-secret".to_owned());
+        config.combos.push(ModelCombo {
+            id: "combo-responder-id".to_owned(),
+            name: "responder".to_owned(),
+            strategy: Default::default(),
+            targets: vec![ComboTarget {
+                provider_id: "p-openai".to_owned(),
+                model_alias: "primary".to_owned(),
+            }],
+        });
+        let state = AppState::test_with_config(config, config_path.clone());
+        let update = json!({
+            "name":"Renamed provider",
+            "base_url":"https://provider-updated.example/v1/",
+            "format":"open_ai",
+            "tier":"cheap",
+            "priority":4,
+            "enabled":true,
+            "models":[{"alias":"primary","upstream":"new-upstream-model"}]
+        });
+
+        let updated = app(state.clone())
+            .oneshot(json_request("PUT", "/api/providers/p-openai", &update))
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated = response_json(updated).await;
+        assert_eq!(updated["id"], "p-openai");
+        assert_eq!(updated["ok"], true);
+
+        let provider = state.find_provider("p-openai").await.unwrap();
+        assert_eq!(provider.name, "Renamed provider");
+        assert_eq!(provider.base_url, "https://provider-updated.example/v1");
+        assert_eq!(provider.models[0].upstream, "new-upstream-model");
+        assert_eq!(
+            provider.api_key.as_deref(),
+            Some("preserved-provider-secret")
+        );
+
+        let removed_alias = json!({
+            "name":"Renamed provider",
+            "base_url":"https://provider-updated.example/v1",
+            "format":"open_ai",
+            "tier":"cheap",
+            "priority":4,
+            "enabled":true,
+            "models":[{"alias":"replacement","upstream":"replacement-model"}]
+        });
+        let rejected_alias = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/providers/p-openai",
+                &removed_alias,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected_alias.status(), StatusCode::CONFLICT);
+
+        let combo_name = json!({
+            "name":"Renamed provider",
+            "base_url":"https://provider-updated.example/v1",
+            "format":"open_ai",
+            "tier":"cheap",
+            "priority":4,
+            "enabled":true,
+            "models":[{"alias":"responder","upstream":"conflict-model"}]
+        });
+        let rejected_name = app(state.clone())
+            .oneshot(json_request("PUT", "/api/providers/p-openai", &combo_name))
+            .await
+            .unwrap();
+        assert_eq!(rejected_name.status(), StatusCode::CONFLICT);
+
+        let missing_provider = app(state.clone())
+            .oneshot(json_request("PUT", "/api/providers/missing", &update))
+            .await
+            .unwrap();
+        assert_eq!(missing_provider.status(), StatusCode::NOT_FOUND);
+
+        let listed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !response_json(listed)
+                .await
+                .to_string()
+                .contains("preserved-provider-secret")
+        );
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn account_admin_api_preserves_legacy_credentials_and_never_returns_secrets() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-account-{}.json", Uuid::new_v4()));
+        let mut config = combo_config("https://provider.example/v1", Vec::new());
+        config.providers[0].api_key = Some("legacy-account-secret".to_owned());
+        let state = AppState::test_with_config(config, config_path.clone());
+
+        let listed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let listed = response_json(listed).await;
+        assert_eq!(listed[0]["accounts"][0]["id"], "default");
+        let listed_text = listed.to_string();
+        assert!(!listed_text.contains("legacy-account-secret"));
+
+        let created = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/p-openai/accounts",
+                &json!({"name":"Second key","api_key":"new-account-secret","priority":1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let account_id = response_json(created).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let edited = app(state.clone()).oneshot(json_request("PUT", &format!("/api/providers/p-openai/accounts/{account_id}"), &json!({"name":"Rotated key","api_key":"rotated-account-secret","priority":-1,"enabled":false}))).await.unwrap();
+        assert_eq!(edited.status(), StatusCode::OK);
+        let selection = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/providers/p-openai/accounts/selection",
+                &json!({"selection":"priority"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(selection.status(), StatusCode::OK);
+
+        let listed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/providers/p-openai/accounts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let listed = response_json(listed).await;
+        assert_eq!(listed["selection"], "priority");
+        let edited_account = listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == account_id)
+            .unwrap();
+        assert_eq!(edited_account["name"], "Rotated key");
+        assert_eq!(edited_account["enabled"], false);
+        assert_eq!(edited_account["has_api_key"], true);
+        let listed_text = listed.to_string();
+        for secret in [
+            "legacy-account-secret",
+            "new-account-secret",
+            "rotated-account-secret",
+        ] {
+            assert!(!listed_text.contains(secret));
+        }
+
+        let deleted = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/providers/p-openai/accounts/{account_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let persisted_provider = state.find_provider("p-openai").await.unwrap();
+        assert!(persisted_provider.api_key.is_none());
+        assert_eq!(persisted_provider.accounts.len(), 1);
+        assert_eq!(persisted_provider.accounts[0].id, "default");
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn combo_admin_crud_validates_targets_and_updates_model_registry() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-combo-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            combo_config("https://provider.example/v1", Vec::new()),
+            config_path.clone(),
+        );
+        let invalid = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/combos",
+                &json!({"name":"bad-combo","targets":[{"provider_id":"missing","model_alias":"primary"},{"provider_id":"p-anthropic","model_alias":"backup"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let created = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/combos",
+                &json!({"name":"created-combo","targets":combo_targets()}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = response_json(created).await;
+        let id = created["id"].as_str().unwrap();
+        let listed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            response_json(listed).await["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "created-combo")
+        );
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted.combos[0].name, "created-combo");
+        assert_eq!(persisted.combos[0].strategy, ComboStrategy::Sequential);
+        let dashboard_combos = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/combos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(dashboard_combos).await[0]["strategy"],
+            "sequential"
+        );
+        let overview = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response_json(overview).await["model_count"], 3);
+
+        let provider_delete = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/providers/p-openai")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(provider_delete.status(), StatusCode::CONFLICT);
+
+        let updated = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                &format!("/api/combos/{id}"),
+                &json!({"name":"renamed-combo","strategy":"round_robin","targets":[combo_targets()[1].clone(),combo_targets()[0].clone()]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted.combos[0].name, "renamed-combo");
+        assert_eq!(persisted.combos[0].strategy, ComboStrategy::RoundRobin);
+        assert_eq!(persisted.combos[0].targets[0].provider_id, "p-anthropic");
+        let listed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let models = response_json(listed).await;
+        assert!(
+            !models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "created-combo")
+        );
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "renamed-combo")
+        );
+
+        let deleted = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/combos/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let listed = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !response_json(listed).await["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "renamed-combo")
+        );
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn analytics_endpoint_returns_summary_and_rejects_unknown_periods() {
+        let state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        let response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/analytics?period=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        let analytics: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(analytics["period"], "all");
+        assert_eq!(analytics["summary"]["requests"], 0);
+
+        let invalid = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/analytics?period=forever")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn latency_endpoint_returns_summary_and_rejects_unknown_periods() {
+        let state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        let response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/latency?period=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["period"], "all");
+        assert_eq!(body["summary"]["attempts"], 0);
+        assert!(body["summary"]["p50_ms"].is_null());
+
+        let invalid = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/latency?period=forever")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn monthly_budget_api_reads_current_month_costs_and_supports_crud() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-budget-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(AppConfig::default(), config_path.clone());
+        state
+            .save_model_price(ModelPrice {
+                model: "budget-model".to_owned(),
+                input_usd_per_million: 2.0,
+                output_usd_per_million: 4.0,
+            })
+            .await
+            .unwrap();
+        state
+            .record(UsageEvent {
+                request_id: "budget-request".to_owned(),
+                attempt_index: 1,
+                at: now_iso(),
+                model: "budget-model".to_owned(),
+                provider: "provider-a".to_owned(),
+                provider_id: "provider-a".to_owned(),
+                account_name: "test-account".to_owned(),
+                upstream_model: "budget-model".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 1_000_000,
+                output_tokens: 500_000,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+                duration_ms: 10,
+            })
+            .await;
+
+        let current = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/budget")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.status(), StatusCode::OK);
+        let dashboard = response_json(current).await;
+        assert_eq!(dashboard["monthly_budget_usd"], Value::Null);
+        assert_eq!(dashboard["summary"]["requests"], 1);
+        assert_eq!(dashboard["summary"]["estimated_cost_usd"], 4.0);
+        assert_eq!(dashboard["timezone"], "UTC");
+        assert_eq!(dashboard["recent_daily_spend"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            dashboard["recent_daily_spend"][0]["estimated_cost_usd"],
+            4.0
+        );
+
+        let saved = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/budget",
+                &json!({"monthly_budget_usd":75.0}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let updated = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/budget")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response_json(updated).await["monthly_budget_usd"], 75.0);
+
+        let invalid = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/budget",
+                &json!({"monthly_budget_usd":0}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let missing = app(state.clone())
+            .oneshot(json_request("PUT", "/api/budget", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let unchanged = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/budget")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response_json(unchanged).await["monthly_budget_usd"], 75.0);
+
+        let cleared = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/budget",
+                &json!({"monthly_budget_usd":null}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let final_dashboard = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/budget")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(final_dashboard).await["monthly_budget_usd"],
+            Value::Null
+        );
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn provider_cap_api_validates_persists_clears_and_reports_usage() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-provider-cap-{}.json", Uuid::new_v4()));
+        let config = AppConfig {
+            providers: vec![combo_provider(
+                "cap-provider",
+                "Cap provider",
+                "https://provider.example/v1",
+                ApiFormat::OpenAi,
+                "shared-model",
+                "upstream-model",
+            )],
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config, config_path.clone());
+
+        let saved = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/providers/cap-provider/budget",
+                &json!({"monthly_budget_usd":2.5}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted.providers[0].monthly_budget_usd, Some(2.5));
+
+        let dashboard = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/budget")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let provider_cap = response_json(dashboard).await["provider_budgets"][0].clone();
+        assert_eq!(provider_cap["provider_id"], "cap-provider");
+        assert_eq!(provider_cap["monthly_budget_usd"], 2.5);
+        assert_eq!(provider_cap["requests"], 0);
+
+        for value in [json!(0), json!(-1)] {
+            let invalid = app(state.clone())
+                .oneshot(json_request(
+                    "PUT",
+                    "/api/providers/cap-provider/budget",
+                    &json!({"monthly_budget_usd":value}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+        let missing = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/providers/cap-provider/budget",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let not_found = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/providers/missing/budget",
+                &json!({"monthly_budget_usd":3.0}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        let cleared = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/providers/cap-provider/budget",
+                &json!({"monthly_budget_usd":null}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted.providers[0].monthly_budget_usd, None);
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn provider_cap_api_requires_admin_auth_when_configured() {
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-provider-cap-auth-{}.json",
+            Uuid::new_v4()
+        ));
+        let config = AppConfig {
+            providers: vec![combo_provider(
+                "cap-provider",
+                "Cap provider",
+                "https://provider.example/v1",
+                ApiFormat::OpenAi,
+                "shared-model",
+                "upstream-model",
+            )],
+            ..AppConfig::default()
+        };
+        let mut state = AppState::test_with_config(config, config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("cap-admin-secret".to_owned());
+
+        let denied = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/providers/cap-provider/budget",
+                &json!({"monthly_budget_usd":5.0}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let granted = app(state)
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/providers/cap-provider/budget",
+                &json!({"monthly_budget_usd":5.0}),
+                "cap-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(granted.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn provider_cap_rejects_requests_when_spend_is_unknown_or_at_limit() {
+        let mut provider = combo_provider(
+            "cap-provider",
+            "Cap provider",
+            "https://provider.example/v1",
+            ApiFormat::OpenAi,
+            "cap-model",
+            "upstream-model",
+        );
+        provider.monthly_budget_usd = Some(10.0);
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        state
+            .record(UsageEvent {
+                request_id: "unknown-cap-request".to_owned(),
+                attempt_index: 1,
+                at: now_iso(),
+                model: "cap-model".to_owned(),
+                provider: "Cap provider".to_owned(),
+                provider_id: "cap-provider".to_owned(),
+                account_name: "test".to_owned(),
+                upstream_model: "upstream-model".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 10,
+                output_tokens: 0,
+                input_tokens_reported: true,
+                output_tokens_reported: false,
+                duration_ms: 10,
+            })
+            .await;
+        let unknown = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"cap-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response_json(unknown).await["error"]["type"],
+            "provider_budget_unavailable"
+        );
+
+        let mut provider = combo_provider(
+            "cap-provider",
+            "Cap provider",
+            "https://provider.example/v1",
+            ApiFormat::OpenAi,
+            "cap-model",
+            "upstream-model",
+        );
+        provider.monthly_budget_usd = Some(2.0);
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        state
+            .save_model_price(ModelPrice {
+                model: "cap-model".to_owned(),
+                input_usd_per_million: 2.0,
+                output_usd_per_million: 0.0,
+            })
+            .await
+            .unwrap();
+        state
+            .record(UsageEvent {
+                request_id: "at-cap-request".to_owned(),
+                attempt_index: 1,
+                at: now_iso(),
+                model: "cap-model".to_owned(),
+                provider: "Cap provider".to_owned(),
+                provider_id: "cap-provider".to_owned(),
+                account_name: "test".to_owned(),
+                upstream_model: "upstream-model".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+                duration_ms: 10,
+            })
+            .await;
+        let capped = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"cap-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response_json(capped).await["error"]["type"],
+            "provider_budget_exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_configuration_is_admin_only_write_only_and_persistent() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-webhook-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(AppConfig::default(), config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("webhook-admin-secret".to_owned());
+
+        let denied = app(state.clone())
+            .oneshot(json_request("GET", "/api/alerts/webhook", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let target = "https://hooks.example.test/path/webhook-token?key=query-secret";
+        let saved = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/alerts/webhook",
+                &json!({"url":target}),
+                "webhook-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        let saved_text = response_json(saved).await.to_string();
+        assert!(!saved_text.contains("hooks.example.test"));
+        assert!(!saved_text.contains("webhook-token"));
+        assert!(!saved_text.contains("query-secret"));
+
+        let loaded = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/api/alerts/webhook",
+                &json!({}),
+                "webhook-admin-secret",
+            ))
+            .await
+            .unwrap();
+        let loaded_text = response_json(loaded).await.to_string();
+        assert_eq!(loaded_text, r#"{"configured":true}"#);
+        assert!(!loaded_text.contains("hooks.example.test"));
+
+        for invalid_url in ["http://hooks.example.test/hook", "https://127.0.0.1/hook"] {
+            let response = app(state.clone())
+                .oneshot(bearer_json_request(
+                    "PUT",
+                    "/api/alerts/webhook",
+                    &json!({"url":invalid_url}),
+                    "webhook-admin-secret",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted.alert_webhook_url.as_deref(), Some(target));
+        let removed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "DELETE",
+                "/api/alerts/webhook",
+                &json!({}),
+                "webhook-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response_json(removed).await["configured"], false);
+        assert_eq!(state.config_snapshot().await.alert_webhook_url, None);
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn webhook_delivery_routes_send_test_and_active_metadata_to_mock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = seen.clone();
+        let mock_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/hook", post(capture_webhook))
+                    .with_state(server_seen),
+            )
+            .await
+            .unwrap();
+        });
+
+        let config = AppConfig {
+            alert_webhook_url: Some(url),
+            ..AppConfig::default()
+        };
+        let mut state = AppState::test_with_config(config, std::path::PathBuf::new());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("webhook-send-secret".to_owned());
+
+        let test_response = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/alerts/webhook/test",
+                &json!({}),
+                "webhook-send-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(test_response.status(), StatusCode::OK);
+        assert_eq!(response_json(test_response).await["status"], 204);
+
+        let send_response = app(state)
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/alerts/webhook/send",
+                &json!({"alerts":[{
+                    "id":"quota:p1","category":"quota","severity":"warning",
+                    "title":"Low quota","detail":"Provider has 5 units left.","observed_at":null
+                }]}),
+                "webhook-send-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(send_response.status(), StatusCode::OK);
+        assert_eq!(response_json(send_response).await["status"], 204);
+
+        let captured = seen.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0]["event"], "alert.test");
+        assert_eq!(captured[0]["message"], "Test delivery from D-router");
+        assert_eq!(captured[1]["event"], "alerts.active");
+        assert_eq!(captured[1]["alerts"][0]["id"], "quota:p1");
+        assert!(captured[1].get("request_body").is_none());
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn budget_api_requires_admin_token_when_configured() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-budget-auth-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(AppConfig::default(), config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("budget-admin-secret".to_owned());
+        let denied = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/budget")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let granted = app(state)
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/budget",
+                &json!({"monthly_budget_usd":50}),
+                "budget-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(granted.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn model_price_api_crud_updates_analytics_and_rejects_invalid_rates() {
+        let state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        state
+            .record(UsageEvent {
+                request_id: "price-api-request".to_owned(),
+                attempt_index: 1,
+                at: now_iso(),
+                model: "org/priced-model".to_owned(),
+                provider: "provider-a".to_owned(),
+                provider_id: "provider-a".to_owned(),
+                account_name: "test-account".to_owned(),
+                upstream_model: "org/priced-model".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 1_000_000,
+                output_tokens: 2_000_000,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+                duration_ms: 10,
+            })
+            .await;
+
+        let created = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/model-prices/org%2Fpriced-model",
+                &json!({"input_usd_per_million":3.0,"output_usd_per_million":15.0}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let listed = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/model-prices")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let prices = response_json(listed).await;
+        assert_eq!(prices[0]["model"], "org/priced-model");
+        assert_eq!(prices[0]["output_usd_per_million"], 15.0);
+
+        let analytics = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/analytics?period=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(analytics).await["summary"]["estimated_cost_usd"],
+            33.0
+        );
+
+        let updated = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/model-prices/org%2Fpriced-model",
+                &json!({"input_usd_per_million":4.0,"output_usd_per_million":20.0}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let analytics = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/analytics?period=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(analytics).await["summary"]["estimated_cost_usd"],
+            44.0
+        );
+
+        let invalid = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                "/api/model-prices/org%2Fpriced-model",
+                &json!({"input_usd_per_million":-1.0,"output_usd_per_million":2.0}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let deleted = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/model-prices/org%2Fpriced-model")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let analytics = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/analytics?period=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response_json(analytics).await["summary"]["estimated_cost_usd"].is_null());
+    }
+
+    #[tokio::test]
+    async fn analytics_endpoint_requires_configured_admin_token() {
+        let mut state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-test-secret".to_owned());
+        let request = |token: Option<&str>| {
+            let mut builder = axum::http::Request::builder().uri("/api/analytics");
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let denied = app(state.clone()).oneshot(request(None)).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let denied_prices = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/model-prices")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_prices.status(), StatusCode::UNAUTHORIZED);
+        let granted = app(state)
+            .oneshot(request(Some("admin-test-secret")))
+            .await
+            .unwrap();
+        assert_eq!(granted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn oauth_authorization_code_pkce_flow_uses_mock_token_endpoint_and_one_time_state() {
+        let verifier_seen = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_state = verifier_seen.clone();
+        let mock_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/token", post(mock_oauth_token))
+                    .with_state(mock_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let provider_id = "oauth-provider".to_owned();
+        let provider = Provider {
+            id: provider_id.clone(),
+            name: "Mock OAuth".to_owned(),
+            base_url: "https://api.example.test/v1".to_owned(),
+            format: ApiFormat::OpenAi,
+            tier: Tier::Subscription,
+            priority: 0,
+            enabled: true,
+            models: vec![ModelMapping {
+                alias: "test-model".to_owned(),
+                upstream: "model-1".to_owned(),
+            }],
+            api_key: None,
+            oauth: Some(OAuthConfig {
+                authorization_url: Some(format!("http://{mock_addr}/authorize")),
+                token_url: Some(format!("http://{mock_addr}/token")),
+                client_id: Some("client-test".to_owned()),
+                client_secret: Some("client-secret".to_owned()),
+                redirect_uri: Some("http://127.0.0.1:20128/oauth/callback".to_owned()),
+                scope: Some("read models".to_owned()),
+                ..OAuthConfig::default()
+            }),
+            accounts: Vec::new(),
+            account_selection: crate::config::AccountSelection::RoundRobin,
+            monthly_budget_usd: None,
+        };
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            config_path.clone(),
+        );
+        let start_response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_response.status(), StatusCode::OK);
+        let start_bytes = axum::body::to_bytes(start_response.into_body(), 32_768)
+            .await
+            .unwrap();
+        let start_json: Value = serde_json::from_slice(&start_bytes).unwrap();
+        let authorization_url =
+            Url::parse(start_json["authorization_url"].as_str().unwrap()).unwrap();
+        let state_value = authorization_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let challenge = authorization_url
+            .query_pairs()
+            .find(|(key, _)| key == "code_challenge")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(
+            authorization_url
+                .query_pairs()
+                .find(|(key, _)| key == "code_challenge_method")
+                .unwrap()
+                .1,
+            "S256"
+        );
+
+        let callback_uri = format!("/oauth/callback?code=mock-code&state={state_value}");
+        let callback_response = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(&callback_uri)
+                    .header(header::HOST, "127.0.0.1:20128")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(callback_response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            callback_response.headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
+        let verifier = verifier_seen.lock().unwrap().clone().unwrap();
+        assert_eq!(pkce_challenge(&verifier), challenge);
+        let stored = state.find_provider(&provider_id).await.unwrap();
+        let summary = serde_json::to_string(&ProviderSummary::from(&stored)).unwrap();
+        assert!(!summary.contains("access-test-token"));
+        assert!(!summary.contains("refresh-test-token"));
+        assert!(!summary.contains("client-secret"));
+        let stored_oauth = stored.credential_accounts()[0].oauth.clone().unwrap();
+        assert_eq!(
+            stored_oauth.access_token.as_deref(),
+            Some("access-test-token")
+        );
+        assert_eq!(
+            stored_oauth.refresh_token.as_deref(),
+            Some("refresh-test-token")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let replay = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(callback_uri)
+                    .header(header::HOST, "127.0.0.1:20128")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        mock_server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+}

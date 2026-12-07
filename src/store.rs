@@ -1,0 +1,2436 @@
+use crate::config::{
+    AccountSelection, AppConfig, ClientApiKey, ComboStrategy, CredentialAccount, ModelCombo,
+    ModelMapping, Provider, SettingsInput,
+};
+use crate::oauth::PendingOAuth;
+use crate::quota::QuotaStatus;
+use crate::streaming::TokenUsage;
+use chrono::Utc;
+use rusqlite::{Connection, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, RwLock};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UsageEvent {
+    pub request_id: String,
+    pub attempt_index: u32,
+    pub at: String,
+    pub model: String,
+    pub provider: String,
+    pub provider_id: String,
+    pub account_name: String,
+    pub upstream_model: String,
+    pub outcome: String,
+    pub http_status: Option<u16>,
+    pub failure_kind: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub input_tokens_reported: bool,
+    pub output_tokens_reported: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelPrice {
+    pub model: String,
+    pub input_usd_per_million: f64,
+    pub output_usd_per_million: f64,
+}
+
+#[derive(Default)]
+struct UsageMetrics {
+    requests: u64,
+    succeeded: u64,
+    failed: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    recent: VecDeque<UsageEvent>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ProviderRuntimeStatus {
+    pub cooldown_remaining_seconds: Option<u64>,
+    pub consecutive_failures: u32,
+}
+
+pub struct RouteCandidates {
+    pub candidates: Vec<(Provider, ModelMapping)>,
+    pub configured: bool,
+    pub is_combo: bool,
+    pub retry_after_seconds: Option<u64>,
+    pub budget_limited: usize,
+    pub budget_unknown: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProviderSpend {
+    requests: u64,
+    estimated_cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct ProviderCooldown {
+    failures: u32,
+    until: Instant,
+}
+
+#[derive(Clone)]
+pub struct AppState(pub Arc<InnerState>);
+
+pub struct InnerState {
+    config: RwLock<AppConfig>,
+    pub config_path: PathBuf,
+    usage_db: Mutex<Connection>,
+    rotation: Mutex<HashMap<String, usize>>,
+    cooldowns: Mutex<HashMap<String, ProviderCooldown>>,
+    account_cooldowns: Mutex<HashMap<(String, String), ProviderCooldown>>,
+    quota_status: Mutex<HashMap<String, QuotaStatus>>,
+    pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
+    metrics: Mutex<UsageMetrics>,
+    pub client: reqwest::Client,
+    pub api_key: Option<String>,
+    pub admin_token: Option<String>,
+    started: Instant,
+}
+
+impl AppState {
+    pub fn load() -> anyhow::Result<Self> {
+        let config_path = env::var_os("D_ROUTER_CONFIG")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/d-router/config.json"))
+            })
+            .unwrap_or_else(|| PathBuf::from("./d-router-config.json"));
+        let config = if config_path.exists() {
+            let bytes = fs::read(&config_path)?;
+            serde_json::from_slice::<AppConfig>(&bytes)?
+        } else {
+            AppConfig::default()
+        };
+        let usage_db_path = env::var_os("D_ROUTER_USAGE_DB")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                config_path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.join("usage.sqlite"))
+                    .unwrap_or_else(|| PathBuf::from("./d-router-usage.sqlite"))
+            });
+        let usage_db = open_usage_db(&usage_db_path)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        Ok(Self(Arc::new(InnerState {
+            config: RwLock::new(config),
+            config_path,
+            usage_db: Mutex::new(usage_db),
+            rotation: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
+            account_cooldowns: Mutex::new(HashMap::new()),
+            quota_status: Mutex::new(HashMap::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            metrics: Mutex::new(UsageMetrics::default()),
+            client,
+            api_key: env::var("D_ROUTER_API_KEY").ok().filter(|s| !s.is_empty()),
+            admin_token: env::var("D_ROUTER_ADMIN_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            started: Instant::now(),
+        })))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_config(config: AppConfig, config_path: PathBuf) -> Self {
+        Self(Arc::new(InnerState {
+            config: RwLock::new(config),
+            config_path,
+            usage_db: Mutex::new(open_usage_db(PathBuf::from(":memory:").as_path()).unwrap()),
+            rotation: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
+            account_cooldowns: Mutex::new(HashMap::new()),
+            quota_status: Mutex::new(HashMap::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            metrics: Mutex::new(UsageMetrics::default()),
+            client: reqwest::Client::new(),
+            api_key: None,
+            admin_token: None,
+            started: Instant::now(),
+        }))
+    }
+
+    pub async fn config_snapshot(&self) -> AppConfig {
+        self.0.config.read().await.clone()
+    }
+
+    pub async fn add_client_api_key(&self, key: ClientApiKey) -> anyhow::Result<()> {
+        let mut config = self.config_snapshot().await;
+        if config.client_api_keys.len() >= 100 {
+            anyhow::bail!("A maximum of 100 client API keys can be saved");
+        }
+        if config
+            .client_api_keys
+            .iter()
+            .any(|existing| existing.id == key.id || existing.name.eq_ignore_ascii_case(&key.name))
+        {
+            anyhow::bail!("A client API key with this ID or name already exists");
+        }
+        config.client_api_keys.push(key);
+        config.require_api_key = true;
+        self.save_config(config).await
+    }
+
+    pub async fn set_client_api_key_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<bool> {
+        let mut config = self.config_snapshot().await;
+        let Some(key) = config.client_api_keys.iter_mut().find(|key| key.id == id) else {
+            return Ok(false);
+        };
+        key.enabled = enabled;
+        self.save_config(config).await?;
+        Ok(true)
+    }
+
+    pub async fn delete_client_api_key(&self, id: &str) -> anyhow::Result<bool> {
+        let mut config = self.config_snapshot().await;
+        let old_len = config.client_api_keys.len();
+        config.client_api_keys.retain(|key| key.id != id);
+        if config.client_api_keys.len() == old_len {
+            return Ok(false);
+        }
+        self.save_config(config).await?;
+        Ok(true)
+    }
+
+    pub async fn set_require_api_key(&self, required: bool) -> anyhow::Result<()> {
+        let mut config = self.config_snapshot().await;
+        config.require_api_key = required;
+        self.save_config(config).await
+    }
+
+    pub async fn api_request_allowed(&self, presented: Option<&str>) -> bool {
+        let config = self.0.config.read().await;
+        if self.0.api_key.is_none() && !config.require_api_key {
+            return true;
+        }
+        let Some(presented) = presented else {
+            return false;
+        };
+        if self
+            .0
+            .api_key
+            .as_deref()
+            .is_some_and(|expected| constant_time_equal(expected, presented))
+        {
+            return true;
+        }
+        let presented_hash = hash_client_api_key(presented);
+        config
+            .client_api_keys
+            .iter()
+            .any(|key| key.enabled && constant_time_equal(&key.key_hash, &presented_hash))
+    }
+
+    pub async fn api_auth_configured(&self) -> bool {
+        if self.0.api_key.is_some() {
+            return true;
+        }
+        let config = self.0.config.read().await;
+        config.require_api_key && config.client_api_keys.iter().any(|key| key.enabled)
+    }
+
+    pub async fn save_config(&self, config: AppConfig) -> anyhow::Result<()> {
+        persist(&self.0.config_path, &config)?;
+        *self.0.config.write().await = config;
+        Ok(())
+    }
+
+    pub async fn add_provider(&self, provider: Provider) -> anyhow::Result<()> {
+        let mut cfg = self.config_snapshot().await;
+        cfg.providers.push(provider);
+        self.save_config(cfg).await
+    }
+
+    pub async fn delete_provider(&self, id: &str) -> anyhow::Result<bool> {
+        let mut cfg = self.config_snapshot().await;
+        let old_len = cfg.providers.len();
+        cfg.providers.retain(|p| p.id != id);
+        if cfg.providers.len() == old_len {
+            return Ok(false);
+        }
+        self.save_config(cfg).await?;
+        self.0.cooldowns.lock().await.remove(id);
+        self.0.quota_status.lock().await.remove(id);
+        Ok(true)
+    }
+
+    pub async fn add_account(
+        &self,
+        provider_id: &str,
+        mut account: CredentialAccount,
+    ) -> anyhow::Result<bool> {
+        let mut cfg = self.config_snapshot().await;
+        let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == provider_id) else {
+            return Ok(false);
+        };
+        provider.materialize_legacy_account();
+        if provider.accounts.iter().any(|item| item.id == account.id) {
+            anyhow::bail!("credential account ID already exists");
+        }
+        account.name = account.name.trim().to_owned();
+        provider.accounts.push(account);
+        self.save_config(cfg).await?;
+        Ok(true)
+    }
+
+    pub async fn replace_account(
+        &self,
+        provider_id: &str,
+        account: CredentialAccount,
+    ) -> anyhow::Result<bool> {
+        let mut cfg = self.config_snapshot().await;
+        let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == provider_id) else {
+            return Ok(false);
+        };
+        provider.materialize_legacy_account();
+        let Some(existing) = provider
+            .accounts
+            .iter_mut()
+            .find(|item| item.id == account.id)
+        else {
+            return Ok(false);
+        };
+        let account_id = account.id.clone();
+        *existing = account;
+        self.save_config(cfg).await?;
+        self.0
+            .account_cooldowns
+            .lock()
+            .await
+            .remove(&(provider_id.to_owned(), account_id));
+        Ok(true)
+    }
+
+    pub async fn delete_account(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> anyhow::Result<bool> {
+        let mut cfg = self.config_snapshot().await;
+        let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == provider_id) else {
+            return Ok(false);
+        };
+        provider.materialize_legacy_account();
+        let old_len = provider.accounts.len();
+        provider.accounts.retain(|item| item.id != account_id);
+        if provider.accounts.len() == old_len {
+            return Ok(false);
+        }
+        self.save_config(cfg).await?;
+        self.0
+            .account_cooldowns
+            .lock()
+            .await
+            .remove(&(provider_id.to_owned(), account_id.to_owned()));
+        Ok(true)
+    }
+
+    pub async fn set_account_selection(
+        &self,
+        provider_id: &str,
+        selection: AccountSelection,
+    ) -> anyhow::Result<bool> {
+        let mut cfg = self.config_snapshot().await;
+        let Some(provider) = cfg.providers.iter_mut().find(|p| p.id == provider_id) else {
+            return Ok(false);
+        };
+        provider.account_selection = selection;
+        self.save_config(cfg).await?;
+        Ok(true)
+    }
+
+    pub async fn add_combo(&self, combo: ModelCombo) -> anyhow::Result<()> {
+        let mut cfg = self.config_snapshot().await;
+        cfg.combos.push(combo);
+        self.save_config(cfg).await
+    }
+
+    pub async fn replace_combo(&self, combo: ModelCombo) -> anyhow::Result<bool> {
+        let mut cfg = self.config_snapshot().await;
+        let Some(existing) = cfg.combos.iter_mut().find(|item| item.id == combo.id) else {
+            return Ok(false);
+        };
+        *existing = combo;
+        self.save_config(cfg).await?;
+        Ok(true)
+    }
+
+    pub async fn delete_combo(&self, id: &str) -> anyhow::Result<bool> {
+        let mut cfg = self.config_snapshot().await;
+        let old_len = cfg.combos.len();
+        cfg.combos.retain(|combo| combo.id != id);
+        if cfg.combos.len() == old_len {
+            return Ok(false);
+        }
+        self.save_config(cfg).await?;
+        Ok(true)
+    }
+
+    pub async fn update_settings(&self, input: SettingsInput) -> anyhow::Result<()> {
+        let mut cfg = self.config_snapshot().await;
+        cfg.compact_tool_output = input.compact_tool_output;
+        if let Some(enabled) = input.command_aware_tool_output {
+            cfg.command_aware_tool_output = enabled;
+        }
+        cfg.max_attempts = input.max_attempts.clamp(1, 12);
+        self.save_config(cfg).await
+    }
+
+    pub async fn set_monthly_budget(&self, budget: Option<f64>) -> anyhow::Result<()> {
+        let mut config = self.config_snapshot().await;
+        config.monthly_budget_usd = budget;
+        self.save_config(config).await
+    }
+
+    pub async fn set_provider_monthly_budget(
+        &self,
+        provider_id: &str,
+        budget: Option<f64>,
+    ) -> anyhow::Result<bool> {
+        let mut config = self.config_snapshot().await;
+        let Some(provider) = config
+            .providers
+            .iter_mut()
+            .find(|item| item.id == provider_id)
+        else {
+            return Ok(false);
+        };
+        provider.monthly_budget_usd = budget;
+        self.save_config(config).await?;
+        Ok(true)
+    }
+
+    pub async fn budget_dashboard(&self) -> anyhow::Result<Value> {
+        let now = Utc::now();
+        let month = now.format("%Y-%m").to_string();
+        let cutoff = format!("{month}-01T00:00:00+00:00");
+        let recent_cutoff = (now - chrono::Duration::days(7)).to_rfc3339();
+        let config = self.config_snapshot().await;
+        let db = self.0.usage_db.lock().await;
+        let mut dashboard = query_analytics(&db, "month_to_date", Some(&cutoff))?;
+        let spends = query_provider_spends(&db, Some(&cutoff))?;
+        let recent_daily_spend = query_daily(&db, Some(&recent_cutoff))?;
+        let provider_budgets = config
+            .providers
+            .iter()
+            .map(|provider| {
+                let spend = spends.get(&provider.id).cloned().unwrap_or_default();
+                json!({
+                    "provider_id": provider.id,
+                    "provider": provider.name,
+                    "tier": provider.tier,
+                    "requests": spend.requests,
+                    "estimated_cost_usd": spend.estimated_cost_usd,
+                    "monthly_budget_usd": provider.monthly_budget_usd,
+                })
+            })
+            .collect::<Vec<_>>();
+        dashboard["month"] = json!(month);
+        dashboard["timezone"] = json!("UTC");
+        dashboard["monthly_budget_usd"] = json!(config.monthly_budget_usd);
+        dashboard["provider_budgets"] = json!(provider_budgets);
+        dashboard["recent_daily_spend"] = json!(recent_daily_spend);
+        Ok(dashboard)
+    }
+
+    pub async fn candidates_for_model(&self, model: &str) -> RouteCandidates {
+        let cfg = self.config_snapshot().await;
+        let combo = cfg.combos.iter().find(|combo| combo.name == model).cloned();
+        let is_combo = combo.is_some();
+        let combo_id = combo.as_ref().map(|combo| combo.id.clone());
+        let combo_strategy = combo
+            .as_ref()
+            .map(|combo| combo.strategy)
+            .unwrap_or_default();
+        let mut all: Vec<(Provider, ModelMapping)> = if let Some(combo) = combo {
+            combo
+                .targets
+                .into_iter()
+                .filter_map(|target| {
+                    let provider = cfg
+                        .providers
+                        .iter()
+                        .find(|provider| provider.id == target.provider_id && provider.enabled)?;
+                    let mapping = provider
+                        .models
+                        .iter()
+                        .find(|mapping| mapping.alias == target.model_alias)?;
+                    Some((provider.clone(), mapping.clone()))
+                })
+                .collect()
+        } else {
+            cfg.providers
+                .into_iter()
+                .filter(|provider| provider.enabled)
+                .filter_map(|provider| {
+                    provider
+                        .models
+                        .iter()
+                        .find(|mapping| mapping.alias == model)
+                        .cloned()
+                        .map(|mapping| (provider, mapping))
+                })
+                .collect()
+        };
+        let configured = !all.is_empty();
+        let mut budget_limited = 0;
+        let mut budget_unknown = 0;
+        if all
+            .iter()
+            .any(|(provider, _)| provider.monthly_budget_usd.is_some())
+        {
+            let now = Utc::now();
+            let month = now.format("%Y-%m").to_string();
+            let cutoff = format!("{month}-01T00:00:00+00:00");
+            let spends = {
+                let db = self.0.usage_db.lock().await;
+                query_provider_spends(&db, Some(&cutoff))
+            };
+            match spends {
+                Ok(spends) => {
+                    all.retain(|(provider, _)| {
+                        let Some(limit) = provider.monthly_budget_usd else {
+                            return true;
+                        };
+                        let spend = spends
+                            .get(&provider.id)
+                            .map(|item| item.estimated_cost_usd)
+                            .unwrap_or(Some(0.0));
+                        match spend {
+                            Some(value) if value < limit => true,
+                            Some(value) => {
+                                budget_limited += 1;
+                                tracing::info!(provider = %provider.name, spend_usd = value, limit_usd = limit, "provider excluded by monthly spending cap");
+                                false
+                            }
+                            None => {
+                                budget_unknown += 1;
+                                tracing::warn!(provider = %provider.name, "provider excluded because capped monthly spend is unavailable");
+                                false
+                            }
+                        }
+                    });
+                }
+                Err(db_error) => {
+                    tracing::error!(%db_error, "cannot verify provider caps; capped providers will be skipped");
+                    let capped = all
+                        .iter()
+                        .filter(|(provider, _)| provider.monthly_budget_usd.is_some())
+                        .count();
+                    budget_unknown += capped;
+                    all.retain(|(provider, _)| provider.monthly_budget_usd.is_none());
+                }
+            }
+        }
+
+        if !is_combo {
+            all.sort_by(|a, b| {
+                a.0.tier
+                    .cmp(&b.0.tier)
+                    .then(a.0.priority.cmp(&b.0.priority))
+                    .then(a.0.id.cmp(&b.0.id))
+            });
+        }
+
+        if combo_strategy == ComboStrategy::RoundRobin
+            && let Some(combo_id) = combo_id
+            && all.len() > 1
+        {
+            let mut rotation = self.0.rotation.lock().await;
+            let key = format!("combo:{combo_id}");
+            let start = *rotation.entry(key.clone()).or_insert(0) % all.len();
+            all.rotate_left(start);
+            let counter = rotation
+                .get_mut(&key)
+                .expect("rotation entry was just inserted");
+            *counter = (*counter + 1) % all.len();
+        }
+
+        let now = Instant::now();
+        let cooldowns = self.0.cooldowns.lock().await;
+        let mut candidates = Vec::with_capacity(all.len());
+        let mut earliest_retry = None;
+        for (provider, mapping) in all {
+            if let Some(cooldown) = cooldowns
+                .get(&provider.id)
+                .filter(|cooldown| cooldown.until > now)
+            {
+                let seconds = ceil_seconds(cooldown.until.saturating_duration_since(now));
+                earliest_retry =
+                    Some(earliest_retry.map_or(seconds, |current: u64| current.min(seconds)));
+            } else {
+                candidates.push((provider, mapping));
+            }
+        }
+        drop(cooldowns);
+
+        if !is_combo {
+            // Round-robin only among peers at the same tier/priority, preserving fallback order.
+            let mut index = 0;
+            while index < candidates.len() {
+                let key = format!(
+                    "{model}:{:?}:{}",
+                    candidates[index].0.tier, candidates[index].0.priority
+                );
+                let mut end = index + 1;
+                while end < candidates.len()
+                    && candidates[end].0.tier == candidates[index].0.tier
+                    && candidates[end].0.priority == candidates[index].0.priority
+                {
+                    end += 1;
+                }
+                let group_len = end - index;
+                if group_len > 1 {
+                    let mut rotation = self.0.rotation.lock().await;
+                    let start = *rotation.entry(key.clone()).or_insert(0) % group_len;
+                    candidates[index..end].rotate_left(start);
+                    let counter = rotation
+                        .get_mut(&key)
+                        .expect("rotation entry was just inserted");
+                    *counter = (*counter + 1) % group_len;
+                }
+                index = end;
+            }
+        }
+        RouteCandidates {
+            retry_after_seconds: candidates.is_empty().then_some(earliest_retry).flatten(),
+            candidates,
+            configured,
+            is_combo,
+            budget_limited,
+            budget_unknown,
+        }
+    }
+
+    pub async fn account_candidates(
+        &self,
+        provider: &Provider,
+    ) -> (Vec<CredentialAccount>, Option<u64>) {
+        let now = Instant::now();
+        let mut eligible = Vec::new();
+        let mut earliest_retry = None;
+        let cooldowns = self.0.account_cooldowns.lock().await;
+        for account in provider
+            .credential_accounts()
+            .into_iter()
+            .filter(|a| a.enabled)
+        {
+            if let Some(cooldown) = cooldowns
+                .get(&(provider.id.clone(), account.id.clone()))
+                .filter(|cooldown| cooldown.until > now)
+            {
+                let seconds = ceil_seconds(cooldown.until.saturating_duration_since(now));
+                earliest_retry =
+                    Some(earliest_retry.map_or(seconds, |current: u64| current.min(seconds)));
+            } else {
+                eligible.push(account);
+            }
+        }
+        drop(cooldowns);
+
+        match provider.account_selection {
+            AccountSelection::Priority => {
+                eligible.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)))
+            }
+            AccountSelection::RoundRobin => {
+                if eligible.len() > 1 {
+                    let mut rotation = self.0.rotation.lock().await;
+                    let key = format!("accounts:{}", provider.id);
+                    let start = *rotation.entry(key.clone()).or_insert(0) % eligible.len();
+                    eligible.rotate_left(start);
+                    let counter = rotation
+                        .get_mut(&key)
+                        .expect("rotation entry was just inserted");
+                    *counter = (*counter + 1) % eligible.len();
+                }
+            }
+        }
+        (eligible, earliest_retry)
+    }
+
+    pub async fn find_provider(&self, id: &str) -> Option<Provider> {
+        self.0
+            .config
+            .read()
+            .await
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+    }
+
+    pub async fn replace_provider(&self, provider: Provider) -> anyhow::Result<()> {
+        let mut cfg = self.config_snapshot().await;
+        if let Some(existing) = cfg.providers.iter_mut().find(|p| p.id == provider.id) {
+            *existing = provider;
+        }
+        self.save_config(cfg).await
+    }
+
+    pub async fn record(&self, event: UsageEvent) {
+        let mut metrics = self.0.metrics.lock().await;
+        metrics.requests += 1;
+        if event.outcome == "success" {
+            metrics.succeeded += 1;
+        } else {
+            metrics.failed += 1;
+        }
+        metrics.input_tokens += event.input_tokens;
+        metrics.output_tokens += event.output_tokens;
+        metrics.recent.push_front(event.clone());
+        let mut retained_request_ids = HashSet::new();
+        for recent in &metrics.recent {
+            if retained_request_ids.len() == 200 {
+                break;
+            }
+            retained_request_ids.insert(recent.request_id.clone());
+        }
+        metrics
+            .recent
+            .retain(|recent| retained_request_ids.contains(&recent.request_id));
+        drop(metrics);
+        let db = self.0.usage_db.lock().await;
+        if let Err(error) = insert_usage_event(&db, &event) {
+            tracing::warn!(%error, "could not persist usage event");
+        }
+    }
+
+    pub async fn update_stream_usage(&self, request_id: &str, provider: &str, usage: TokenUsage) {
+        let db = self.0.usage_db.lock().await;
+        let updated = match update_usage_tokens(&db, request_id, provider, usage) {
+            Ok(updated) => updated,
+            Err(error) => {
+                tracing::warn!(%error, "could not persist streaming token usage");
+                return;
+            }
+        };
+        drop(db);
+        if updated == 0 {
+            tracing::warn!("stream usage did not match a successful request record");
+            return;
+        }
+
+        let mut metrics = self.0.metrics.lock().await;
+        let previous = metrics.recent.iter().position(|event| {
+            event.request_id == request_id
+                && event.provider == provider
+                && event.outcome == "success"
+        });
+        let (previous_input, previous_output) = if let Some(index) = previous {
+            let event = &mut metrics.recent[index];
+            let previous = (event.input_tokens, event.output_tokens);
+            event.input_tokens = usage.input_tokens;
+            event.output_tokens = usage.output_tokens;
+            event.input_tokens_reported = usage.input_tokens_reported;
+            event.output_tokens_reported = usage.output_tokens_reported;
+            previous
+        } else {
+            (0, 0)
+        };
+        metrics.input_tokens = metrics
+            .input_tokens
+            .saturating_sub(previous_input)
+            .saturating_add(usage.input_tokens);
+        metrics.output_tokens = metrics
+            .output_tokens
+            .saturating_sub(previous_output)
+            .saturating_add(usage.output_tokens);
+    }
+
+    pub async fn overview(&self) -> serde_json::Value {
+        let cfg = self.config_snapshot().await;
+        let fallback_totals = {
+            let metrics = self.0.metrics.lock().await;
+            UsageTotals {
+                requests: metrics.requests,
+                succeeded: metrics.succeeded,
+                failed: metrics.failed,
+                input_tokens: metrics.input_tokens,
+                output_tokens: metrics.output_tokens,
+            }
+        };
+        let totals = {
+            let db = self.0.usage_db.lock().await;
+            match query_totals(&db, None) {
+                Ok(totals) => totals,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read persistent usage totals");
+                    fallback_totals
+                }
+            }
+        };
+        let mut model_names = std::collections::HashSet::new();
+        for provider in cfg.providers.iter().filter(|provider| provider.enabled) {
+            model_names.extend(provider.models.iter().map(|model| model.alias.clone()));
+        }
+        for combo in &cfg.combos {
+            if combo.targets.iter().any(|target| {
+                cfg.providers.iter().any(|provider| {
+                    provider.id == target.provider_id
+                        && provider.enabled
+                        && provider
+                            .models
+                            .iter()
+                            .any(|model| model.alias == target.model_alias)
+                })
+            }) {
+                model_names.insert(combo.name.clone());
+            }
+        }
+        serde_json::json!({
+            "requests": totals.requests,
+            "succeeded": totals.succeeded,
+            "failed": totals.failed,
+            "input_tokens": totals.input_tokens,
+            "output_tokens": totals.output_tokens,
+            "provider_count": cfg.providers.iter().filter(|p| p.enabled).count(),
+            "model_count": model_names.len(),
+            "uptime_seconds": self.0.started.elapsed().as_secs(),
+            "compact_tool_output": cfg.compact_tool_output,
+            "command_aware_tool_output": cfg.command_aware_tool_output,
+            "max_attempts": cfg.max_attempts,
+        })
+    }
+
+    pub async fn recent_events(&self) -> Vec<UsageEvent> {
+        let db = self.0.usage_db.lock().await;
+        match query_recent_events(&db) {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(%error, "could not read persistent usage events");
+                self.0.metrics.lock().await.recent.iter().cloned().collect()
+            }
+        }
+    }
+
+    pub async fn analytics(&self, period: &str) -> anyhow::Result<Value> {
+        let cutoff = match period {
+            "24h" => Some((Utc::now() - chrono::Duration::hours(24)).to_rfc3339()),
+            "7d" => Some((Utc::now() - chrono::Duration::days(7)).to_rfc3339()),
+            "30d" => Some((Utc::now() - chrono::Duration::days(30)).to_rfc3339()),
+            "all" => None,
+            _ => anyhow::bail!("unsupported analytics period"),
+        };
+        let db = self.0.usage_db.lock().await;
+        query_analytics(&db, period, cutoff.as_deref())
+    }
+
+    pub async fn latency(&self, period: &str) -> anyhow::Result<Value> {
+        let cutoff = match period {
+            "24h" => Some((Utc::now() - chrono::Duration::hours(24)).to_rfc3339()),
+            "7d" => Some((Utc::now() - chrono::Duration::days(7)).to_rfc3339()),
+            "30d" => Some((Utc::now() - chrono::Duration::days(30)).to_rfc3339()),
+            "all" => None,
+            _ => anyhow::bail!("unsupported latency period"),
+        };
+        let db = self.0.usage_db.lock().await;
+        query_latency(&db, period, cutoff.as_deref())
+    }
+
+    pub async fn model_prices(&self) -> anyhow::Result<Vec<ModelPrice>> {
+        let db = self.0.usage_db.lock().await;
+        query_model_prices(&db).map_err(Into::into)
+    }
+
+    pub async fn save_model_price(&self, price: ModelPrice) -> anyhow::Result<()> {
+        let db = self.0.usage_db.lock().await;
+        db.execute(
+            "INSERT INTO model_prices (model, input_usd_per_million, output_usd_per_million)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(model) DO UPDATE SET
+                 input_usd_per_million = excluded.input_usd_per_million,
+                 output_usd_per_million = excluded.output_usd_per_million",
+            params![
+                price.model,
+                price.input_usd_per_million,
+                price.output_usd_per_million
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub async fn delete_model_price(&self, model: &str) -> anyhow::Result<bool> {
+        let db = self.0.usage_db.lock().await;
+        Ok(db.execute("DELETE FROM model_prices WHERE model = ?1", params![model])? > 0)
+    }
+
+    pub async fn mark_provider_failure(&self, provider_id: &str, retry_after: Option<Duration>) {
+        let mut cooldowns = self.0.cooldowns.lock().await;
+        let cooldown =
+            cooldowns
+                .entry(provider_id.to_owned())
+                .or_insert_with(|| ProviderCooldown {
+                    failures: 0,
+                    until: Instant::now(),
+                });
+        cooldown.failures = cooldown.failures.saturating_add(1).min(16);
+        let requested = retry_after.unwrap_or_else(|| cooldown_backoff(cooldown.failures));
+        let delay = if requested < Duration::from_secs(1) {
+            Duration::from_secs(1)
+        } else if requested > Duration::from_secs(300) {
+            Duration::from_secs(300)
+        } else {
+            requested
+        };
+        cooldown.until = Instant::now() + delay;
+    }
+
+    pub async fn mark_provider_success(&self, provider_id: &str) {
+        self.0.cooldowns.lock().await.remove(provider_id);
+    }
+
+    pub async fn provider_runtime_status(&self, provider_id: &str) -> ProviderRuntimeStatus {
+        let now = Instant::now();
+        let cooldowns = self.0.cooldowns.lock().await;
+        cooldowns
+            .get(provider_id)
+            .map(|cooldown| ProviderRuntimeStatus {
+                cooldown_remaining_seconds: (cooldown.until > now)
+                    .then(|| ceil_seconds(cooldown.until.saturating_duration_since(now))),
+                consecutive_failures: cooldown.failures,
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn mark_account_failure(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        retry_after: Option<Duration>,
+    ) {
+        let mut cooldowns = self.0.account_cooldowns.lock().await;
+        let cooldown = cooldowns
+            .entry((provider_id.to_owned(), account_id.to_owned()))
+            .or_insert_with(|| ProviderCooldown {
+                failures: 0,
+                until: Instant::now(),
+            });
+        cooldown.failures = cooldown.failures.saturating_add(1).min(16);
+        let requested = retry_after.unwrap_or_else(|| cooldown_backoff(cooldown.failures));
+        let delay = requested.clamp(Duration::from_secs(1), Duration::from_secs(300));
+        cooldown.until = Instant::now() + delay;
+    }
+
+    pub async fn mark_account_success(&self, provider_id: &str, account_id: &str) {
+        self.0
+            .account_cooldowns
+            .lock()
+            .await
+            .remove(&(provider_id.to_owned(), account_id.to_owned()));
+    }
+
+    pub async fn account_runtime_status(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> ProviderRuntimeStatus {
+        let now = Instant::now();
+        self.0
+            .account_cooldowns
+            .lock()
+            .await
+            .get(&(provider_id.to_owned(), account_id.to_owned()))
+            .map(|cooldown| ProviderRuntimeStatus {
+                cooldown_remaining_seconds: (cooldown.until > now)
+                    .then(|| ceil_seconds(cooldown.until.saturating_duration_since(now))),
+                consecutive_failures: cooldown.failures,
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn observe_provider_quota(
+        &self,
+        provider_id: &str,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        let mut statuses = self.0.quota_status.lock().await;
+        let status = statuses.entry(provider_id.to_owned()).or_default();
+        let updated = status.observe_headers(headers, Utc::now());
+        if !updated && status.is_empty() {
+            statuses.remove(provider_id);
+        }
+    }
+
+    pub async fn provider_quota_status(&self, provider_id: &str) -> Option<QuotaStatus> {
+        self.0.quota_status.lock().await.get(provider_id).cloned()
+    }
+}
+
+pub fn hash_client_api_key(secret: &str) -> String {
+    format!("{:x}", Sha256::digest(secret.as_bytes()))
+}
+
+fn constant_time_equal(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.bytes()
+        .zip(right.bytes())
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
+}
+
+fn cooldown_backoff(failures: u32) -> Duration {
+    let exponent = failures.saturating_sub(1).min(8);
+    Duration::from_secs((2_u64 << exponent).min(300))
+}
+
+fn ceil_seconds(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
+}
+
+fn persist(path: &PathBuf, config: &AppConfig) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temp_path = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(config)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temp_path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(temp_path, path)?;
+    Ok(())
+}
+
+pub fn now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct UsageTotals {
+    requests: u64,
+    succeeded: u64,
+    failed: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+fn open_usage_db(path: &std::path::Path) -> anyhow::Result<Connection> {
+    let in_memory = path == std::path::Path::new(":memory:");
+    if !in_memory
+        && let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    if !in_memory {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    let connection = if in_memory {
+        Connection::open_in_memory()?
+    } else {
+        Connection::open(path)?
+    };
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+         PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS usage_events (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             request_id TEXT NOT NULL,
+             attempt_index INTEGER NOT NULL DEFAULT 1,
+             at TEXT NOT NULL,
+             model TEXT NOT NULL,
+             provider TEXT NOT NULL,
+             provider_id TEXT NOT NULL DEFAULT '',
+             account_name TEXT NOT NULL DEFAULT '',
+             upstream_model TEXT NOT NULL DEFAULT '',
+             outcome TEXT NOT NULL,
+             http_status INTEGER,
+             failure_kind TEXT,
+             input_tokens INTEGER NOT NULL DEFAULT 0,
+             output_tokens INTEGER NOT NULL DEFAULT 0,
+             input_tokens_reported INTEGER NOT NULL DEFAULT 0,
+             output_tokens_reported INTEGER NOT NULL DEFAULT 0,
+             duration_ms INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS usage_events_request_id_idx ON usage_events(request_id);
+         CREATE INDEX IF NOT EXISTS usage_events_at_idx ON usage_events(at);
+         CREATE INDEX IF NOT EXISTS usage_events_model_idx ON usage_events(model);
+         CREATE INDEX IF NOT EXISTS usage_events_provider_idx ON usage_events(provider);
+         CREATE TABLE IF NOT EXISTS model_prices (
+             model TEXT PRIMARY KEY,
+             input_usd_per_million REAL NOT NULL CHECK(input_usd_per_million >= 0),
+             output_usd_per_million REAL NOT NULL CHECK(output_usd_per_million >= 0)
+         );",
+    )?;
+    let columns = {
+        let mut statement = connection.prepare("PRAGMA table_info(usage_events)")?;
+        statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut attempt_index_added = false;
+    for (column, declaration) in [
+        ("attempt_index", "INTEGER NOT NULL DEFAULT 1"),
+        ("provider_id", "TEXT NOT NULL DEFAULT ''"),
+        ("account_name", "TEXT NOT NULL DEFAULT ''"),
+        ("upstream_model", "TEXT NOT NULL DEFAULT ''"),
+        ("failure_kind", "TEXT"),
+        ("input_tokens_reported", "INTEGER NOT NULL DEFAULT 0"),
+        ("output_tokens_reported", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !columns.iter().any(|existing| existing == column) {
+            connection.execute_batch(&format!(
+                "ALTER TABLE usage_events ADD COLUMN {column} {declaration}"
+            ))?;
+            attempt_index_added |= column == "attempt_index";
+        }
+    }
+    if attempt_index_added {
+        connection.execute(
+            "UPDATE usage_events AS current SET attempt_index = (
+                 SELECT COUNT(*) FROM usage_events AS earlier
+                 WHERE earlier.request_id = current.request_id AND earlier.id <= current.id
+             )",
+            [],
+        )?;
+    }
+    Ok(connection)
+}
+
+fn insert_usage_event(connection: &Connection, event: &UsageEvent) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO usage_events
+         (request_id, attempt_index, at, model, provider, provider_id, account_name, upstream_model,
+          outcome, http_status, failure_kind, input_tokens, output_tokens,
+          input_tokens_reported, output_tokens_reported, duration_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            event.request_id,
+            i64::from(event.attempt_index),
+            event.at,
+            event.model,
+            event.provider,
+            event.provider_id,
+            event.account_name,
+            event.upstream_model,
+            event.outcome,
+            event.http_status.map(i64::from),
+            event.failure_kind,
+            to_db_integer(event.input_tokens),
+            to_db_integer(event.output_tokens),
+            event.input_tokens_reported,
+            event.output_tokens_reported,
+            to_db_integer(event.duration_ms),
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_usage_tokens(
+    connection: &Connection,
+    request_id: &str,
+    provider: &str,
+    usage: TokenUsage,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE usage_events SET input_tokens = ?1, output_tokens = ?2,
+             input_tokens_reported = ?3, output_tokens_reported = ?4
+         WHERE id = (
+             SELECT id FROM usage_events
+             WHERE request_id = ?5 AND provider = ?6 AND outcome = 'success'
+             ORDER BY id DESC LIMIT 1
+         )",
+        params![
+            to_db_integer(usage.input_tokens),
+            to_db_integer(usage.output_tokens),
+            usage.input_tokens_reported,
+            usage.output_tokens_reported,
+            request_id,
+            provider,
+        ],
+    )
+}
+
+fn to_db_integer(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn from_db_integer(value: i64) -> u64 {
+    value.max(0) as u64
+}
+
+fn query_totals(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Result<UsageTotals> {
+    let row = connection.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0)
+         FROM usage_events WHERE (?1 IS NULL OR at >= ?1)",
+        params![cutoff],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        },
+    )?;
+    Ok(UsageTotals {
+        requests: from_db_integer(row.0),
+        succeeded: from_db_integer(row.1),
+        failed: from_db_integer(row.2),
+        input_tokens: from_db_integer(row.3),
+        output_tokens: from_db_integer(row.4),
+    })
+}
+
+fn cost_value(requests: u64, unavailable: u64, cost: f64) -> Value {
+    if requests > 0 && unavailable == 0 && cost.is_finite() {
+        json!(cost)
+    } else {
+        Value::Null
+    }
+}
+
+fn query_cost(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Result<Value> {
+    let (requests, cost, unavailable) = connection.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN (CAST(ue.input_tokens AS REAL) * mp.input_usd_per_million
+                                      + CAST(ue.output_tokens AS REAL) * mp.output_usd_per_million) / 1000000.0
+                                  ELSE 0.0 END), 0.0),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN 0 ELSE 1 END), 0)
+         FROM usage_events ue LEFT JOIN model_prices mp ON mp.model = ue.model
+         WHERE (?1 IS NULL OR ue.at >= ?1)",
+        params![cutoff],
+        |row| {
+            Ok((
+                from_db_integer(row.get(0)?),
+                row.get::<_, f64>(1)?,
+                from_db_integer(row.get(2)?),
+            ))
+        },
+    )?;
+    Ok(cost_value(requests, unavailable, cost))
+}
+
+fn query_breakdown(
+    connection: &Connection,
+    column: &str,
+    cutoff: Option<&str>,
+) -> rusqlite::Result<Vec<Value>> {
+    let sql = format!(
+        "SELECT ue.{column}, COUNT(*),
+                COALESCE(SUM(CASE WHEN ue.outcome = 'success' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN ue.outcome = 'failure' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(ue.input_tokens), 0),
+                COALESCE(SUM(ue.output_tokens), 0),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN (CAST(ue.input_tokens AS REAL) * mp.input_usd_per_million
+                                      + CAST(ue.output_tokens AS REAL) * mp.output_usd_per_million) / 1000000.0
+                                  ELSE 0.0 END), 0.0),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN 0 ELSE 1 END), 0)
+         FROM usage_events ue LEFT JOIN model_prices mp ON mp.model = ue.model
+         WHERE (?1 IS NULL OR ue.at >= ?1)
+         GROUP BY ue.{column} ORDER BY COUNT(*) DESC, ue.{column} ASC LIMIT 100"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    statement
+        .query_map(params![cutoff], |row| {
+            let requests = from_db_integer(row.get(1)?);
+            let cost = row.get::<_, f64>(6)?;
+            let unavailable = from_db_integer(row.get(7)?);
+            Ok(json!({
+                (column): row.get::<_, String>(0)?,
+                "requests": requests,
+                "succeeded": from_db_integer(row.get(2)?),
+                "failed": from_db_integer(row.get(3)?),
+                "input_tokens": from_db_integer(row.get(4)?),
+                "output_tokens": from_db_integer(row.get(5)?),
+                "estimated_cost_usd": cost_value(requests, unavailable, cost),
+            }))
+        })?
+        .collect()
+}
+
+fn query_daily(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Result<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT date(ue.at), COUNT(*), COALESCE(SUM(ue.input_tokens), 0),
+                COALESCE(SUM(ue.output_tokens), 0),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN (CAST(ue.input_tokens AS REAL) * mp.input_usd_per_million
+                                      + CAST(ue.output_tokens AS REAL) * mp.output_usd_per_million) / 1000000.0
+                                  ELSE 0.0 END), 0.0),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN 0 ELSE 1 END), 0)
+         FROM usage_events ue LEFT JOIN model_prices mp ON mp.model = ue.model
+         WHERE (?1 IS NULL OR ue.at >= ?1)
+         GROUP BY date(ue.at) ORDER BY date(ue.at) ASC",
+    )?;
+    statement
+        .query_map(params![cutoff], |row| {
+            let requests = from_db_integer(row.get(1)?);
+            Ok(json!({
+                "date": row.get::<_, String>(0)?,
+                "requests": requests,
+                "input_tokens": from_db_integer(row.get(2)?),
+                "output_tokens": from_db_integer(row.get(3)?),
+                "estimated_cost_usd": cost_value(
+                    requests,
+                    from_db_integer(row.get(5)?),
+                    row.get::<_, f64>(4)?,
+                ),
+            }))
+        })?
+        .collect()
+}
+
+fn query_provider_spends(
+    connection: &Connection,
+    cutoff: Option<&str>,
+) -> rusqlite::Result<HashMap<String, ProviderSpend>> {
+    let mut statement = connection.prepare(
+        "SELECT ue.provider_id, COUNT(*),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN (CAST(ue.input_tokens AS REAL) * mp.input_usd_per_million
+                                      + CAST(ue.output_tokens AS REAL) * mp.output_usd_per_million) / 1000000.0
+                                  ELSE 0.0 END), 0.0),
+                COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
+                                       AND ue.output_tokens_reported = 1
+                                       AND mp.model IS NOT NULL
+                                  THEN 0 ELSE 1 END), 0)
+         FROM usage_events ue LEFT JOIN model_prices mp ON mp.model = ue.model
+         WHERE (?1 IS NULL OR ue.at >= ?1) AND ue.provider_id <> ''
+         GROUP BY ue.provider_id",
+    )?;
+    let rows = statement.query_map(params![cutoff], |row| {
+        let requests = from_db_integer(row.get(1)?);
+        let cost = row.get::<_, f64>(2)?;
+        let unavailable = from_db_integer(row.get(3)?);
+        Ok((
+            row.get::<_, String>(0)?,
+            ProviderSpend {
+                requests,
+                estimated_cost_usd: (unavailable == 0 && cost.is_finite()).then_some(cost),
+            },
+        ))
+    })?;
+    let mut spends = HashMap::new();
+    for row in rows {
+        let (provider_id, spend) = row?;
+        spends.insert(provider_id, spend);
+    }
+    Ok(spends)
+}
+
+fn query_model_prices(connection: &Connection) -> rusqlite::Result<Vec<ModelPrice>> {
+    let mut statement = connection.prepare(
+        "SELECT model, input_usd_per_million, output_usd_per_million
+         FROM model_prices ORDER BY model ASC",
+    )?;
+    statement
+        .query_map([], |row| {
+            Ok(ModelPrice {
+                model: row.get(0)?,
+                input_usd_per_million: row.get(1)?,
+                output_usd_per_million: row.get(2)?,
+            })
+        })?
+        .collect()
+}
+
+fn query_analytics(
+    connection: &Connection,
+    period: &str,
+    cutoff: Option<&str>,
+) -> anyhow::Result<Value> {
+    let summary = query_totals(connection, cutoff)?;
+    Ok(json!({
+        "period": period,
+        "summary": {
+            "requests": summary.requests,
+            "succeeded": summary.succeeded,
+            "failed": summary.failed,
+            "input_tokens": summary.input_tokens,
+            "output_tokens": summary.output_tokens,
+            "estimated_cost_usd": query_cost(connection, cutoff)?,
+        },
+        "by_provider": query_breakdown(connection, "provider", cutoff)?,
+        "by_model": query_breakdown(connection, "model", cutoff)?,
+        "daily": query_daily(connection, cutoff)?,
+    }))
+}
+
+fn query_latency_groups(
+    connection: &Connection,
+    group_expression: &str,
+    label_expression: &str,
+    cutoff: Option<&str>,
+) -> rusqlite::Result<Vec<Value>> {
+    let sql = format!(
+        "WITH filtered AS (
+             SELECT {group_expression} AS group_key, {label_expression} AS group_label,
+                    outcome, duration_ms
+             FROM usage_events WHERE (?1 IS NULL OR at >= ?1)
+         ),
+         summary AS (
+             SELECT group_key, MAX(group_label) AS group_label, COUNT(*) AS attempts,
+                    SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END) AS succeeded,
+                    SUM(CASE WHEN outcome != 'success' THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN duration_ms > 0 THEN 1 ELSE 0 END) AS latency_samples
+             FROM filtered GROUP BY group_key
+         ),
+         ranked AS (
+             SELECT group_key, duration_ms,
+                    ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY duration_ms) AS sample_rank,
+                    COUNT(*) OVER (PARTITION BY group_key) AS sample_count
+             FROM filtered WHERE duration_ms > 0
+         ),
+         percentiles AS (
+             SELECT group_key,
+                    MAX(CASE WHEN sample_rank = ((sample_count + 1) / 2)
+                             THEN duration_ms END) AS p50_ms,
+                    MAX(CASE WHEN sample_rank = ((sample_count * 95 + 99) / 100)
+                             THEN duration_ms END) AS p95_ms
+             FROM ranked GROUP BY group_key
+         )
+         SELECT summary.group_label, summary.attempts, summary.succeeded,
+                summary.failed, summary.latency_samples, percentiles.p50_ms, percentiles.p95_ms
+         FROM summary LEFT JOIN percentiles USING (group_key)
+         ORDER BY summary.attempts DESC, summary.group_label COLLATE NOCASE ASC LIMIT 100"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    statement
+        .query_map(params![cutoff], |row| {
+            let attempts = from_db_integer(row.get(1)?);
+            let succeeded = from_db_integer(row.get(2)?);
+            let failed = from_db_integer(row.get(3)?);
+            let success_rate = if attempts == 0 {
+                0.0
+            } else {
+                succeeded as f64 * 100.0 / attempts as f64
+            };
+            Ok(json!({
+                "name": row.get::<_, String>(0)?,
+                "attempts": attempts,
+                "succeeded": succeeded,
+                "failed": failed,
+                "latency_samples": from_db_integer(row.get(4)?),
+                "success_rate_percent": success_rate,
+                "p50_ms": row.get::<_, Option<i64>>(5)?.map(from_db_integer),
+                "p95_ms": row.get::<_, Option<i64>>(6)?.map(from_db_integer),
+            }))
+        })?
+        .collect()
+}
+
+fn query_latency(
+    connection: &Connection,
+    period: &str,
+    cutoff: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut summary = query_latency_groups(connection, "'all'", "'All upstream attempts'", cutoff)?
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            json!({
+                "name": "All upstream attempts",
+                "attempts": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "latency_samples": 0,
+                "success_rate_percent": 0.0,
+                "p50_ms": null,
+                "p95_ms": null,
+            })
+        });
+    summary["name"] = json!("All upstream attempts");
+    Ok(json!({
+        "period": period,
+        "summary": summary,
+        "by_provider": query_latency_groups(
+            connection,
+            "CASE WHEN provider_id = '' THEN provider ELSE provider_id END",
+            "provider",
+            cutoff,
+        )?,
+        "by_model": query_latency_groups(connection, "model", "model", cutoff)?,
+    }))
+}
+
+fn query_recent_events(connection: &Connection) -> rusqlite::Result<Vec<UsageEvent>> {
+    let mut statement = connection.prepare(
+        "SELECT request_id, at, model, provider, outcome, http_status, input_tokens, output_tokens,
+                input_tokens_reported, output_tokens_reported, duration_ms, attempt_index,
+                provider_id, account_name, upstream_model, failure_kind
+         FROM usage_events
+         WHERE request_id IN (
+             SELECT request_id FROM usage_events GROUP BY request_id
+             ORDER BY MAX(id) DESC LIMIT 200
+         )
+         ORDER BY id DESC",
+    )?;
+    statement
+        .query_map([], |row| {
+            let status = row.get::<_, Option<i64>>(5)?;
+            Ok(UsageEvent {
+                request_id: row.get(0)?,
+                at: row.get(1)?,
+                model: row.get(2)?,
+                provider: row.get(3)?,
+                outcome: row.get(4)?,
+                http_status: status.map(|value| value.clamp(0, u16::MAX as i64) as u16),
+                input_tokens: from_db_integer(row.get(6)?),
+                output_tokens: from_db_integer(row.get(7)?),
+                input_tokens_reported: row.get(8)?,
+                output_tokens_reported: row.get(9)?,
+                duration_ms: from_db_integer(row.get(10)?),
+                attempt_index: row.get::<_, i64>(11)?.clamp(1, u32::MAX as i64) as u32,
+                provider_id: row.get(12)?,
+                account_name: row.get(13)?,
+                upstream_model: row.get(14)?,
+                failure_kind: row.get(15)?,
+            })
+        })?
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ApiFormat, ComboTarget, Tier};
+
+    fn test_provider(id: &str) -> Provider {
+        Provider {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            base_url: "https://provider.example/v1".to_owned(),
+            format: ApiFormat::OpenAi,
+            tier: Tier::Subscription,
+            priority: 0,
+            enabled: true,
+            models: vec![ModelMapping {
+                alias: "shared-model".to_owned(),
+                upstream: "upstream-model".to_owned(),
+            }],
+            api_key: None,
+            oauth: None,
+            accounts: Vec::new(),
+            account_selection: AccountSelection::RoundRobin,
+            monthly_budget_usd: None,
+        }
+    }
+
+    fn test_state() -> AppState {
+        let config = AppConfig {
+            providers: vec![test_provider("provider-a"), test_provider("provider-b")],
+            ..AppConfig::default()
+        };
+        AppState(Arc::new(InnerState {
+            config: RwLock::new(config),
+            config_path: PathBuf::new(),
+            usage_db: Mutex::new(open_usage_db(std::path::Path::new(":memory:")).unwrap()),
+            rotation: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
+            account_cooldowns: Mutex::new(HashMap::new()),
+            quota_status: Mutex::new(HashMap::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            metrics: Mutex::new(UsageMetrics::default()),
+            client: reqwest::Client::new(),
+            api_key: None,
+            admin_token: None,
+            started: Instant::now(),
+        }))
+    }
+
+    fn account(id: &str, priority: i32) -> CredentialAccount {
+        CredentialAccount {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            enabled: true,
+            priority,
+            api_key: Some(format!("secret-{id}")),
+            oauth: None,
+        }
+    }
+
+    fn usage_event(
+        request_id: &str,
+        provider_id: &str,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        input_reported: bool,
+        output_reported: bool,
+    ) -> UsageEvent {
+        UsageEvent {
+            request_id: request_id.to_owned(),
+            attempt_index: 1,
+            at: Utc::now().to_rfc3339(),
+            model: model.to_owned(),
+            provider: provider_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            account_name: "test-account".to_owned(),
+            upstream_model: model.to_owned(),
+            outcome: "success".to_owned(),
+            http_status: Some(200),
+            failure_kind: None,
+            input_tokens,
+            output_tokens,
+            input_tokens_reported: input_reported,
+            output_tokens_reported: output_reported,
+            duration_ms: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_cap_spend_aggregates_all_attempts_and_falls_back_at_limit() {
+        let state = test_state();
+        state
+            .save_model_price(ModelPrice {
+                model: "shared-model".to_owned(),
+                input_usd_per_million: 2.0,
+                output_usd_per_million: 4.0,
+            })
+            .await
+            .unwrap();
+        state
+            .record(usage_event(
+                "cap-request-1",
+                "provider-a",
+                "shared-model",
+                500_000,
+                0,
+                true,
+                true,
+            ))
+            .await;
+        state
+            .record(usage_event(
+                "cap-request-2",
+                "provider-a",
+                "shared-model",
+                0,
+                500_000,
+                true,
+                true,
+            ))
+            .await;
+        state.0.config.write().await.providers[0].monthly_budget_usd = Some(2.0);
+
+        let dashboard = state.budget_dashboard().await.unwrap();
+        assert_eq!(dashboard["provider_budgets"][0]["requests"], 2);
+        assert_eq!(dashboard["provider_budgets"][0]["estimated_cost_usd"], 3.0);
+
+        state.0.config.write().await.providers[0].monthly_budget_usd = Some(3.0);
+        let at_limit = state.candidates_for_model("shared-model").await;
+        assert!(
+            !at_limit
+                .candidates
+                .iter()
+                .any(|(provider, _)| provider.id == "provider-a")
+        );
+        assert!(
+            at_limit
+                .candidates
+                .iter()
+                .any(|(provider, _)| provider.id == "provider-b")
+        );
+        assert_eq!(at_limit.budget_limited, 1);
+
+        state.0.config.write().await.providers[0].monthly_budget_usd = Some(2.99);
+        let over_limit = state.candidates_for_model("shared-model").await;
+        assert!(
+            !over_limit
+                .candidates
+                .iter()
+                .any(|(provider, _)| provider.id == "provider-a")
+        );
+        assert!(
+            over_limit
+                .candidates
+                .iter()
+                .any(|(provider, _)| provider.id == "provider-b")
+        );
+        assert_eq!(over_limit.budget_limited, 1);
+
+        state.0.config.write().await.providers[0].monthly_budget_usd = Some(4.0);
+        let under_limit = state.candidates_for_model("shared-model").await;
+        assert!(
+            under_limit
+                .candidates
+                .iter()
+                .any(|(provider, _)| provider.id == "provider-a")
+        );
+        assert_eq!(under_limit.budget_limited, 0);
+    }
+
+    #[tokio::test]
+    async fn provider_caps_fail_closed_for_unknown_spend_but_keep_uncapped_fallbacks() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].monthly_budget_usd = Some(10.0);
+        }
+        state
+            .record(usage_event(
+                "unknown-cap-request",
+                "provider-a",
+                "unpriced-model",
+                100,
+                10,
+                true,
+                false,
+            ))
+            .await;
+
+        let fallback = state.candidates_for_model("shared-model").await;
+        assert_eq!(fallback.candidates.len(), 1);
+        assert_eq!(fallback.candidates[0].0.id, "provider-b");
+        assert_eq!(fallback.budget_unknown, 1);
+        assert_eq!(fallback.budget_limited, 0);
+
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[1].monthly_budget_usd = Some(10.0);
+        }
+        state
+            .record(usage_event(
+                "unknown-cap-request-2",
+                "provider-b",
+                "unpriced-model",
+                100,
+                10,
+                true,
+                false,
+            ))
+            .await;
+        let blocked = state.candidates_for_model("shared-model").await;
+        assert!(blocked.candidates.is_empty());
+        assert_eq!(blocked.budget_unknown, 2);
+    }
+
+    #[tokio::test]
+    async fn account_selection_rotates_or_uses_priority_and_skips_cooldowns() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            let provider = &mut config.providers[0];
+            provider.accounts = vec![account("a", 5), account("b", -1), account("c", 2)];
+        }
+        let provider = state.find_provider("provider-a").await.unwrap();
+        let (first, _) = state.account_candidates(&provider).await;
+        let (second, _) = state.account_candidates(&provider).await;
+        assert_eq!(
+            first
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(
+            second
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+
+        state.0.config.write().await.providers[0].account_selection = AccountSelection::Priority;
+        state
+            .mark_account_failure("provider-a", "b", Some(Duration::from_secs(30)))
+            .await;
+        let provider = state.find_provider("provider-a").await.unwrap();
+        let (ordered, retry) = state.account_candidates(&provider).await;
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "a"]
+        );
+        assert_eq!(retry, Some(30));
+    }
+
+    #[tokio::test]
+    async fn cooldown_skips_provider_and_success_resets_it() {
+        let state = test_state();
+        state.mark_provider_failure("provider-a", None).await;
+
+        let route = state.candidates_for_model("shared-model").await;
+        assert!(route.configured);
+        assert_eq!(route.candidates.len(), 1);
+        assert_eq!(route.candidates[0].0.id, "provider-b");
+        assert!(route.retry_after_seconds.is_none());
+        assert_eq!(
+            state
+                .provider_runtime_status("provider-a")
+                .await
+                .consecutive_failures,
+            1
+        );
+
+        state.mark_provider_success("provider-a").await;
+        assert_eq!(
+            state
+                .candidates_for_model("shared-model")
+                .await
+                .candidates
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn combo_candidates_keep_explicit_order_and_skip_cooling_targets() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "combo-1".to_owned(),
+            name: "ordered-combo".to_owned(),
+            strategy: ComboStrategy::Sequential,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+
+        let ordered = state.candidates_for_model("ordered-combo").await;
+        assert!(ordered.is_combo);
+        assert_eq!(
+            ordered
+                .candidates
+                .iter()
+                .map(|(provider, _)| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["provider-b", "provider-a"]
+        );
+
+        state.mark_provider_failure("provider-b", None).await;
+        let after_cooldown = state.candidates_for_model("ordered-combo").await;
+        assert_eq!(after_cooldown.candidates.len(), 1);
+        assert_eq!(after_cooldown.candidates[0].0.id, "provider-a");
+    }
+
+    #[tokio::test]
+    async fn round_robin_combo_rotates_the_start_and_fallback_order() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "combo-rr".to_owned(),
+            name: "rotating-combo".to_owned(),
+            strategy: ComboStrategy::RoundRobin,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+
+        for expected in [
+            ["provider-a", "provider-b"],
+            ["provider-b", "provider-a"],
+            ["provider-a", "provider-b"],
+        ] {
+            let route = state.candidates_for_model("rotating-combo").await;
+            assert_eq!(
+                route
+                    .candidates
+                    .iter()
+                    .map(|(provider, _)| provider.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_round_robin_combo_requests_advance_rotation_atomically() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "combo-concurrent".to_owned(),
+            name: "concurrent-combo".to_owned(),
+            strategy: ComboStrategy::RoundRobin,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+
+        let requests = (0..40).map(|_| {
+            let state = state.clone();
+            tokio::spawn(async move { state.candidates_for_model("concurrent-combo").await })
+        });
+        let routes = futures_util::future::join_all(requests)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        let starts_a = routes
+            .iter()
+            .filter(|route| route.candidates[0].0.id == "provider-a")
+            .count();
+        let starts_b = routes
+            .iter()
+            .filter(|route| route.candidates[0].0.id == "provider-b")
+            .count();
+
+        assert_eq!(starts_a, 20);
+        assert_eq!(starts_b, 20);
+        assert!(routes.iter().all(|route| {
+            route.candidates.len() == 2 && route.candidates[0].0.id != route.candidates[1].0.id
+        }));
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_preserves_backoff_count() {
+        let state = test_state();
+        state.mark_provider_failure("provider-a", None).await;
+        {
+            let mut cooldowns = state.0.cooldowns.lock().await;
+            cooldowns.get_mut("provider-a").unwrap().until =
+                Instant::now() - Duration::from_secs(1);
+        }
+
+        let route = state.candidates_for_model("shared-model").await;
+        assert_eq!(route.candidates.len(), 2);
+        let expired = state.provider_runtime_status("provider-a").await;
+        assert_eq!(expired.cooldown_remaining_seconds, None);
+        assert_eq!(expired.consecutive_failures, 1);
+
+        state.mark_provider_failure("provider-a", None).await;
+        let retried = state.provider_runtime_status("provider-a").await;
+        assert_eq!(retried.cooldown_remaining_seconds, Some(4));
+        assert_eq!(retried.consecutive_failures, 2);
+    }
+
+    #[tokio::test]
+    async fn all_cooling_candidates_return_a_bounded_retry_delay() {
+        let state = test_state();
+        state
+            .mark_provider_failure("provider-a", Some(Duration::from_secs(500)))
+            .await;
+        state
+            .mark_provider_failure("provider-b", Some(Duration::from_secs(500)))
+            .await;
+
+        let route = state.candidates_for_model("shared-model").await;
+        assert!(route.configured);
+        assert!(route.candidates.is_empty());
+        assert_eq!(route.retry_after_seconds, Some(300));
+        assert_eq!(
+            state
+                .provider_runtime_status("provider-a")
+                .await
+                .cooldown_remaining_seconds,
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn exponential_backoff_is_capped() {
+        assert_eq!(cooldown_backoff(1), Duration::from_secs(2));
+        assert_eq!(cooldown_backoff(2), Duration::from_secs(4));
+        assert_eq!(cooldown_backoff(16), Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn analytics_aggregates_by_model_provider_and_day() {
+        let state = test_state();
+        state
+            .record(UsageEvent {
+                request_id: "request-1".to_owned(),
+                attempt_index: 1,
+                at: "2026-12-06T10:00:00+00:00".to_owned(),
+                model: "shared-model".to_owned(),
+                provider: "provider-a".to_owned(),
+                provider_id: "provider-a".to_owned(),
+                account_name: "test-account".to_owned(),
+                upstream_model: "shared-model".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 100,
+                output_tokens: 25,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+                duration_ms: 140,
+            })
+            .await;
+        state
+            .record(UsageEvent {
+                request_id: "request-2".to_owned(),
+                attempt_index: 1,
+                at: "2026-12-06T11:00:00+00:00".to_owned(),
+                model: "shared-model".to_owned(),
+                provider: "provider-b".to_owned(),
+                provider_id: "provider-b".to_owned(),
+                account_name: "test-account".to_owned(),
+                upstream_model: "shared-model".to_owned(),
+                outcome: "failure".to_owned(),
+                http_status: Some(429),
+                failure_kind: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                input_tokens_reported: false,
+                output_tokens_reported: false,
+                duration_ms: 90,
+            })
+            .await;
+
+        let data = state.analytics("all").await.unwrap();
+        assert_eq!(data["summary"]["requests"], 2);
+        assert_eq!(data["summary"]["succeeded"], 1);
+        assert_eq!(data["summary"]["failed"], 1);
+        assert_eq!(data["summary"]["input_tokens"], 100);
+        assert_eq!(data["by_model"][0]["model"], "shared-model");
+        assert_eq!(data["by_provider"].as_array().unwrap().len(), 2);
+        assert_eq!(data["daily"][0]["date"], "2026-12-06");
+        let db = state.0.usage_db.lock().await;
+        let filtered = query_analytics(&db, "test", Some("2026-12-06T10:30:00+00:00")).unwrap();
+        assert_eq!(filtered["summary"]["requests"], 1);
+        assert_eq!(filtered["by_provider"][0]["provider"], "provider-b");
+        assert_eq!(filtered["summary"]["input_tokens"], 0);
+    }
+
+    #[tokio::test]
+    async fn costs_use_configured_rates_and_require_complete_usage() {
+        let state = test_state();
+        state
+            .save_model_price(ModelPrice {
+                model: "priced-model".to_owned(),
+                input_usd_per_million: 3.0,
+                output_usd_per_million: 15.0,
+            })
+            .await
+            .unwrap();
+        let event = UsageEvent {
+            request_id: "priced-request".to_owned(),
+            attempt_index: 1,
+            at: "2026-12-06T10:00:00+00:00".to_owned(),
+            model: "priced-model".to_owned(),
+            provider: "provider-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_name: "test-account".to_owned(),
+            upstream_model: "priced-model".to_owned(),
+            outcome: "success".to_owned(),
+            http_status: Some(200),
+            failure_kind: None,
+            input_tokens: 1_000_000,
+            output_tokens: 2_000_000,
+            input_tokens_reported: true,
+            output_tokens_reported: true,
+            duration_ms: 10,
+        };
+        state.record(event.clone()).await;
+
+        let priced = state.analytics("all").await.unwrap();
+        assert_eq!(priced["summary"]["estimated_cost_usd"].as_f64(), Some(33.0));
+        assert_eq!(
+            priced["by_model"][0]["estimated_cost_usd"].as_f64(),
+            Some(33.0)
+        );
+        assert_eq!(
+            priced["by_provider"][0]["estimated_cost_usd"].as_f64(),
+            Some(33.0)
+        );
+        assert_eq!(
+            priced["daily"][0]["estimated_cost_usd"].as_f64(),
+            Some(33.0)
+        );
+
+        let mut incomplete = event;
+        incomplete.request_id = "missing-output-usage".to_owned();
+        incomplete.output_tokens_reported = false;
+        state.record(incomplete).await;
+        let unavailable = state.analytics("all").await.unwrap();
+        assert!(unavailable["summary"]["estimated_cost_usd"].is_null());
+        assert!(unavailable["by_model"][0]["estimated_cost_usd"].is_null());
+        assert!(unavailable["daily"][0]["estimated_cost_usd"].is_null());
+    }
+
+    #[tokio::test]
+    async fn unknown_model_price_is_unavailable_even_with_reported_usage() {
+        let state = test_state();
+        state
+            .record(UsageEvent {
+                request_id: "unpriced-request".to_owned(),
+                attempt_index: 1,
+                at: now_iso(),
+                model: "no-rate".to_owned(),
+                provider: "provider-a".to_owned(),
+                provider_id: "provider-a".to_owned(),
+                account_name: "test-account".to_owned(),
+                upstream_model: "no-rate".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 12,
+                output_tokens: 6,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+                duration_ms: 10,
+            })
+            .await;
+
+        let analytics = state.analytics("all").await.unwrap();
+        assert!(analytics["summary"]["estimated_cost_usd"].is_null());
+        assert!(analytics["by_model"][0]["estimated_cost_usd"].is_null());
+    }
+
+    #[test]
+    fn old_usage_databases_migrate_missing_usage_as_unreported() {
+        let path = std::env::temp_dir().join(format!(
+            "d-router-usage-legacy-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE usage_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        request_id TEXT NOT NULL,
+                        at TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        outcome TEXT NOT NULL,
+                        http_status INTEGER,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        duration_ms INTEGER NOT NULL DEFAULT 0
+                     );
+                     INSERT INTO usage_events
+                     (request_id, at, model, provider, outcome, input_tokens, output_tokens)
+                     VALUES ('legacy', '2026-12-06T10:00:00+00:00', 'legacy-model', 'provider', 'failure', 0, 0);
+                     INSERT INTO usage_events
+                     (request_id, at, model, provider, outcome, input_tokens, output_tokens)
+                     VALUES ('legacy', '2026-12-06T10:00:01+00:00', 'legacy-model', 'provider', 'success', 21, 9);",
+                )
+                .unwrap();
+        }
+        let connection = open_usage_db(&path).unwrap();
+        let events = query_recent_events(&connection).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].attempt_index, 2);
+        assert_eq!(events[0].input_tokens, 21);
+        assert_eq!(events[1].attempt_index, 1);
+        assert!(!events[0].input_tokens_reported);
+        assert!(!events[0].output_tokens_reported);
+        assert!(
+            query_analytics(&connection, "all", None).unwrap()["summary"]["estimated_cost_usd"]
+                .is_null()
+        );
+        drop(connection);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn recent_events_limit_requests_without_truncating_attempts() {
+        let connection = open_usage_db(std::path::Path::new(":memory:")).unwrap();
+        let event = |request_id: &str, attempt_index: u32, outcome: &str| UsageEvent {
+            request_id: request_id.to_owned(),
+            attempt_index,
+            at: now_iso(),
+            model: "trace-model".to_owned(),
+            provider: "trace-provider".to_owned(),
+            provider_id: "trace-provider-id".to_owned(),
+            account_name: "trace-account".to_owned(),
+            upstream_model: "trace-upstream".to_owned(),
+            outcome: outcome.to_owned(),
+            http_status: Some(if outcome == "success" { 200 } else { 503 }),
+            failure_kind: (outcome != "success").then(|| "http_error".to_owned()),
+            input_tokens: 0,
+            output_tokens: 0,
+            input_tokens_reported: false,
+            output_tokens_reported: false,
+            duration_ms: 1,
+        };
+        insert_usage_event(&connection, &event("older-request", 1, "success")).unwrap();
+        insert_usage_event(&connection, &event("request-0", 1, "failure")).unwrap();
+        insert_usage_event(&connection, &event("request-0", 2, "success")).unwrap();
+        for index in 1..200 {
+            insert_usage_event(
+                &connection,
+                &event(&format!("request-{index}"), 1, "success"),
+            )
+            .unwrap();
+        }
+
+        let recent = query_recent_events(&connection).unwrap();
+        let request_ids: HashSet<_> = recent
+            .iter()
+            .map(|event| event.request_id.as_str())
+            .collect();
+        assert_eq!(request_ids.len(), 200);
+        assert_eq!(recent.len(), 201);
+        assert!(!request_ids.contains("older-request"));
+        assert_eq!(
+            recent
+                .iter()
+                .filter(|event| event.request_id == "request-0")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_usage_updates_aggregate_metadata_without_payload_columns() {
+        let state = test_state();
+        state
+            .record(UsageEvent {
+                request_id: "stream-request".to_owned(),
+                attempt_index: 1,
+                at: now_iso(),
+                model: "shared-model".to_owned(),
+                provider: "provider-a".to_owned(),
+                provider_id: "provider-a".to_owned(),
+                account_name: "test-account".to_owned(),
+                upstream_model: "shared-model".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                input_tokens_reported: false,
+                output_tokens_reported: false,
+                duration_ms: 42,
+            })
+            .await;
+        state
+            .update_stream_usage(
+                "stream-request",
+                "provider-a",
+                TokenUsage {
+                    input_tokens: 17,
+                    output_tokens: 8,
+                    input_tokens_reported: true,
+                    output_tokens_reported: true,
+                },
+            )
+            .await;
+
+        let analytics = state.analytics("all").await.unwrap();
+        assert_eq!(analytics["summary"]["requests"], 1);
+        assert_eq!(analytics["summary"]["input_tokens"], 17);
+        assert_eq!(analytics["summary"]["output_tokens"], 8);
+        let recent = state.recent_events().await;
+        assert_eq!(recent[0].input_tokens, 17);
+        assert_eq!(recent[0].output_tokens, 8);
+
+        let db = state.0.usage_db.lock().await;
+        let mut statement = db.prepare("PRAGMA table_info(usage_events)").unwrap();
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            [
+                "id",
+                "request_id",
+                "attempt_index",
+                "at",
+                "model",
+                "provider",
+                "provider_id",
+                "account_name",
+                "upstream_model",
+                "outcome",
+                "http_status",
+                "failure_kind",
+                "input_tokens",
+                "output_tokens",
+                "input_tokens_reported",
+                "output_tokens_reported",
+                "duration_ms"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn latency_dashboard_reports_exact_nearest_rank_percentiles_and_skips_unmeasured_samples()
+    {
+        let state = test_state();
+        let fixtures = [
+            ("latency-1", "provider-a", "shared-model", 100, "success"),
+            ("latency-2", "provider-a", "shared-model", 200, "success"),
+            ("latency-3", "provider-a", "shared-model", 400, "failure"),
+            ("latency-4", "provider-a", "shared-model", 900, "success"),
+            ("latency-5", "provider-a", "shared-model", 0, "failure"),
+            ("latency-6", "provider-b", "other-model", 60, "success"),
+        ];
+        for (request_id, provider_id, model, duration_ms, outcome) in fixtures {
+            let mut event = usage_event(request_id, provider_id, model, 0, 0, false, false);
+            event.duration_ms = duration_ms;
+            event.outcome = outcome.to_owned();
+            event.http_status = (outcome == "success").then_some(200);
+            state.record(event).await;
+        }
+
+        let latency = state.latency("all").await.unwrap();
+        assert_eq!(latency["summary"]["attempts"], 6);
+        assert_eq!(latency["summary"]["succeeded"], 4);
+        assert_eq!(latency["summary"]["failed"], 2);
+        assert_eq!(latency["summary"]["latency_samples"], 5);
+        assert_eq!(latency["summary"]["p50_ms"], 200);
+        assert_eq!(latency["summary"]["p95_ms"], 900);
+        let success_rate = latency["summary"]["success_rate_percent"].as_f64().unwrap();
+        assert!((success_rate - (4.0 / 6.0 * 100.0)).abs() < 1e-10);
+        assert_eq!(latency["by_provider"][0]["name"], "provider-a");
+        assert_eq!(latency["by_provider"][0]["p50_ms"], 200);
+        assert_eq!(latency["by_provider"][0]["p95_ms"], 900);
+        assert_eq!(latency["by_provider"][0]["latency_samples"], 4);
+        assert_eq!(latency["by_model"][0]["name"], "shared-model");
+        assert_eq!(latency["by_model"][0]["attempts"], 5);
+        assert_eq!(latency["by_model"][1]["p50_ms"], 60);
+    }
+
+    #[test]
+    fn usage_history_survives_reopening_database() {
+        let path =
+            std::env::temp_dir().join(format!("d-router-usage-{}.sqlite", uuid::Uuid::new_v4()));
+        let event = UsageEvent {
+            request_id: "persisted-request".to_owned(),
+            attempt_index: 1,
+            at: now_iso(),
+            model: "persisted-model".to_owned(),
+            provider: "persisted-provider".to_owned(),
+            provider_id: "persisted-provider".to_owned(),
+            account_name: "test-account".to_owned(),
+            upstream_model: "persisted-model".to_owned(),
+            outcome: "success".to_owned(),
+            http_status: Some(200),
+            failure_kind: None,
+            input_tokens: 321,
+            output_tokens: 123,
+            input_tokens_reported: true,
+            output_tokens_reported: true,
+            duration_ms: 456,
+        };
+        {
+            let connection = open_usage_db(&path).unwrap();
+            insert_usage_event(&connection, &event).unwrap();
+        }
+        let connection = open_usage_db(&path).unwrap();
+        let totals = query_totals(&connection, None).unwrap();
+        assert_eq!(totals.requests, 1);
+        assert_eq!(totals.input_tokens, 321);
+        assert_eq!(
+            query_recent_events(&connection).unwrap()[0].request_id,
+            "persisted-request"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(connection);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn quota_status_is_scoped_to_the_provider_that_returned_headers() {
+        let state = test_state();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("9"),
+        );
+
+        state.observe_provider_quota("provider-a", &headers).await;
+
+        assert_eq!(
+            state
+                .provider_quota_status("provider-a")
+                .await
+                .and_then(|status| status.remaining),
+            Some(9)
+        );
+        assert!(state.provider_quota_status("provider-b").await.is_none());
+    }
+}

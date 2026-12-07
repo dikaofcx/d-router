@@ -1,0 +1,1631 @@
+(() => {
+  const $ = (selector) => document.querySelector(selector);
+  const dialog = $('#provider-dialog');
+  const form = $('#provider-form');
+  const modelDialog = $('#model-dialog');
+  const modelForm = $('#model-form');
+  const comboDialog = $('#combo-dialog');
+  const comboForm = $('#combo-form');
+  const comboTargetEditor = $('#combo-target-editor');
+  const accountDialog = $('#account-dialog');
+  const accountForm = $('#account-form');
+  const toastEl = $('#toast');
+  let toastTimer;
+  let adminTokenPrompt = null;
+  let editingProviderId = null;
+  let providersCache = [];
+  let combosCache = [];
+  let editingComboId = null;
+  let importingProviderId = null;
+  let managingProviderId = null;
+  let editingAccountId = null;
+  let managedAccounts = [];
+  let modelPricesCache = [];
+  let editingModelPrice = null;
+  let analyticsData = null;
+  let latencyData = null;
+  let budgetData = null;
+  let budgetDraftVersion = 0;
+  let budgetDraftDirty = false;
+  const providerCapDrafts = new Map();
+  const providerCapDraftDirty = new Set();
+  let logsCache = [];
+  let filteredLogsCache = [];
+  const expandedTraceIds = new Set();
+  const clientKeyDialog = $('#client-key-dialog');
+  const clientKeyForm = $('#client-key-form');
+  let clientKeysCache = [];
+  let createdClientKeyId = null;
+  let playgroundRequestInFlight = false;
+  const alertPreferencesKey = 'd-router-alert-preferences-v1';
+  const alertAcknowledgementsKey = 'd-router-alert-acknowledgements-v1';
+  const defaultAlertPreferences = { quotaRemainingPercent: 20, budgetWarningPercent: 80, costSpikeMultiplier: 2 };
+
+  function readAlertPreferences() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(alertPreferencesKey) || '{}');
+      const quota = Number(saved.quotaRemainingPercent);
+      const budget = Number(saved.budgetWarningPercent);
+      return {
+        quotaRemainingPercent: [5, 10, 20, 30].includes(quota) ? quota : defaultAlertPreferences.quotaRemainingPercent,
+        budgetWarningPercent: [50, 70, 80, 90].includes(budget) ? budget : defaultAlertPreferences.budgetWarningPercent,
+        costSpikeMultiplier: [0, 2, 3, 5].includes(Number(saved.costSpikeMultiplier)) ? Number(saved.costSpikeMultiplier) : defaultAlertPreferences.costSpikeMultiplier,
+      };
+    } catch { return { ...defaultAlertPreferences }; }
+  }
+
+  function readAlertAcknowledgements() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(alertAcknowledgementsKey) || '[]');
+      return Array.isArray(saved) ? [...new Set(saved.filter((id) => typeof id === 'string'))].slice(0, 200) : [];
+    } catch { return []; }
+  }
+
+  let alertPreferences = readAlertPreferences();
+  let acknowledgedAlertIds = readAlertAcknowledgements();
+  let providersReady = false;
+  let budgetReady = false;
+  let providerAlertSourceFailed = false;
+  let budgetAlertSourceFailed = false;
+  let activeAlertsCache = [];
+  let alertWebhookConfigured = false;
+  let alertWebhookBusy = false;
+
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function formatCount(value) { return Number(value || 0).toLocaleString(); }
+  function formatCost(value) {
+    if (value == null || !Number.isFinite(Number(value))) return 'Unavailable';
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }).format(Number(value));
+  }
+  function formatUptime(seconds) {
+    const s = Number(seconds || 0);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  }
+  function quotaMarkup(status) {
+    if (!status) return '<small class="quota-status muted">quota headers not reported</small>';
+    const details = [];
+    if (status.remaining != null || status.limit != null) {
+      details.push(`remaining ${status.remaining == null ? '—' : formatCount(status.remaining)} / ${status.limit == null ? '—' : formatCount(status.limit)}`);
+    }
+    const deadline = (value) => {
+      const timestamp = Date.parse(value);
+      if (!Number.isFinite(timestamp)) return null;
+      const seconds = Math.ceil((timestamp - Date.now()) / 1000);
+      return seconds <= 0 ? 'window ended' : formatUptime(seconds);
+    };
+    const reset = status.reset_at && deadline(status.reset_at);
+    const retry = status.retry_after_at && deadline(status.retry_after_at);
+    if (reset) details.push(`reset ${reset}`);
+    if (retry) details.push(`retry after ${retry}`);
+    if (!details.length) return '<small class="quota-status muted">quota headers not reported</small>';
+    const observed = status.updated_at ? new Date(status.updated_at).toLocaleString() : 'unknown time';
+    return `<small class="quota-status" title="Last valid quota headers observed ${escapeHtml(observed)}">${escapeHtml(details.join(' · '))}</small>`;
+  }
+  function toast(message) {
+    toastEl.textContent = message;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+  }
+
+  const shell = $('.shell');
+  const sidebarToggle = $('#sidebar-toggle');
+  const navLinks = [...document.querySelectorAll('.nav-link')];
+  const sidebarStorageKey = 'd-router-sidebar-collapsed';
+
+  function setSidebarCollapsed(collapsed, persist = false) {
+    shell.classList.toggle('sidebar-collapsed', collapsed);
+    sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
+    sidebarToggle.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+    sidebarToggle.title = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    if (persist) {
+      try { localStorage.setItem(sidebarStorageKey, String(collapsed)); } catch {}
+    }
+  }
+
+  let sidebarInitiallyCollapsed = window.matchMedia('(max-width: 820px)').matches;
+  try {
+    const storedSidebarState = localStorage.getItem(sidebarStorageKey);
+    if (storedSidebarState !== null) sidebarInitiallyCollapsed = storedSidebarState === 'true';
+  } catch {}
+  setSidebarCollapsed(sidebarInitiallyCollapsed);
+
+  function setActiveNav(link) {
+    navLinks.forEach((item) => {
+      const active = item === link;
+      item.classList.toggle('active', active);
+      if (active) item.setAttribute('aria-current', 'location');
+      else item.removeAttribute('aria-current');
+    });
+    const label = link.querySelector('.nav-text')?.textContent;
+    if (label) $('.crumb strong').textContent = label;
+  }
+
+  sidebarToggle.addEventListener('click', () => {
+    setSidebarCollapsed(!shell.classList.contains('sidebar-collapsed'), true);
+  });
+
+  function requestAdminToken() {
+    if (!adminTokenPrompt) {
+      adminTokenPrompt = Promise.resolve().then(() => window.prompt('This dashboard requires the D_ROUTER_ADMIN_TOKEN configured for this instance. Enter it for this tab:'))
+        .finally(() => { adminTokenPrompt = null; });
+    }
+    return adminTokenPrompt;
+  }
+
+  async function api(path, options = {}) {
+    const send = (token) => fetch(path, {
+      ...options,
+      headers: { ...(options.headers || {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    let token = sessionStorage.getItem('d-router-admin-token') || '';
+    let response = await send(token);
+    if (response.status === 401 && path.startsWith('/api/')) {
+      const entered = await requestAdminToken();
+      if (!entered) throw new Error('Admin token was not provided.');
+      token = entered;
+      sessionStorage.setItem('d-router-admin-token', token);
+      response = await send(token);
+    }
+    const text = await response.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (!response.ok) throw new Error(data?.error?.message || `Request failed (${response.status})`);
+    return data;
+  }
+
+  function setMetric(id, value) { const el = $(id); if (el) el.textContent = value; }
+  async function loadOverview() {
+    const data = await api('/api/overview');
+    setMetric('#metric-requests', formatCount(data.requests));
+    setMetric('#metric-success', formatCount(data.succeeded));
+    setMetric('#metric-failed', formatCount(data.failed));
+    setMetric('#metric-tokens', formatCount(Number(data.input_tokens || 0) + Number(data.output_tokens || 0)));
+    setMetric('#model-count', formatCount(data.model_count));
+    setMetric('#uptime', formatUptime(data.uptime_seconds));
+    $('#compact-setting').checked = Boolean(data.compact_tool_output);
+    $('#command-aware-setting').checked = Boolean(data.command_aware_tool_output);
+    $('#attempts-setting').value = String(data.max_attempts || 4);
+    $('#nav-provider-count').textContent = String(data.provider_count || 0);
+    renderCleanupDependency();
+  }
+
+  function providerMarkup(provider) {
+    const tier = escapeHtml(provider.tier);
+    const format = provider.format === 'anthropic' ? 'Anthropic Messages' : 'OpenAI-compatible';
+    const models = (provider.models || []).map((m) => `<span class="model-chip" title="${escapeHtml(m.alias)} → ${escapeHtml(m.upstream)}">${escapeHtml(m.alias)}</span>`).join('');
+    const initials = escapeHtml((provider.name || 'P').slice(0, 1).toUpperCase());
+    const configuredAuth = provider.has_api_key || provider.oauth_enabled || provider.oauth_configured;
+    const authLabel = provider.oauth_enabled ? 'OAuth credentials set' : (provider.oauth_configured ? 'OAuth setup saved' : (provider.has_api_key ? 'credentials set' : 'no auth configured'));
+    const cooldown = Number(provider.cooldown_remaining_seconds || 0);
+    const failures = Number(provider.consecutive_failures || 0);
+    const statusClass = cooldown > 0 ? 'cooldown' : (provider.enabled ? '' : 'off');
+    const statusText = cooldown > 0 ? `cooldown · ${cooldown}s` : (provider.enabled ? 'enabled' : 'disabled');
+    const statusTitle = cooldown > 0 ? `Temporarily skipped after ${failures} transient failure${failures === 1 ? '' : 's'}` : '';
+    return `<article class="provider-row" data-id="${escapeHtml(provider.id)}">
+      <div class="provider-identity"><span class="provider-avatar">${initials}</span><div><strong>${escapeHtml(provider.name)}</strong><small>${format}${configuredAuth ? ` · ${authLabel}` : ''}</small></div></div>
+      <div class="provider-models">${models || '<span class="model-chip">no models</span>'}</div>
+      <div class="tier-cell"><span class="tier-mark ${tier}"></span>${tier} · priority ${Number(provider.priority || 0)}</div>
+      <div class="provider-status ${statusClass}" title="${escapeHtml(statusTitle)}"><span>${escapeHtml(statusText)}</span>${quotaMarkup(provider.quota_status)}</div>
+      <div class="provider-actions"><button class="mini-button edit-provider" type="button" data-id="${escapeHtml(provider.id)}">Edit</button>${provider.oauth_configured ? `<button class="mini-button authorize-provider" type="button" data-id="${escapeHtml(provider.id)}">${provider.oauth_enabled ? 'Reconnect' : 'Authorize'}</button>` : ''}<button class="mini-button manage-accounts" type="button" data-id="${escapeHtml(provider.id)}">Accounts · ${(provider.accounts || []).length}</button>${provider.format !== 'anthropic' ? `<button class="mini-button discover-models" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Discover models for ${escapeHtml(provider.name)}">Discover</button>` : ''}<button class="mini-button test-provider" type="button" data-id="${escapeHtml(provider.id)}">Test</button><button class="mini-button danger remove-provider" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Remove ${escapeHtml(provider.name)}">Remove</button></div>
+    </article>`;
+  }
+
+  function renderQuotaDashboard(providers) {
+    const dashboard = window.DRouterQuotaDashboard.buildDashboard(providers);
+    setMetric('#quota-provider-count', formatCount(dashboard.providerCount));
+    setMetric('#quota-reported-count', formatCount(dashboard.reportedCount));
+    setMetric('#quota-cooldown-count', formatCount(dashboard.cooldownCount));
+    $('#nav-quota-count').textContent = String(dashboard.reportedCount);
+    $('#quota-rows').innerHTML = dashboard.rows.length
+      ? dashboard.rows.join('')
+      : `<tr><td colspan="5" class="table-empty">${providers.length ? 'No supported quota headers have been observed yet.' : 'Add a provider lane to see its quota and availability here.'}</td></tr>`;
+  }
+
+  function persistAlertState() {
+    try {
+      localStorage.setItem(alertPreferencesKey, JSON.stringify(alertPreferences));
+      localStorage.setItem(alertAcknowledgementsKey, JSON.stringify(acknowledgedAlertIds));
+    } catch {}
+  }
+
+  function renderAlerts() {
+    const dashboard = window.DRouterAlertsDashboard;
+    if (!dashboard) return;
+    const list = $('#alerts-list');
+    const badge = $('#nav-alert-count');
+    if (providerAlertSourceFailed || budgetAlertSourceFailed) {
+      activeAlertsCache = [];
+      list.innerHTML = '<div class="alert-empty"><strong>Alert sources unavailable</strong><span>Could not refresh provider or budget data. Retry using Refresh; alert status may be incomplete.</span></div>';
+      $('#alerts-summary').innerHTML = '<span><small>OPEN</small><strong>—</strong></span><span><small>CRITICAL</small><strong>—</strong></span><span><small>ACKNOWLEDGED</small><strong>—</strong></span>';
+      badge.textContent = '!';
+      badge.classList.add('nav-count-alert');
+      updateAlertWebhookControls();
+      return;
+    }
+    if (!providersReady || !budgetReady) {
+      activeAlertsCache = [];
+      list.innerHTML = '<div class="alert-empty"><strong>Loading alert sources…</strong><span>Waiting for provider and budget status.</span></div>';
+      updateAlertWebhookControls();
+      return;
+    }
+
+    const budgetSummary = window.DRouterBudgetDashboard.summarize(budgetData || {});
+    const alerts = dashboard.buildAlerts({
+      providers: providersCache,
+      budgetSummary,
+      budgetMonth: budgetData?.month,
+      dailySpend: budgetData?.recent_daily_spend,
+      todayUtc: new Date().toISOString().slice(0, 10),
+      preferences: alertPreferences,
+    });
+    activeAlertsCache = alerts;
+    acknowledgedAlertIds = dashboard.pruneAcknowledged(acknowledgedAlertIds, alerts);
+    persistAlertState();
+    const view = dashboard.renderAlerts(alerts, acknowledgedAlertIds);
+    list.innerHTML = view.rows;
+    $('#alert-quota-threshold').value = String(alertPreferences.quotaRemainingPercent);
+    $('#alert-budget-threshold').value = String(alertPreferences.budgetWarningPercent);
+    $('#alert-cost-spike').value = String(alertPreferences.costSpikeMultiplier);
+    $('#alerts-summary').innerHTML = `<span><small>OPEN</small><strong class="alert-summary-open">${view.unacknowledgedCount}</strong></span><span><small>CRITICAL</small><strong class="alert-summary-critical">${view.criticalCount}</strong></span><span><small>ACKNOWLEDGED</small><strong>${view.acknowledgedCount}</strong></span>`;
+    badge.textContent = String(view.unacknowledgedCount);
+    badge.classList.toggle('nav-count-alert', view.unacknowledgedCount > 0);
+    updateAlertWebhookControls();
+  }
+
+  function toggleAlertAcknowledgement(id) {
+    if (acknowledgedAlertIds.includes(id)) {
+      acknowledgedAlertIds = acknowledgedAlertIds.filter((savedId) => savedId !== id);
+    } else {
+      acknowledgedAlertIds = [...acknowledgedAlertIds, id].slice(-200);
+    }
+    persistAlertState();
+    renderAlerts();
+  }
+
+  function setAlertWebhookStatus(message, state = '') {
+    const status = $('#alert-webhook-status');
+    status.textContent = message;
+    status.dataset.state = state;
+  }
+
+  function updateAlertWebhookControls() {
+    $('#alert-webhook-active-count').textContent = String(activeAlertsCache.length);
+    $('#remove-alert-webhook').disabled = !alertWebhookConfigured || alertWebhookBusy;
+    $('#test-alert-webhook').disabled = !alertWebhookConfigured || alertWebhookBusy;
+    $('#send-alert-webhook').disabled = !alertWebhookConfigured || alertWebhookBusy || activeAlertsCache.length === 0;
+  }
+
+  async function loadAlertWebhook() {
+    try {
+      const data = await api('/api/alerts/webhook');
+      alertWebhookConfigured = data?.configured === true;
+      setAlertWebhookStatus(
+        alertWebhookConfigured
+          ? 'Webhook URL saved and hidden. Nothing is sent automatically.'
+          : 'No webhook saved. Add a URL to enable manual delivery.',
+        alertWebhookConfigured ? 'success' : '',
+      );
+    } catch (error) {
+      alertWebhookConfigured = false;
+      setAlertWebhookStatus(`Could not load webhook status: ${error.message}`, 'error');
+    }
+    updateAlertWebhookControls();
+  }
+
+  async function saveAlertWebhook() {
+    const input = $('#alert-webhook-url');
+    const url = input.value.trim();
+    if (!url) {
+      setAlertWebhookStatus('Enter a webhook URL first.', 'error');
+      input.focus();
+      return;
+    }
+    if (!input.reportValidity() || alertWebhookBusy) return;
+    alertWebhookBusy = true;
+    updateAlertWebhookControls();
+    setAlertWebhookStatus('Saving webhook URL…', 'pending');
+    try {
+      await api('/api/alerts/webhook', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      input.value = '';
+      alertWebhookConfigured = true;
+      setAlertWebhookStatus('Webhook URL saved and hidden. It will be used only when you choose a send action.', 'success');
+      toast('Webhook URL saved locally.');
+    } catch (error) {
+      setAlertWebhookStatus(error.message, 'error');
+    } finally {
+      alertWebhookBusy = false;
+      updateAlertWebhookControls();
+    }
+  }
+
+  async function removeAlertWebhook() {
+    if (!alertWebhookConfigured || alertWebhookBusy) return;
+    alertWebhookBusy = true;
+    updateAlertWebhookControls();
+    setAlertWebhookStatus('Removing saved webhook…', 'pending');
+    try {
+      await api('/api/alerts/webhook', { method: 'DELETE' });
+      alertWebhookConfigured = false;
+      setAlertWebhookStatus('Webhook removed. No alert data was sent.', 'success');
+      toast('Webhook removed.');
+    } catch (error) {
+      setAlertWebhookStatus(error.message, 'error');
+    } finally {
+      alertWebhookBusy = false;
+      updateAlertWebhookControls();
+    }
+  }
+
+  async function deliverAlertWebhook(testOnly) {
+    if (!alertWebhookConfigured || alertWebhookBusy) return;
+    if (!testOnly && activeAlertsCache.length === 0) {
+      setAlertWebhookStatus('There are no active alerts to send.', 'error');
+      return;
+    }
+    const alertsToSend = activeAlertsCache.slice(0, 25);
+    alertWebhookBusy = true;
+    updateAlertWebhookControls();
+    setAlertWebhookStatus(testOnly ? 'Sending test event…' : `Sending ${alertsToSend.length} of ${activeAlertsCache.length} active alert(s)…`, 'pending');
+    try {
+      const endpoint = testOnly ? '/api/alerts/webhook/test' : '/api/alerts/webhook/send';
+      const options = { method: 'POST' };
+      if (!testOnly) {
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(window.DRouterAlertsDashboard.buildWebhookPayload(alertsToSend));
+      }
+      const result = await api(endpoint, options);
+      setAlertWebhookStatus(
+        testOnly
+          ? `Test delivered successfully (HTTP ${result.status}). No alert details were included.`
+          : `${alertsToSend.length} active alert(s) delivered successfully (HTTP ${result.status}).${activeAlertsCache.length > alertsToSend.length ? ` ${activeAlertsCache.length - alertsToSend.length} additional alert(s) not sent (25 per batch limit).` : ''}`,
+        'success',
+      );
+      toast(testOnly ? 'Webhook test delivered.' : 'Active alerts delivered.');
+    } catch (error) {
+      setAlertWebhookStatus(error.message, 'error');
+    } finally {
+      alertWebhookBusy = false;
+      updateAlertWebhookControls();
+    }
+  }
+
+  function renderModelCatalog() {
+    const catalog = window.DRouterModelCatalog;
+    if (!catalog) return;
+    const entries = catalog.buildCatalog(providersCache, combosCache);
+    const search = $('#model-catalog-search').value;
+    const filtered = catalog.filterCatalog(entries, search, $('#model-catalog-kind').value);
+    $('#nav-model-count').textContent = String(entries.length);
+    $('#model-catalog-count').textContent = entries.length
+      ? `${filtered.length} of ${entries.length} model routes`
+      : 'No model routes configured';
+    $('#model-catalog-table-wrap').classList.toggle('is-empty', filtered.length === 0);
+    $('#model-catalog-rows').innerHTML = catalog.renderRows(
+      filtered,
+      entries.length ? (search.trim() ? 'No model routes match this search.' : 'No routes match this filter.') : 'Add provider model mappings or create a combo to populate this catalog.',
+    );
+  }
+
+  function renderClientSetup() {
+    const clientSetup = window.DRouterClientSetup;
+    if (!clientSetup) return;
+    const select = $('#client-setup-model');
+    const previous = select.value;
+    const models = clientSetup.availableModels(providersCache, combosCache, window.DRouterModelCatalog);
+    const selected = models.some((model) => model.name === previous) ? previous : (models[0]?.name || '');
+    select.innerHTML = clientSetup.renderModelOptions(models, selected);
+    select.disabled = models.length === 0;
+    select.value = selected;
+    $('#client-setup-base-url').textContent = clientSetup.apiBaseUrl(location.origin);
+    $('#client-setup-empty').hidden = models.length > 0;
+    $('#copy-client-setup-snippet').disabled = !selected;
+    $('#client-setup-snippet').textContent = selected
+      ? clientSetup.buildSnippet($('#client-setup-format').value, location.origin, selected)
+      : 'No active model routes. Add or enable a provider model, then return to this panel.';
+  }
+
+  function renderPlayground() {
+    const helper = window.DRouterRequestPlayground;
+    const clientSetup = window.DRouterClientSetup;
+    const select = $('#playground-model');
+    if (!helper || !clientSetup || !select) return;
+    const models = clientSetup.availableModels(providersCache, combosCache, window.DRouterModelCatalog);
+    const previous = select.value;
+    const selected = models.some((model) => model.name === previous) ? previous : (models[0]?.name || '');
+    select.innerHTML = clientSetup.renderModelOptions(models, selected);
+    select.disabled = models.length === 0 || playgroundRequestInFlight;
+    select.value = selected;
+    const send = $('#playground-send');
+    send.disabled = models.length === 0 || playgroundRequestInFlight;
+    send.textContent = playgroundRequestInFlight ? 'Sending…' : (models.length ? 'Send request' : 'No active routes');
+    $('#playground-clear').disabled = playgroundRequestInFlight;
+    if (!models.length && !playgroundRequestInFlight && (!$('#playground-status').dataset.state || $('#playground-status').dataset.state === 'ready')) {
+      $('#playground-status').textContent = 'No active model routes. Add or enable a provider model, then try again.';
+      $('#playground-status').dataset.state = 'ready';
+    }
+  }
+
+  function clearPlaygroundResponse() {
+    const hasRoutes = !$('#playground-model').disabled;
+    $('#playground-status').textContent = hasRoutes ? 'Choose a route and enter a message.' : 'No active model routes. Add or enable a provider model, then try again.';
+    $('#playground-status').dataset.state = 'ready';
+    $('#playground-http').textContent = '—';
+    $('#playground-latency').textContent = '—';
+    $('#playground-tokens').textContent = '—';
+    $('#playground-output').textContent = 'Response text appears here.';
+    $('#playground-copy').disabled = true;
+  }
+
+  async function sendPlaygroundRequest(event) {
+    event.preventDefault();
+    const helper = window.DRouterRequestPlayground;
+    let requestBody;
+    try {
+      requestBody = helper.buildRequest({
+        model: $('#playground-model').value,
+        systemPrompt: $('#playground-system').value,
+        userMessage: $('#playground-message').value,
+      });
+    } catch (error) {
+      $('#playground-status').textContent = error.message;
+      $('#playground-status').dataset.state = 'error';
+      return;
+    }
+
+    const keyField = $('#playground-api-key');
+    const clientKey = keyField.value.trim();
+    keyField.value = '';
+    const headers = { 'Content-Type': 'application/json' };
+    if (clientKey) headers.Authorization = `Bearer ${clientKey}`;
+    playgroundRequestInFlight = true;
+    renderPlayground();
+    $('#playground-status').textContent = 'Sending request…';
+    $('#playground-status').dataset.state = 'pending';
+    $('#playground-http').textContent = '…';
+    $('#playground-latency').textContent = '…';
+    $('#playground-tokens').textContent = '…';
+    $('#playground-output').textContent = 'Waiting for the selected route…';
+    $('#playground-copy').disabled = true;
+    const started = performance.now();
+
+    try {
+      const response = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(requestBody),
+      });
+      const rawBody = await response.text();
+      const result = helper.parseResponse(response.status, rawBody, performance.now() - started);
+      $('#playground-status').textContent = result.ok ? 'Request completed' : `Request failed (${result.status})`;
+      $('#playground-status').dataset.state = result.ok ? 'success' : 'error';
+      $('#playground-http').textContent = String(result.status);
+      $('#playground-latency').textContent = `${result.elapsedMs} ms`;
+      $('#playground-tokens').textContent = result.promptTokens == null || result.completionTokens == null
+        ? 'Not reported'
+        : `${formatCount(result.promptTokens)} in / ${formatCount(result.completionTokens)} out`;
+      $('#playground-output').textContent = result.content || (result.ok ? 'The route returned an empty response.' : 'No error details were returned.');
+      $('#playground-copy').disabled = !result.content;
+    } catch (error) {
+      $('#playground-status').textContent = 'Request could not reach the gateway';
+      $('#playground-status').dataset.state = 'error';
+      $('#playground-http').textContent = 'No response';
+      $('#playground-latency').textContent = `${Math.round(performance.now() - started)} ms`;
+      $('#playground-tokens').textContent = '—';
+      $('#playground-output').textContent = error.message || 'Network error';
+    } finally {
+      playgroundRequestInFlight = false;
+      renderPlayground();
+    }
+  }
+
+  async function loadProviders() {
+    let providers;
+    try {
+      providers = await api('/api/providers');
+      providerAlertSourceFailed = false;
+    } catch (error) {
+      providerAlertSourceFailed = true;
+      renderAlerts();
+      throw error;
+    }
+    providersCache = providers;
+    const list = $('#provider-list');
+    list.innerHTML = providers.map(providerMarkup).join('');
+    list.hidden = providers.length === 0;
+    $('#empty-state').hidden = providers.length !== 0;
+    $('#nav-provider-count').textContent = String(providers.filter((p) => p.enabled).length);
+    renderQuotaDashboard(providers);
+    renderModelCatalog();
+    renderClientSetup();
+    renderPlayground();
+    providersReady = true;
+    renderAlerts();
+    list.querySelectorAll('.edit-provider').forEach((button) => button.addEventListener('click', () => openDialog(providersCache.find((provider) => provider.id === button.dataset.id))));
+    list.querySelectorAll('.test-provider').forEach((button) => button.addEventListener('click', () => testProvider(button.dataset.id, button)));
+    list.querySelectorAll('.discover-models').forEach((button) => button.addEventListener('click', () => discoverProviderModels(button.dataset.id, button)));
+    list.querySelectorAll('.authorize-provider').forEach((button) => button.addEventListener('click', () => authorizeProvider(button.dataset.id, button)));
+    list.querySelectorAll('.manage-accounts').forEach((button) => button.addEventListener('click', () => openAccountDialog(button.dataset.id)));
+    list.querySelectorAll('.remove-provider').forEach((button) => button.addEventListener('click', () => removeProvider(button.dataset.id)));
+  }
+
+  function targetLabel(target) {
+    const provider = providersCache.find((item) => item.id === target.provider_id);
+    if (!provider) return `Missing provider · ${target.model_alias}`;
+    return `${provider.name}${provider.enabled ? '' : ' (disabled)'} · ${target.model_alias}`;
+  }
+
+  function comboMarkup(combo) {
+    const targets = combo.targets.map((target, index) => `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
+    const strategyLabel = combo.strategy === 'round_robin' ? 'round-robin start rotation' : 'sequential fallback';
+    return `<article class="combo-row" data-id="${escapeHtml(combo.id)}">
+      <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${combo.targets.length} targets · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
+      <ol class="combo-sequence">${targets}</ol>
+    </article>`;
+  }
+
+  async function loadCombos() {
+    combosCache = await api('/api/combos');
+    renderModelCatalog();
+    renderClientSetup();
+    renderPlayground();
+    const list = $('#combo-list');
+    list.innerHTML = combosCache.map(comboMarkup).join('');
+    list.hidden = combosCache.length === 0;
+    $('#combo-empty').hidden = combosCache.length !== 0;
+    list.querySelectorAll('.edit-combo').forEach((button) => button.addEventListener('click', () => openComboDialog(combosCache.find((combo) => combo.id === button.dataset.id))));
+    list.querySelectorAll('.remove-combo').forEach((button) => button.addEventListener('click', () => removeCombo(button.dataset.id)));
+  }
+
+  function targetOptionMarkup(selected) {
+    const selectedValue = selected ? JSON.stringify([selected.provider_id, selected.model_alias]) : '';
+    const options = providersCache.flatMap((provider) => (provider.models || []).map((model) => {
+      const value = JSON.stringify([provider.id, model.alias]);
+      const label = `${provider.name}${provider.enabled ? '' : ' (disabled)'} · ${model.alias}`;
+      return `<option value="${escapeHtml(value)}"${value === selectedValue ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+    })).join('');
+    return `<option value="">Choose provider / model</option>${options}`;
+  }
+
+  function updateComboTargetControls() {
+    const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
+    rows.forEach((row, index) => {
+      row.querySelector('.target-number').textContent = String(index + 1).padStart(2, '0');
+      row.querySelector('select').setAttribute('aria-label', `Combo target ${index + 1}`);
+      row.querySelector('.move-target-up').disabled = index === 0;
+      row.querySelector('.move-target-down').disabled = index === rows.length - 1;
+      row.querySelector('.remove-target').setAttribute('aria-label', `Remove fallback target ${index + 1}`);
+    });
+    $('#add-combo-target').disabled = rows.length >= 12;
+    renderComboPreview();
+  }
+
+  function renderComboPreview() {
+    const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
+    const targets = rows.map((row) => {
+      try { return JSON.parse(row.querySelector('select').value); } catch { return null; }
+    }).filter(Boolean).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
+    const strategy = $('#combo-strategy').value;
+    const attempts = Math.max(1, Number($('#attempts-setting').value) || 4);
+    const previewTargets = targets.slice(0, attempts);
+    $('#combo-preview-cap').textContent = `${previewTargets.length} of ${targets.length} selected target${targets.length === 1 ? '' : 's'} · max ${attempts} attempts`;
+    $('#combo-preview-steps').innerHTML = previewTargets.length
+      ? previewTargets.map((target, index) => {
+        const provider = providersCache.find((item) => item.id === target.provider_id);
+        const unavailable = !provider || !provider.enabled;
+        const cooldown = Number(provider?.cooldown_remaining_seconds || 0);
+        const label = `${provider?.name || 'Missing provider'} · ${target.model_alias}${unavailable ? ' · disabled / missing' : (cooldown > 0 ? ` · cooling ${cooldown}s` : '')}`;
+        return `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span class="${unavailable || cooldown > 0 ? 'preview-warning' : ''}">${escapeHtml(label)}</span></li>`;
+      }).join('')
+      : '<li>Choose provider/model targets to preview the route.</li>';
+    const strategyNote = strategy === 'round_robin'
+      ? 'This preview starts at target 1; later requests rotate the starting target before falling through.'
+      : 'Each request starts at target 1 and follows the listed order.';
+    const runtimeNote = 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
+    $('#combo-preview-note').textContent = `${strategyNote} ${runtimeNote}`;
+  }
+
+  function renderCleanupDependency() {
+    const cleanupEnabled = $('#compact-setting').checked;
+    const commandAwareEnabled = $('#command-aware-setting').checked;
+    const status = $('#command-aware-dependency');
+    status.textContent = cleanupEnabled
+      ? (commandAwareEnabled
+        ? 'Active when cleanup receives eligible tool output; unknown commands and formats stay unchanged.'
+        : 'Cleanup is on, but command-aware filters are off.')
+      : (commandAwareEnabled
+        ? 'Saved as on, but paused: command-aware filters run only while tool output cleanup is enabled.'
+        : 'Command-aware filters run only while tool output cleanup is enabled.');
+    status.classList.toggle('dependency-active', cleanupEnabled && commandAwareEnabled);
+  }
+
+  function addComboTargetRow(target = null) {
+    const row = document.createElement('li');
+    row.className = 'combo-target-row';
+    row.innerHTML = `<span class="target-number"></span><select class="combo-target-select" required>${targetOptionMarkup(target)}</select><div class="target-row-actions"><button class="mini-button move-target-up" type="button" aria-label="Move target up">↑</button><button class="mini-button move-target-down" type="button" aria-label="Move target down">↓</button><button class="mini-button danger remove-target" type="button" aria-label="Remove target">×</button></div>`;
+    comboTargetEditor.append(row);
+    updateComboTargetControls();
+  }
+
+  function openComboDialog(combo = null) {
+    editingComboId = combo?.id || null;
+    $('#combo-dialog-title').textContent = combo ? 'Edit model combo' : 'Create a model combo';
+    $('#combo-name').value = combo?.name || '';
+    $('#combo-strategy').value = combo?.strategy || 'sequential';
+    $('#combo-form-error').textContent = '';
+    comboTargetEditor.replaceChildren();
+    (combo?.targets || [null, null]).forEach((target) => addComboTargetRow(target));
+    comboDialog.showModal();
+  }
+
+  async function saveCombo(event) {
+    event.preventDefault();
+    $('#combo-form-error').textContent = '';
+    const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
+    if (rows.length < 2 || rows.length > 12) {
+      $('#combo-form-error').textContent = 'A combo needs 2–12 ordered targets.';
+      return;
+    }
+    let targets;
+    try {
+      targets = rows.map((row) => JSON.parse(row.querySelector('select').value)).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
+    } catch {
+      $('#combo-form-error').textContent = 'Choose a provider/model for every target.';
+      return;
+    }
+    if (new Set(targets.map((target) => JSON.stringify([target.provider_id, target.model_alias]))).size !== targets.length) {
+      $('#combo-form-error').textContent = 'The same provider/model cannot appear twice.';
+      return;
+    }
+    const payload = { name: $('#combo-name').value, strategy: $('#combo-strategy').value, targets };
+    const path = editingComboId ? `/api/combos/${encodeURIComponent(editingComboId)}` : '/api/combos';
+    try {
+      await api(path, { method: editingComboId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      comboDialog.close();
+      toast(editingComboId ? 'Combo updated.' : 'Combo saved locally.');
+      await refresh();
+    } catch (error) { $('#combo-form-error').textContent = error.message; }
+  }
+
+  async function removeCombo(id) {
+    const combo = combosCache.find((item) => item.id === id);
+    if (!window.confirm(`Delete the model combo "${combo?.name || id}"?`)) return;
+    try {
+      await api(`/api/combos/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast('Combo deleted.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  function analyticsRows(rows, labelKey) {
+    const query = $('#analytics-filter').value.trim().toLocaleLowerCase();
+    const filtered = rows.filter((row) => !query || String(row[labelKey] || '').toLocaleLowerCase().includes(query));
+    if (!filtered.length) return `<tr><td colspan="4" class="table-empty">${query ? 'No entries match this filter.' : 'No usage in this period.'}</td></tr>`;
+    return filtered.map((row) => {
+      const tokens = Number(row.input_tokens || 0) + Number(row.output_tokens || 0);
+      return `<tr><td title="${escapeHtml(row[labelKey])}">${escapeHtml(row[labelKey])}</td><td>${formatCount(row.requests)}</td><td class="token-cell">${formatCount(tokens)}</td><td class="cost-cell" title="Unavailable when price or complete reported usage is missing">${formatCost(row.estimated_cost_usd)}</td></tr>`;
+    }).join('');
+  }
+
+  function renderAnalytics() {
+    if (!analyticsData) return;
+    const data = analyticsData;
+    const summary = data.summary || {};
+    const tokens = Number(summary.input_tokens || 0) + Number(summary.output_tokens || 0);
+    $('#analytics-summary').innerHTML = `<span><small>UPSTREAM ATTEMPTS</small><strong>${formatCount(summary.requests)}</strong></span><span><small>SUCCESSFUL</small><strong class="good">${formatCount(summary.succeeded)}</strong></span><span><small>FAILED</small><strong class="warn">${formatCount(summary.failed)}</strong></span><span><small>REPORTED TOKENS</small><strong>${formatCount(tokens)}</strong></span><span><small>EST. COST · USD</small><strong class="cost-value" title="Requires a saved price and complete reported usage for every attempt">${formatCost(summary.estimated_cost_usd)}</strong></span>`;
+    $('#analytics-model-rows').innerHTML = analyticsRows(data.by_model || [], 'model');
+    $('#analytics-provider-rows').innerHTML = analyticsRows(data.by_provider || [], 'provider');
+    const query = $('#analytics-filter').value.trim().toLocaleLowerCase();
+    const days = (data.daily || []).filter((day) => !query || String(day.date || '').toLocaleLowerCase().includes(query));
+    $('#analytics-daily-rows').innerHTML = days.length
+      ? days.map((day) => `<tr><td>${escapeHtml(day.date)}</td><td>${formatCount(day.requests)}</td><td class="token-cell">${formatCount(Number(day.input_tokens || 0) + Number(day.output_tokens || 0))}</td><td class="cost-cell">${formatCost(day.estimated_cost_usd)}</td></tr>`).join('')
+      : `<tr><td colspan="4" class="table-empty">${query ? 'No entries match this filter.' : 'No usage in this period.'}</td></tr>`;
+  }
+
+  async function loadAnalytics() {
+    const period = $('#analytics-period').value;
+    const exportButton = $('#export-analytics');
+    exportButton.disabled = true;
+    try {
+      const data = await api(`/api/analytics?period=${encodeURIComponent(period)}`);
+      if ($('#analytics-period').value !== period) return;
+      analyticsData = data;
+      renderAnalytics();
+    } finally {
+      if ($('#analytics-period').value === period) exportButton.disabled = false;
+    }
+  }
+
+  function renderLatency() {
+    const summary = latencyData?.summary || {};
+    const attempts = Number(summary.attempts || 0);
+    const successRate = Number(summary.success_rate_percent);
+    const sampleLabel = formatCount(summary.latency_samples || 0);
+    const rateLabel = attempts && Number.isFinite(successRate) ? `${successRate.toFixed(1)}%` : '—';
+    $('#latency-summary').innerHTML = `<span><small>UPSTREAM ATTEMPTS</small><strong>${formatCount(attempts)}</strong></span><span><small>MEASURED SAMPLES</small><strong>${sampleLabel}</strong></span><span><small>P50</small><strong>${window.DRouterLatencyDashboard.formatDuration(summary.p50_ms)}</strong></span><span><small>P95</small><strong>${window.DRouterLatencyDashboard.formatDuration(summary.p95_ms)}</strong></span><span><small>SUCCESS RATE</small><strong class="${successRate < 95 && attempts ? 'warn' : 'good'}">${rateLabel}</strong></span>`;
+    $('#latency-provider-rows').innerHTML = window.DRouterLatencyDashboard.renderRows(latencyData?.by_provider);
+    $('#latency-model-rows').innerHTML = window.DRouterLatencyDashboard.renderRows(latencyData?.by_model);
+  }
+
+  async function loadLatency() {
+    const period = $('#latency-period').value;
+    const button = $('#refresh-latency');
+    button.disabled = true;
+    button.textContent = 'Refreshing…';
+    try {
+      const data = await api(`/api/latency?period=${encodeURIComponent(period)}`);
+      if ($('#latency-period').value !== period) return;
+      latencyData = data;
+      renderLatency();
+    } catch (error) {
+      if ($('#latency-period').value !== period) return;
+      const message = escapeHtml(error.message || 'Could not load latency analytics.');
+      $('#latency-summary').innerHTML = `<span><small>LATENCY DATA</small><strong class="warn">Unavailable</strong></span><span><small>DETAIL</small><strong title="${message}">${message}</strong></span>`;
+      $('#latency-provider-rows').innerHTML = `<tr><td colspan="4" class="table-empty">Could not load provider latency: ${message}</td></tr>`;
+      $('#latency-model-rows').innerHTML = `<tr><td colspan="4" class="table-empty">Could not load model latency: ${message}</td></tr>`;
+      console.warn('D-router latency refresh failed:', error);
+    } finally {
+      if ($('#latency-period').value === period) {
+        button.disabled = false;
+        button.textContent = 'Refresh';
+      }
+    }
+  }
+
+  function budgetRows(items, label) {
+    return items.length
+      ? items.map((item) => `<tr><td title="${escapeHtml(item[label])}">${escapeHtml(item[label])}</td><td>${formatCount(item.requests)}</td><td class="cost-cell">${formatCost(item.estimated_cost_usd)}</td></tr>`).join('')
+      : '<tr><td colspan="3" class="table-empty">No requests this month.</td></tr>';
+  }
+
+  function renderProviderCaps() {
+    const body = $('#provider-cap-rows');
+    const items = Array.isArray(budgetData?.provider_budgets) ? budgetData.provider_budgets : [];
+    const providerIds = new Set(items.map((item) => String(item.provider_id)));
+    for (const id of providerCapDraftDirty) {
+      if (!providerIds.has(id)) {
+        providerCapDraftDirty.delete(id);
+        providerCapDrafts.delete(id);
+      }
+    }
+    if (!items.length) {
+      body.innerHTML = '<tr><td colspan="5" class="table-empty">Add a provider lane to set a monthly spending cap.</td></tr>';
+      return;
+    }
+    body.innerHTML = items.map((item) => {
+      const id = String(item.provider_id || '');
+      const view = window.DRouterBudgetDashboard.providerCapState(item);
+      const labels = {
+        'not-set': ['No cap · not blocked', ''],
+        under: ['Under cap', ''],
+        near: ['Near cap', 'near'],
+        blocked: ['At/over cap · skipped', 'blocked'],
+        unknown: ['Spend unknown · skipped', 'blocked'],
+      };
+      const [label, statusClass] = labels[view.state];
+      const inputValue = providerCapDraftDirty.has(id)
+        ? providerCapDrafts.get(id)
+        : (view.cap == null ? '' : String(view.cap));
+      const spendLabel = view.spend == null ? 'Unavailable' : formatCost(view.spend);
+      return `<tr data-provider-cap-id="${escapeHtml(id)}">
+        <td><strong>${escapeHtml(item.provider || id)}</strong><small>${escapeHtml(item.tier || 'provider')} · ${formatCount(item.requests)} attempts</small></td>
+        <td class="cost-cell" title="Monthly spend is estimated from saved prices and complete reported token usage">${spendLabel}</td>
+        <td><input class="provider-cap-input" type="number" min="0.01" step="any" inputmode="decimal" value="${escapeHtml(inputValue)}" aria-label="Monthly USD cap for ${escapeHtml(item.provider || id)}"></td>
+        <td><span class="provider-cap-status ${statusClass}" role="status">${label}</span></td>
+        <td><div class="provider-cap-actions"><button class="mini-button save-provider-cap" type="button" data-id="${escapeHtml(id)}">Save</button><button class="mini-button danger remove-provider-cap" type="button" data-id="${escapeHtml(id)}"${view.cap == null ? ' disabled' : ''}>Remove</button></div></td>
+      </tr>`;
+    }).join('');
+    body.querySelectorAll('tr[data-provider-cap-id]').forEach((row) => {
+      const id = row.dataset.providerCapId;
+      row.querySelector('.provider-cap-input').addEventListener('input', (event) => {
+        providerCapDrafts.set(id, event.target.value);
+        providerCapDraftDirty.add(id);
+      });
+    });
+    body.querySelectorAll('.save-provider-cap').forEach((button) => {
+      button.addEventListener('click', () => saveProviderCap(button.dataset.id, button));
+    });
+    body.querySelectorAll('.remove-provider-cap').forEach((button) => {
+      button.addEventListener('click', () => removeProviderCap(button.dataset.id, button));
+    });
+  }
+
+  async function saveProviderCap(id, button) {
+    const row = button.closest('tr');
+    const amount = Number(row.querySelector('.provider-cap-input').value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      toast('Enter a finite monthly cap greater than zero, or choose Remove.');
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api(`/api/providers/${encodeURIComponent(id)}/budget`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ monthly_budget_usd: amount }),
+      });
+      providerCapDraftDirty.delete(id);
+      providerCapDrafts.delete(id);
+      toast('Provider monthly cap saved.');
+      await loadBudget();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function removeProviderCap(id, button) {
+    button.disabled = true;
+    try {
+      await api(`/api/providers/${encodeURIComponent(id)}/budget`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ monthly_budget_usd: null }),
+      });
+      providerCapDraftDirty.delete(id);
+      providerCapDrafts.delete(id);
+      toast('Provider monthly cap removed.');
+      await loadBudget();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderBudget() {
+    if (!budgetData) return;
+    const view = window.DRouterBudgetDashboard.summarize(budgetData);
+    const monthDate = new Date(`${budgetData.month}-01T00:00:00Z`);
+    $('#budget-month').textContent = Number.isNaN(monthDate.getTime())
+      ? `${budgetData.month || 'Current month'} · UTC`
+      : `${new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(monthDate)} · UTC`;
+    $('#monthly-budget-input').value = window.DRouterBudgetDashboard.inputValue(
+      $('#monthly-budget-input').value, view.budget, budgetDraftDirty,
+    );
+    $('#clear-monthly-budget').disabled = view.budget == null;
+    $('#budget-spend').textContent = formatCost(view.spend);
+    $('#budget-limit').textContent = view.budget == null ? 'No limit' : formatCost(view.budget);
+    $('#budget-remaining').textContent = view.remaining == null
+      ? '—'
+      : view.remaining >= 0 ? formatCost(view.remaining) : `${formatCost(Math.abs(view.remaining))} over`;
+    const meter = $('#budget-progress');
+    const boundedPercent = view.percent == null ? 0 : Math.max(0, Math.min(100, view.percent));
+    $('#budget-progress-fill').style.width = `${boundedPercent}%`;
+    meter.setAttribute('aria-valuenow', String(Math.round(boundedPercent)));
+    meter.setAttribute('aria-valuetext', view.percent == null ? 'Budget usage unavailable' : `${Math.round(view.percent)} percent of monthly limit`);
+    meter.classList.toggle('budget-near', view.state === 'near');
+    meter.classList.toggle('budget-over', view.state === 'over');
+    $('#budget-utilization').textContent = view.percent == null ? '—' : `${Math.round(view.percent)}%`;
+    $('#budget-progress-label').textContent = view.budget == null
+      ? 'No monthly limit configured'
+      : view.spend == null ? 'Estimated spend unavailable' : `${formatCost(view.spend)} of ${formatCost(view.budget)}`;
+    const status = $('#budget-status');
+    status.classList.toggle('budget-status-warn', view.state === 'near' || view.state === 'over' || view.state === 'unknown');
+    status.textContent = view.state === 'unknown'
+      ? 'Cost is unavailable because at least one attempt lacks a saved model rate or complete reported token usage.'
+      : view.state === 'not-set'
+        ? `Current month spend is ${formatCost(view.spend)}. Set a limit to track how close usage is to your target.`
+        : view.state === 'over'
+          ? `Estimated spend is over the monthly limit by ${formatCost(Math.abs(view.remaining))}. Routing is not blocked.`
+          : view.state === 'near'
+            ? `You have used ${Math.round(view.percent)}% of this month’s limit. Routing is not blocked.`
+            : `${formatCost(view.remaining)} remains in this month’s estimated budget.`;
+    $('#budget-model-rows').innerHTML = budgetRows(budgetData.by_model || [], 'model');
+    $('#budget-provider-rows').innerHTML = budgetRows(budgetData.by_provider || [], 'provider');
+    const days = budgetData.daily || [];
+    $('#budget-daily-rows').innerHTML = days.length
+      ? days.map((day) => `<tr><td>${escapeHtml(day.date)}</td><td>${formatCount(day.requests)}</td><td class="cost-cell">${formatCost(day.estimated_cost_usd)}</td></tr>`).join('')
+      : '<tr><td colspan="3" class="table-empty">No requests this month.</td></tr>';
+    renderProviderCaps();
+  }
+
+  async function loadBudget() {
+    try {
+      budgetData = await api('/api/budget');
+      budgetAlertSourceFailed = false;
+    } catch (error) {
+      budgetAlertSourceFailed = true;
+      $('#provider-cap-rows').innerHTML = '<tr><td colspan="5" class="table-empty">Provider spend is unavailable. Use Refresh to retry.</td></tr>';
+      renderAlerts();
+      throw error;
+    }
+    renderBudget();
+    budgetReady = true;
+    renderAlerts();
+  }
+
+  async function saveBudget(event) {
+    event.preventDefault();
+    const amount = Number($('#monthly-budget-input').value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      toast('Enter a finite monthly limit greater than zero.');
+      return;
+    }
+    const submit = $('#monthly-budget-form button[type="submit"]');
+    submit.disabled = true;
+    const draftVersion = budgetDraftVersion;
+    try {
+      await api('/api/budget', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ monthly_budget_usd: amount }) });
+      if (budgetDraftVersion === draftVersion) budgetDraftDirty = false;
+      toast('Monthly budget saved.');
+      await loadBudget();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
+  async function clearBudget() {
+    if (!budgetData || budgetData.monthly_budget_usd == null) return;
+    const button = $('#clear-monthly-budget');
+    button.disabled = true;
+    const draftVersion = budgetDraftVersion;
+    try {
+      await api('/api/budget', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ monthly_budget_usd: null }) });
+      if (budgetDraftVersion === draftVersion) budgetDraftDirty = false;
+      toast('Monthly budget limit removed.');
+      await loadBudget();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = !budgetData?.monthly_budget_usd;
+    }
+  }
+
+  function csvField(value) {
+    return `"${String(value ?? '').replace(/"/g, '""')}"`;
+  }
+
+  function exportAnalytics() {
+    if (!analyticsData) { toast('Analytics are still loading.'); return; }
+    const filter = $('#analytics-filter').value.trim();
+    const summary = analyticsData.summary || {};
+    const rows = [['section', 'period', 'filter', 'label', 'attempts', 'input_tokens', 'output_tokens', 'total_tokens', 'estimated_cost_usd']];
+    const add = (section, label, item) => rows.push([
+      section, analyticsData.period, filter, label, item.requests,
+      item.input_tokens, item.output_tokens,
+      Number(item.input_tokens || 0) + Number(item.output_tokens || 0), item.estimated_cost_usd,
+    ]);
+    add('summary', 'All usage', summary);
+    const query = filter.toLocaleLowerCase();
+    (analyticsData.by_model || []).filter((item) => !query || String(item.model || '').toLocaleLowerCase().includes(query)).forEach((item) => add('model', item.model, item));
+    (analyticsData.by_provider || []).filter((item) => !query || String(item.provider || '').toLocaleLowerCase().includes(query)).forEach((item) => add('provider', item.provider, item));
+    (analyticsData.daily || []).filter((item) => !query || String(item.date || '').toLocaleLowerCase().includes(query)).forEach((item) => add('day', item.date, item));
+    const csv = `\uFEFF${rows.map((row) => row.map(csvField).join(',')).join('\r\n')}`;
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `d-router-analytics-${analyticsData.period || 'custom'}.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('Analytics CSV exported.');
+  }
+
+  function resetModelPriceForm() {
+    editingModelPrice = null;
+    $('#model-price-form').reset();
+    $('#model-price-model').disabled = false;
+    $('#cancel-price-edit').hidden = true;
+    $('#model-price-form button[type="submit"]').textContent = 'Save rate';
+  }
+
+  async function loadModelPrices() {
+    modelPricesCache = await api('/api/model-prices');
+    const tbody = $('#model-price-rows');
+    tbody.innerHTML = modelPricesCache.length ? modelPricesCache.map((price) => `<tr><td title="${escapeHtml(price.model)}">${escapeHtml(price.model)}</td><td class="cost-cell">${formatCost(price.input_usd_per_million)}</td><td class="cost-cell">${formatCost(price.output_usd_per_million)}</td><td><div class="price-row-actions"><button class="mini-button edit-model-price" type="button" data-model="${escapeHtml(price.model)}" aria-label="Edit price for ${escapeHtml(price.model)}">Edit</button><button class="mini-button danger delete-model-price" type="button" data-model="${escapeHtml(price.model)}" aria-label="Delete price for ${escapeHtml(price.model)}">Delete</button></div></td></tr>`).join('') : '<tr><td colspan="4" class="table-empty">No model prices configured. Costs remain unavailable until rates are entered.</td></tr>';
+  }
+
+  function editModelPrice(model) {
+    const price = modelPricesCache.find((item) => item.model === model);
+    if (!price) return;
+    editingModelPrice = model;
+    $('#model-price-model').value = price.model;
+    $('#model-price-model').disabled = true;
+    $('#model-price-input').value = String(price.input_usd_per_million);
+    $('#model-price-output').value = String(price.output_usd_per_million);
+    $('#cancel-price-edit').hidden = false;
+    $('#model-price-form button[type="submit"]').textContent = 'Update rate';
+    $('#model-price-input').focus();
+  }
+
+  async function saveModelPrice(event) {
+    event.preventDefault();
+    const isEditing = editingModelPrice !== null;
+    const model = editingModelPrice || $('#model-price-model').value.trim();
+    const payload = {
+      input_usd_per_million: Number($('#model-price-input').value),
+      output_usd_per_million: Number($('#model-price-output').value),
+    };
+    if (!model || !Number.isFinite(payload.input_usd_per_million) || payload.input_usd_per_million < 0 || !Number.isFinite(payload.output_usd_per_million) || payload.output_usd_per_million < 0) {
+      toast('Enter a model name and finite, non-negative rates.');
+      return;
+    }
+    try {
+      await api(`/api/model-prices/${encodeURIComponent(model)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      resetModelPriceForm();
+      toast(isEditing ? 'Model price updated.' : 'Model price saved.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function deleteModelPrice(model) {
+    if (!window.confirm(`Delete the saved price for “${model}”? Cost for this model will become unavailable.`)) return;
+    try {
+      await api(`/api/model-prices/${encodeURIComponent(model)}`, { method: 'DELETE' });
+      if (editingModelPrice === model) resetModelPriceForm();
+      toast('Model price deleted.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  function renderLogs() {
+    const groups = window.DRouterRequestLog.groupEvents(logsCache);
+    const rows = window.DRouterRequestLog.filterGroups(groups, {
+      query: $('#log-search').value,
+      outcome: $('#log-outcome').value,
+      period: $('#log-period').value,
+    });
+    filteredLogsCache = rows;
+    $('#export-logs').disabled = rows.length === 0;
+    $('#log-filter-count').textContent = `${rows.length} of ${groups.length} requests loaded · newest 200 max`;
+    const tbody = $('#log-rows');
+    if (!rows.length) {
+      const message = logsCache.length ? 'No requests match these filters.' : 'No request traces yet. Traffic will appear here when a client calls the gateway.';
+      tbody.innerHTML = `<tr><td colspan="7" class="table-empty">${message}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows.map((row) => {
+      const tokens = Number(row.input_tokens || 0) + Number(row.output_tokens || 0);
+      const result = row.outcome === 'success' ? 'success' : 'failed';
+      const shortId = String(row.request_id || '').slice(0, 8);
+      const escapedId = escapeHtml(row.request_id);
+      const traceId = `request-trace-${escapedId}`;
+      const expanded = expandedTraceIds.has(row.request_id);
+      const date = new Date(row.at);
+      const when = Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+      const attemptRows = row.attempts.map((attempt, index) => {
+        const attemptResult = attempt.outcome === 'success'
+          ? 'Success'
+          : attempt.http_status ? `HTTP ${Number(attempt.http_status)}` : ({
+            credential_error: 'Credential error',
+            transport_error: 'Connection failed',
+            http_error: 'Upstream HTTP error',
+            response_read_error: 'Response read failed',
+            invalid_json: 'Invalid upstream response',
+          }[attempt.failure_kind] || 'Failed');
+        return `<li><span class="trace-attempt-index">TRY ${Number(attempt.attempt_index) || index + 1}</span><div class="trace-attempt-copy"><strong>${escapeHtml(attempt.provider || attempt.provider_id || 'Provider')}</strong><span>Account: ${escapeHtml(attempt.account_name || '—')}</span><span>Upstream model: ${escapeHtml(attempt.upstream_model || '—')}</span></div><span class="trace-attempt-result ${attempt.outcome === 'success' ? 'success' : 'failure'}">${escapeHtml(attemptResult)}</span><span class="trace-attempt-latency">${formatCount(attempt.duration_ms)} ms</span></li>`;
+      }).join('');
+      return `<tr><td class="request-time" title="${escapeHtml(row.at)}">${escapeHtml(when)}</td><td class="request-id" title="${escapedId}"><button class="trace-toggle" type="button" data-trace-id="${escapedId}" aria-expanded="${expanded}" aria-controls="${traceId}"><span>${escapeHtml(shortId)}</span><span class="trace-attempt-count">${row.attempts.length} ${row.attempts.length === 1 ? 'attempt' : 'attempts'} ${expanded ? '▾' : '▸'}</span></button></td><td>${escapeHtml(row.model)}</td><td class="trace-route" title="${escapeHtml(row.provider)}">${escapeHtml(row.provider)}</td><td><span class="result-pill ${result === 'failed' ? 'failure' : ''}">${result}${row.http_status ? ` · ${Number(row.http_status)}` : ''}</span></td><td class="token-cell">${formatCount(tokens)}</td><td class="latency-cell">${formatCount(row.duration_ms)} ms</td></tr><tr class="trace-detail-row" ${expanded ? '' : 'hidden'}><td colspan="7"><ol id="${traceId}" class="trace-attempt-list">${attemptRows}</ol></td></tr>`;
+    }).join('');
+  }
+
+  async function loadLogs() {
+    logsCache = await api('/api/logs');
+    renderLogs();
+  }
+
+  function exportLogs() {
+    if (!filteredLogsCache.length) { toast('No requests match the current filters.'); return; }
+    const attempts = filteredLogsCache.flatMap((group) => group.attempts);
+    const csv = window.DRouterRequestLog.toCsv(attempts);
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `d-router-requests-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    $('#log-export-status').textContent = `${attempts.length} attempt records across ${filteredLogsCache.length} requests exported as CSV.`;
+    toast(`Exported ${attempts.length} attempt records from ${filteredLogsCache.length} requests.`);
+  }
+
+  function clientKeyMarkup(key) {
+    const created = new Date(key.created_at);
+    const createdLabel = Number.isNaN(created.getTime()) ? '—' : created.toLocaleString();
+    const action = key.enabled ? 'Disable' : 'Enable';
+    return `<tr><td>${escapeHtml(key.name)}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
+  }
+
+  async function loadClientKeys() {
+    const data = await api('/api/client-keys');
+    clientKeysCache = data.keys || [];
+    const activeCount = clientKeysCache.filter((key) => key.enabled).length;
+    $('#require-client-key').checked = Boolean(data.require_api_key);
+    $('#nav-client-key-count').textContent = String(activeCount);
+    $('#client-key-access-status').textContent = data.require_api_key
+      ? 'Every /v1 request needs an enabled client key or the configured D_ROUTER_API_KEY.'
+      : 'Managed keys are optional. D_ROUTER_API_KEY stays enforced when configured; otherwise /v1 is open on this local instance.';
+    const rows = $('#client-key-rows');
+    rows.innerHTML = clientKeysCache.length
+      ? clientKeysCache.map(clientKeyMarkup).join('')
+      : '<tr><td colspan="5" class="table-empty">No client keys created.</td></tr>';
+    $('#client-key-empty').hidden = clientKeysCache.length !== 0;
+    rows.querySelectorAll('.toggle-client-key').forEach((button) => button.addEventListener('click', () => toggleClientKey(button.dataset.id)));
+    rows.querySelectorAll('.revoke-client-key').forEach((button) => button.addEventListener('click', () => revokeClientKey(button.dataset.id)));
+  }
+
+  function openClientKeyDialog() {
+    $('#client-key-form-error').textContent = '';
+    clientKeyForm.reset();
+    clientKeyDialog.showModal();
+  }
+
+  async function createClientKey(event) {
+    event.preventDefault();
+    $('#client-key-form-error').textContent = '';
+    const name = String(new FormData(clientKeyForm).get('name') || '').trim();
+    if (!name) { $('#client-key-form-error').textContent = 'Enter a name for this key.'; return; }
+    try {
+      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      createdClientKeyId = result.id;
+      $('#created-client-key-value').textContent = result.key;
+      $('#client-key-created').hidden = false;
+      clientKeyDialog.close();
+      toast('Key created. Copy it now; it will not be shown again.');
+      await refresh();
+    } catch (error) { $('#client-key-form-error').textContent = error.message; }
+  }
+
+  async function toggleClientKey(id) {
+    const key = clientKeysCache.find((item) => item.id === id);
+    if (!key) return;
+    try {
+      await api(`/api/client-keys/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !key.enabled }) });
+      toast(key.enabled ? 'Client key disabled.' : 'Client key enabled.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function revokeClientKey(id) {
+    const key = clientKeysCache.find((item) => item.id === id);
+    if (!window.confirm(`Revoke the client key “${key?.name || id}”? Apps using it will lose access.`)) return;
+    try {
+      await api(`/api/client-keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (createdClientKeyId === id) dismissCreatedClientKey();
+      toast('Client key revoked.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function saveClientKeyRequirement() {
+    const required = $('#require-client-key').checked;
+    if (required && !clientKeysCache.some((key) => key.enabled) && !window.confirm('There are no enabled managed keys. Without D_ROUTER_API_KEY, /v1 requests will receive 401 until an enabled key exists. Continue?')) {
+      await loadClientKeys().catch(() => {});
+      return;
+    }
+    if (!required && !window.confirm('If D_ROUTER_API_KEY is not configured, this makes /v1 accessible without a key. Continue?')) {
+      await loadClientKeys().catch(() => {});
+      return;
+    }
+    try {
+      await api('/api/client-keys/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ require_api_key: required }) });
+      toast(required ? 'API key requirement enabled.' : 'Managed API key requirement disabled.');
+      await loadClientKeys();
+    } catch (error) { toast(error.message); await loadClientKeys().catch(() => {}); }
+  }
+
+  function dismissCreatedClientKey() {
+    createdClientKeyId = null;
+    $('#created-client-key-value').textContent = '';
+    $('#client-key-created').hidden = true;
+  }
+
+  async function refresh() {
+    const results = await Promise.allSettled([
+      loadOverview(),
+      (async () => { await loadProviders(); await loadCombos(); })(),
+      loadLogs(),
+      loadAnalytics(),
+      loadBudget(),
+      loadModelPrices(),
+      loadClientKeys(),
+    ]);
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) console.warn('D-router dashboard refresh failed:', failed.reason);
+  }
+  function openDialog(provider = null) {
+    editingProviderId = provider?.id || null;
+    $('#form-error').textContent = '';
+    form.reset();
+    form.elements.priority.value = String(provider?.priority ?? 0);
+    form.elements.enabled.checked = provider ? Boolean(provider.enabled) : true;
+    form.elements.name.value = provider?.name || '';
+    form.elements.base_url.value = provider?.base_url || '';
+    form.elements.format.value = provider?.format || 'open_ai';
+    form.elements.tier.value = provider?.tier || 'subscription';
+    form.elements.models.value = (provider?.models || []).map((model) => `${model.alias}=${model.upstream}`).join('\n');
+    $('#provider-dialog-title').textContent = provider ? `Edit · ${provider.name}` : 'Add a provider lane';
+    $('#provider-form-submit').textContent = provider ? 'Save changes' : 'Save provider';
+    $('#provider-edit-note').hidden = !provider;
+    $('#provider-credential-fields').hidden = Boolean(provider);
+    dialog.showModal();
+    form.elements.name.focus();
+  }
+  function optional(value) { const trimmed = String(value || '').trim(); return trimmed ? trimmed : null; }
+
+  async function saveProvider(event) {
+    event.preventDefault();
+    $('#form-error').textContent = '';
+    const isEditing = Boolean(editingProviderId);
+    const data = new FormData(form);
+    const models = String(data.get('models') || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+      const index = line.indexOf('=');
+      return index < 0 ? { alias: line, upstream: line } : { alias: line.slice(0, index).trim(), upstream: line.slice(index + 1).trim() };
+    });
+    const payload = {
+      name: data.get('name'), base_url: data.get('base_url'), format: data.get('format'),
+      tier: data.get('tier'), priority: Number(data.get('priority') || 0),
+      enabled: form.elements.enabled.checked, models,
+    };
+    if (!isEditing) {
+      const expiresValue = String(data.get('expires_at') || '').trim();
+      const oauthValues = ['authorization_url','access_token','refresh_token','token_url','client_id','client_secret','redirect_uri','scope'].map((key) => optional(data.get(key)));
+      const oauthUsed = oauthValues.some(Boolean) || expiresValue;
+      payload.api_key = optional(data.get('api_key'));
+      payload.oauth = oauthUsed ? {
+        authorization_url: optional(data.get('authorization_url')),
+        access_token: optional(data.get('access_token')),
+        refresh_token: optional(data.get('refresh_token')),
+        token_url: optional(data.get('token_url')),
+        client_id: optional(data.get('client_id')),
+        client_secret: optional(data.get('client_secret')),
+        redirect_uri: optional(data.get('redirect_uri')),
+        scope: optional(data.get('scope')),
+        expires_at: expiresValue ? new Date(expiresValue).toISOString() : null,
+      } : null;
+    }
+    try {
+      const path = isEditing ? `/api/providers/${encodeURIComponent(editingProviderId)}` : '/api/providers';
+      await api(path, { method: isEditing ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      dialog.close();
+      editingProviderId = null;
+      toast(isEditing ? 'Provider updated.' : 'Provider lane saved locally.');
+      await refresh();
+    } catch (error) { $('#form-error').textContent = error.message; }
+  }
+
+  function showDiscoveredModels(providerId, models) {
+    importingProviderId = providerId;
+    $('#model-form-error').textContent = '';
+    const list = $('#discovered-model-list');
+    list.innerHTML = models.length ? models.map((model) => `<div class="discovered-model-row" data-model="${escapeHtml(model)}"><label class="discovered-model-id"><input class="model-select" type="checkbox" checked aria-label="Import ${escapeHtml(model)}"><code>${escapeHtml(model)}</code></label><label class="model-alias-field">Public alias<input class="model-alias" type="text" maxlength="80" value="${escapeHtml(model)}" aria-label="Public alias for ${escapeHtml(model)}"></label></div>`).join('') : '<div class="discovered-model-empty">The provider returned no usable model IDs.</div>';
+    modelDialog.showModal();
+  }
+
+  async function discoverProviderModels(id, button) {
+    const old = button.textContent;
+    button.textContent = 'Loading…'; button.disabled = true;
+    try {
+      const result = await api(`/api/providers/${encodeURIComponent(id)}/models/discover`, { method: 'POST' });
+      showDiscoveredModels(id, Array.isArray(result.models) ? result.models : []);
+    } catch (error) { toast(error.message); }
+    finally { button.textContent = old; button.disabled = false; }
+  }
+
+  async function importDiscoveredModels(event) {
+    event.preventDefault();
+    $('#model-form-error').textContent = '';
+    const models = [...$('#discovered-model-list').querySelectorAll('.discovered-model-row')]
+      .filter((row) => row.querySelector('.model-select').checked)
+      .map((row) => ({ alias: row.querySelector('.model-alias').value.trim(), upstream: row.dataset.model }));
+    if (!models.length) { $('#model-form-error').textContent = 'Select at least one model to import.'; return; }
+    if (models.some((model) => !model.alias) || new Set(models.map((model) => model.alias)).size !== models.length) {
+      $('#model-form-error').textContent = 'Each selected model needs a unique, non-empty public alias.';
+      return;
+    }
+    try {
+      const result = await api(`/api/providers/${encodeURIComponent(importingProviderId)}/models/import`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ models }),
+      });
+      modelDialog.close();
+      toast(`${Number(result.imported || 0)} model mapping${Number(result.imported || 0) === 1 ? '' : 's'} imported.`);
+      await refresh();
+    } catch (error) { $('#model-form-error').textContent = error.message; }
+  }
+
+  async function testProvider(id, button) {
+    const old = button.textContent; button.textContent = 'Testing…'; button.disabled = true;
+    try {
+      const result = await api(`/api/providers/${encodeURIComponent(id)}/test`, { method: 'POST' });
+      toast(result.ok ? `Provider check passed · HTTP ${result.status}` : `Provider returned HTTP ${result.status || 'error'}`);
+    } catch (error) { toast(error.message); }
+    finally { button.textContent = old; button.disabled = false; }
+  }
+  async function authorizeProvider(id, button) {
+    const old = button.textContent; button.textContent = 'Starting…'; button.disabled = true;
+    try {
+      const result = await api(`/api/providers/${encodeURIComponent(id)}/oauth/start`, { method: 'POST' });
+      window.location.assign(result.authorization_url);
+    } catch (error) { toast(error.message); button.textContent = old; button.disabled = false; }
+  }
+  async function removeProvider(id) {
+    if (!window.confirm('Remove this provider lane from the local configuration?')) return;
+    try { await api(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Provider lane removed.'); await refresh(); }
+    catch (error) { toast(error.message); }
+  }
+
+  function accountMarkup(account) {
+    const cooldown = Number(account.cooldown_remaining_seconds || 0);
+    const auth = account.oauth_enabled ? 'OAuth credentials' : (account.oauth_configured ? 'OAuth setup' : (account.has_api_key ? 'API key saved' : 'No API key'));
+    const state = cooldown > 0 ? `cooldown · ${cooldown}s` : (account.enabled ? 'enabled' : 'disabled');
+    return `<article class="account-row"><div class="account-row-copy"><strong>${escapeHtml(account.name)}</strong><small>${escapeHtml(auth)} · ${escapeHtml(state)} · priority ${Number(account.priority || 0)}</small></div><div class="account-row-actions"><button class="mini-button edit-account" type="button" data-id="${escapeHtml(account.id)}">Edit</button><button class="mini-button danger delete-account" type="button" data-id="${escapeHtml(account.id)}" aria-label="Delete account ${escapeHtml(account.name)}">Delete</button></div></article>`;
+  }
+
+  function resetAccountForm() {
+    editingAccountId = null;
+    accountForm.reset();
+    accountForm.elements.priority.value = '0';
+    accountForm.elements.enabled.checked = true;
+    $('#account-form-title').textContent = 'Add an account';
+    $('#account-form-error').textContent = '';
+    $('#account-secret-note').textContent = 'Required when creating an API-key account. Never shown after saving.';
+    $('#cancel-account-edit').hidden = true;
+  }
+
+  async function loadManagedAccounts() {
+    const result = await api(`/api/providers/${encodeURIComponent(managingProviderId)}/accounts`);
+    managedAccounts = result.accounts || [];
+    $('#account-selection').value = result.selection || 'round_robin';
+    const list = $('#account-list');
+    list.innerHTML = managedAccounts.length ? managedAccounts.map(accountMarkup).join('') : '<p class="account-empty">No credential accounts yet. Add one below to enable authenticated routing.</p>';
+    list.querySelectorAll('.edit-account').forEach((button) => button.addEventListener('click', () => editAccount(button.dataset.id)));
+    list.querySelectorAll('.delete-account').forEach((button) => button.addEventListener('click', () => deleteAccount(button.dataset.id)));
+  }
+
+  async function openAccountDialog(providerId) {
+    managingProviderId = providerId;
+    const provider = providersCache.find((item) => item.id === providerId);
+    $('#account-dialog-title').textContent = `Accounts · ${provider?.name || 'Provider'}`;
+    $('#account-list').textContent = 'Loading accounts…';
+    resetAccountForm();
+    accountDialog.showModal();
+    try { await loadManagedAccounts(); }
+    catch (error) { $('#account-list').textContent = error.message; }
+  }
+
+  function editAccount(id) {
+    const account = managedAccounts.find((item) => item.id === id);
+    if (!account) return;
+    editingAccountId = id;
+    accountForm.elements.name.value = account.name;
+    accountForm.elements.priority.value = String(account.priority || 0);
+    accountForm.elements.enabled.checked = Boolean(account.enabled);
+    accountForm.elements.api_key.value = '';
+    $('#account-form-title').textContent = `Edit · ${account.name}`;
+    $('#account-form-error').textContent = '';
+    $('#account-secret-note').textContent = account.has_api_key ? 'A saved key is on file. Leave blank to keep it, or enter a replacement.' : 'No API key is on file. Enter one to add or replace it.';
+    $('#cancel-account-edit').hidden = false;
+    accountForm.elements.name.focus();
+  }
+
+  async function saveAccount(event) {
+    event.preventDefault();
+    $('#account-form-error').textContent = '';
+    const data = new FormData(accountForm);
+    const payload = {
+      name: String(data.get('name') || '').trim(),
+      enabled: accountForm.elements.enabled.checked,
+      priority: Number(data.get('priority') || 0),
+    };
+    const key = String(data.get('api_key') || '').trim();
+    if (key) payload.api_key = key;
+    const path = `/api/providers/${encodeURIComponent(managingProviderId)}/accounts${editingAccountId ? `/${encodeURIComponent(editingAccountId)}` : ''}`;
+    try {
+      await api(path, { method: editingAccountId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      toast(editingAccountId ? 'Account updated.' : 'Account added.');
+      resetAccountForm();
+      await loadManagedAccounts();
+      await refresh();
+    } catch (error) { $('#account-form-error').textContent = error.message; }
+  }
+
+  async function deleteAccount(id) {
+    const account = managedAccounts.find((item) => item.id === id);
+    if (!window.confirm(`Delete credential account “${account?.name || id}”?`)) return;
+    try {
+      await api(`/api/providers/${encodeURIComponent(managingProviderId)}/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast('Account deleted.');
+      if (editingAccountId === id) resetAccountForm();
+      await loadManagedAccounts();
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function saveAccountSelection() {
+    try {
+      await api(`/api/providers/${encodeURIComponent(managingProviderId)}/accounts/selection`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ selection: $('#account-selection').value }),
+      });
+      toast('Account selection saved.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function saveSettings() {
+    renderCleanupDependency();
+    try {
+      await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ compact_tool_output: $('#compact-setting').checked, command_aware_tool_output: $('#command-aware-setting').checked, max_attempts: Number($('#attempts-setting').value) }) });
+      toast('Routing settings saved.');
+    } catch (error) { toast(error.message); await loadOverview().catch(() => {}); }
+  }
+
+  $('#api-base').textContent = `${location.origin}/v1`;
+  $('#copy-endpoint').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(`${location.origin}/v1`); toast('Endpoint copied.'); }
+    catch { toast(`${location.origin}/v1`); }
+  });
+  ['#add-provider-top','#add-provider-inline','#add-provider-empty'].forEach((selector) => $(selector).addEventListener('click', () => openDialog()));
+  ['#add-combo','#add-combo-empty'].forEach((selector) => $(selector).addEventListener('click', () => openComboDialog()));
+  document.querySelectorAll('.close-combo-dialog').forEach((button) => button.addEventListener('click', () => comboDialog.close()));
+  comboForm.addEventListener('submit', saveCombo);
+  $('#add-combo-target').addEventListener('click', () => {
+    const rows = comboTargetEditor.querySelectorAll('.combo-target-row');
+    if (rows.length >= 12) return;
+    addComboTargetRow();
+  });
+  comboTargetEditor.addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const row = button.closest('.combo-target-row');
+    if (button.classList.contains('remove-target')) row.remove();
+    if (button.classList.contains('move-target-up') && row.previousElementSibling) comboTargetEditor.insertBefore(row, row.previousElementSibling);
+    if (button.classList.contains('move-target-down') && row.nextElementSibling) comboTargetEditor.insertBefore(row.nextElementSibling, row);
+    updateComboTargetControls();
+  });
+  comboTargetEditor.addEventListener('change', (event) => {
+    if (event.target.matches('.combo-target-select')) renderComboPreview();
+  });
+  $('#combo-strategy').addEventListener('change', renderComboPreview);
+  document.querySelectorAll('.close-dialog').forEach((button) => button.addEventListener('click', () => dialog.close()));
+  document.querySelectorAll('.close-account-dialog').forEach((button) => button.addEventListener('click', () => accountDialog.close()));
+  $('#cancel-account-edit').addEventListener('click', resetAccountForm);
+  $('#account-selection').addEventListener('change', saveAccountSelection);
+  accountForm.addEventListener('submit', saveAccount);
+  document.querySelectorAll('.close-model-dialog').forEach((button) => button.addEventListener('click', () => modelDialog.close()));
+  form.addEventListener('submit', saveProvider);
+  modelForm.addEventListener('submit', importDiscoveredModels);
+  $('#refresh-btn').addEventListener('click', () => {
+    refresh();
+    if (location.hash === '#latency') loadLatency();
+  });
+  $('#analytics-period').addEventListener('change', () => loadAnalytics().catch((error) => toast(error.message)));
+  $('#latency-period').addEventListener('change', loadLatency);
+  $('#refresh-latency').addEventListener('click', loadLatency);
+  $('#analytics-filter').addEventListener('input', renderAnalytics);
+  $('#export-analytics').addEventListener('click', exportAnalytics);
+  $('#monthly-budget-input').addEventListener('input', () => {
+    budgetDraftDirty = true;
+    budgetDraftVersion += 1;
+  });
+  $('#monthly-budget-form').addEventListener('submit', saveBudget);
+  $('#clear-monthly-budget').addEventListener('click', clearBudget);
+  $('#alert-quota-threshold').addEventListener('change', (event) => {
+    alertPreferences = { ...alertPreferences, quotaRemainingPercent: Number(event.target.value) };
+    persistAlertState();
+    renderAlerts();
+    toast('Quota alert threshold saved in this browser.');
+  });
+  $('#alert-budget-threshold').addEventListener('change', (event) => {
+    alertPreferences = { ...alertPreferences, budgetWarningPercent: Number(event.target.value) };
+    persistAlertState();
+    renderAlerts();
+    toast('Budget alert threshold saved in this browser.');
+  });
+  $('#alert-cost-spike').addEventListener('change', (event) => {
+    alertPreferences = { ...alertPreferences, costSpikeMultiplier: Number(event.target.value) };
+    persistAlertState();
+    renderAlerts();
+    toast(event.target.value === '0' ? 'Cost spike alerts disabled in this browser.' : 'Cost spike threshold saved in this browser.');
+  });
+  $('#save-alert-webhook').addEventListener('click', saveAlertWebhook);
+  $('#remove-alert-webhook').addEventListener('click', removeAlertWebhook);
+  $('#test-alert-webhook').addEventListener('click', () => deliverAlertWebhook(true));
+  $('#send-alert-webhook').addEventListener('click', () => deliverAlertWebhook(false));
+  $('#alerts-list').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-alert-id]');
+    if (button) toggleAlertAcknowledgement(button.dataset.alertId);
+  });
+  $('#log-search').addEventListener('input', renderLogs);
+  $('#log-outcome').addEventListener('change', renderLogs);
+  $('#log-period').addEventListener('change', renderLogs);
+  $('#export-logs').addEventListener('click', exportLogs);
+  $('#model-catalog-search').addEventListener('input', renderModelCatalog);
+  $('#model-catalog-kind').addEventListener('change', renderModelCatalog);
+  $('#client-setup-model').addEventListener('change', renderClientSetup);
+  $('#client-setup-format').addEventListener('change', renderClientSetup);
+  $('#playground-form').addEventListener('submit', sendPlaygroundRequest);
+  $('#playground-form').addEventListener('reset', clearPlaygroundResponse);
+  $('#playground-copy').addEventListener('click', async () => {
+    const responseText = $('#playground-output').textContent;
+    try { await navigator.clipboard.writeText(responseText); toast('Playground response copied.'); }
+    catch { toast('Clipboard unavailable. Select and copy the response.'); }
+  });
+  $('#copy-client-setup-url').addEventListener('click', async () => {
+    const endpoint = window.DRouterClientSetup.apiBaseUrl(location.origin);
+    try { await navigator.clipboard.writeText(endpoint); toast('Client API endpoint copied.'); }
+    catch { toast(`Endpoint: ${endpoint}`); }
+  });
+  $('#copy-client-setup-snippet').addEventListener('click', async () => {
+    const snippet = $('#client-setup-snippet').textContent;
+    try { await navigator.clipboard.writeText(snippet); toast('Client setup snippet copied.'); }
+    catch { toast('Clipboard unavailable. Select and copy the snippet.'); }
+  });
+  $('#model-catalog-rows').addEventListener('click', async (event) => {
+    const button = event.target.closest('.copy-catalog-model');
+    if (!button) return;
+    try {
+      await navigator.clipboard.writeText(button.dataset.model);
+      toast(`${button.dataset.model} copied.`);
+    } catch {
+      toast('Clipboard unavailable. Copy the model name from the first column.');
+    }
+  });
+  $('#log-rows').addEventListener('click', (event) => {
+    const button = event.target.closest('.trace-toggle');
+    if (!button) return;
+    const requestId = button.dataset.traceId;
+    const expanded = button.getAttribute('aria-expanded') === 'true';
+    if (expanded) expandedTraceIds.delete(requestId);
+    else expandedTraceIds.add(requestId);
+    button.setAttribute('aria-expanded', String(!expanded));
+    const detail = document.getElementById(button.getAttribute('aria-controls'));
+    if (detail) detail.closest('tr').hidden = expanded;
+    const count = button.querySelector('.trace-attempt-count');
+    if (count) count.textContent = `${filteredLogsCache.find((group) => group.request_id === requestId)?.attempts.length || 0} ${filteredLogsCache.find((group) => group.request_id === requestId)?.attempts.length === 1 ? 'attempt' : 'attempts'} ${expanded ? '▸' : '▾'}`;
+  });
+  $('#model-price-form').addEventListener('submit', saveModelPrice);
+  $('#cancel-price-edit').addEventListener('click', resetModelPriceForm);
+  $('#model-price-rows').addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const model = button.dataset.model;
+    if (button.classList.contains('edit-model-price')) editModelPrice(model);
+    if (button.classList.contains('delete-model-price')) deleteModelPrice(model);
+  });
+  $('#compact-setting').addEventListener('change', saveSettings);
+  $('#command-aware-setting').addEventListener('change', saveSettings);
+  $('#attempts-setting').addEventListener('change', () => { renderComboPreview(); saveSettings(); });
+  ['#add-client-key','#add-client-key-empty'].forEach((selector) => $(selector).addEventListener('click', openClientKeyDialog));
+  document.querySelectorAll('.close-client-key-dialog').forEach((button) => button.addEventListener('click', () => clientKeyDialog.close()));
+  clientKeyForm.addEventListener('submit', createClientKey);
+  $('#require-client-key').addEventListener('change', saveClientKeyRequirement);
+  $('#copy-client-key').addEventListener('click', async () => {
+    const key = $('#created-client-key-value').textContent;
+    try { await navigator.clipboard.writeText(key); toast('Client key copied.'); }
+    catch { toast('Clipboard unavailable. Select and copy the key shown above.'); }
+  });
+  $('#dismiss-client-key').addEventListener('click', dismissCreatedClientKey);
+  navLinks.forEach((link) => link.addEventListener('click', () => {
+    setActiveNav(link);
+    if (link.getAttribute('href') === '#latency') loadLatency();
+  }));
+  const navigationSections = navLinks
+    .map((link) => document.querySelector(link.getAttribute('href')))
+    .filter(Boolean);
+  if ('IntersectionObserver' in window) {
+    const navigationObserver = new IntersectionObserver((entries) => {
+      const visible = entries
+        .filter((entry) => entry.isIntersecting)
+        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+      if (!visible) return;
+      const link = navLinks.find((item) => item.getAttribute('href') === `#${visible.target.id}`);
+      if (link) setActiveNav(link);
+    }, { rootMargin: '-18% 0px -72% 0px', threshold: 0 });
+    navigationSections.forEach((section) => navigationObserver.observe(section));
+  }
+  const initialNavLink = navLinks.find((link) => link.getAttribute('href') === location.hash);
+  if (initialNavLink) setActiveNav(initialNavLink);
+  if (initialNavLink?.getAttribute('href') === '#latency') loadLatency();
+  refresh();
+  loadAlertWebhook();
+  setInterval(refresh, 8000);
+})();

@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080b10">
+  <meta name="description" content="Local-first AI API router dashboard">
+  <title>D-router · Local AI gateway</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <link rel="icon" href="data:,">
+  <script src="/assets/quota-dashboard.js" defer></script>
+  <script src="/assets/request-log.js" defer></script>
+  <script src="/assets/budget-dashboard.js" defer></script>
+  <script src="/assets/alerts-dashboard.js" defer></script>
+  <script src="/assets/model-catalog.js" defer></script>
+  <script src="/assets/latency-dashboard.js" defer></script>
+  <script src="/assets/client-setup.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail" aria-label="Primary navigation">
+      <a class="brand" href="#overview" aria-label="D-router home">
+        <span class="brand-mark" aria-hidden="true"><span>D</span><i></i></span>
+        <span class="brand-copy"><strong>D-router</strong><small>LOCAL GATEWAY</small></span>
+      </a>
+      <div class="rail-label">WORKSPACE</div>
+      <nav class="nav" id="primary-navigation" aria-label="Workspace">
+        <a class="nav-link active" href="#overview" aria-label="Overview" title="Overview" aria-current="location"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span class="nav-text">Overview</span></a>
+        <a class="nav-link" href="#models" aria-label="Models" title="Models"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4.4 7.6 7.6 4.3 7.6-4.3M12 12v9M8 5.3l8 4.5"/></svg><span class="nav-text">Models</span><span id="nav-model-count" class="nav-count">0</span></a>
+        <a class="nav-link" href="#connect" aria-label="Client setup" title="Client setup"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="11" rx="2"/><path d="M8 20h8m-4-4v4m-4-8 2.5-2.5L13 12l2.5-2.5"/></svg><span class="nav-text">Client setup</span></a>
+        <a class="nav-link" href="#playground" aria-label="Playground" title="Playground"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v12H4z"/><path d="M8 20h8m-4-4v4m-4-8 2.5 2.5L16 7"/></svg><span class="nav-text">Playground</span></a>
+        <a class="nav-link" href="#analytics" aria-label="Analytics" title="Analytics"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5h16M6.5 16V10m5 6V5m5 11v-4"/><circle cx="6.5" cy="8" r="1"/><circle cx="11.5" cy="3.5" r="1"/><circle cx="16.5" cy="10" r="1"/></svg><span class="nav-text">Analytics</span></a>
+        <a class="nav-link" href="#latency" aria-label="Latency insights" title="Latency insights"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 13l4-4M5 17h14"/><path d="M12 4v2m7 3-1.4 1.4M5.4 9 7 10.5"/></svg><span class="nav-text">Latency</span></a>
+        <a class="nav-link" href="#budget" aria-label="Cost &amp; Budget" title="Cost &amp; Budget"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h16v12H4zM4 11h16M8 4.5v6M16 4.5v6"/><path d="M8 15.5h3"/></svg><span class="nav-text">Budget</span></a>
+        <a class="nav-link" href="#provider-caps" aria-label="Provider spending caps" title="Provider spending caps"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 19 6v5.5c0 4.3-2.9 7.5-7 9-4.1-1.5-7-4.7-7-9V6l7-2.5Z"/><path d="M14.5 9.5c-.4-.7-1.2-1-2.3-1-1.2 0-2 .6-2 1.5 0 2.4 4.8.8 4.8 3.3 0 .9-.9 1.7-2.4 1.7-1.1 0-2-.4-2.6-1.2M12 7v10"/></svg><span class="nav-text">Provider caps</span></a>
+        <a class="nav-link" href="#alerts" aria-label="Alerts" title="Alerts"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/><path d="M12 6v4m0 3h.01"/></svg><span class="nav-text">Alerts</span><span id="nav-alert-count" class="nav-count">0</span></a>
+        <a class="nav-link" href="#alert-delivery" aria-label="Alert delivery" title="Alert delivery"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4 12 12"/><path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/></svg><span class="nav-text">Webhooks</span></a>
+        <a class="nav-link" href="#combos" aria-label="Combos" title="Combos"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h5a4 4 0 0 1 4 4v6a4 4 0 0 0 4 4h1M15.5 15.5 19 19l-3.5 3.5"/><path d="M5 19h2"/></svg><span class="nav-text">Combos</span></a>
+        <a class="nav-link" href="#providers" aria-label="Providers" title="Providers"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="5" rx="1.5"/><rect x="4" y="15" width="16" height="5" rx="1.5"/><path d="M8 6.5h.01M8 17.5h.01M12 9v6"/></svg><span class="nav-text">Providers</span><span id="nav-provider-count" class="nav-count">0</span></a>
+        <a class="nav-link" href="#quota" aria-label="Quota" title="Quota"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/><path d="M4 12h1.5M18.5 12H20"/></svg><span class="nav-text">Quota</span><span id="nav-quota-count" class="nav-count">0</span></a>
+        <a class="nav-link" href="#api-keys" aria-label="API Keys" title="API Keys"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 7-7 3 3-7 7m-2-2 2 2m2-6 2 2"/></svg><span class="nav-text">API Keys</span><span id="nav-client-key-count" class="nav-count">0</span></a>
+        <a class="nav-link" href="#traffic" aria-label="Request log" title="Request log"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 12h3l2.2-5 4.1 10 2.6-5h5.1"/><path d="M4 4.5h16v15H4z"/></svg><span class="nav-text">Request log</span></a>
+        <a class="nav-link" href="#settings" aria-label="Settings" title="Settings"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1a1.8 1.8 0 1 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .9v.2a1.8 1.8 0 1 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.9l-.1.1a1.8 1.8 0 1 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.9-3h-.2a1.8 1.8 0 1 1 0-3.6h.2a1.8 1.8 0 0 0 .9-3l-.1-.1a1.8 1.8 0 1 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.9v-.2a1.8 1.8 0 1 1 3.6 0v.2a1.8 1.8 0 0 0 3 .9l.1-.1a1.8 1.8 0 1 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .9 3h.2a1.8 1.8 0 1 1 0 3.6h-.2a1.8 1.8 0 0 0-.9 3Z" transform="translate(0 1) scale(.92)"/></svg><span class="nav-text">Settings</span></a>
+      </nav>
+      <div class="rail-bottom">
+        <div class="rail-status"><span class="pulse"></span><span><strong>On this machine</strong><small>Local-first · Rust</small></span></div>
+        <div class="rail-version">D-ROUTER <span>0.1.0</span></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-leading"><button class="icon-button rail-toggle" id="sidebar-toggle" type="button" aria-label="Collapse sidebar" aria-controls="primary-navigation" aria-expanded="true" title="Collapse sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5-7 7 7 7M20 4v16"/></svg></button><div class="crumb"><span>WORKSPACE</span><b>/</b><strong>Overview</strong></div></div>
+        <div class="top-actions"><span class="local-badge"><span class="pulse"></span>LOCAL INSTANCE</span><button class="icon-button" id="refresh-btn" type="button" aria-label="Refresh dashboard" title="Refresh">↻</button></div>
+      </header>
+
+      <div class="content">
+        <section class="page-intro" id="overview">
+          <div><div class="eyebrow">AI ROUTING CONTROL PLANE <span class="eyebrow-line"></span></div><h1>One endpoint.<br><em>Your model lineup.</em></h1><p class="lede">A local Rust gateway for model routing, provider failover, and usage visibility.</p></div>
+          <button class="button button-primary" id="add-provider-top" type="button"><span aria-hidden="true">＋</span> Add provider</button>
+        </section>
+
+        <section class="gateway-strip" aria-label="Gateway endpoint">
+          <div class="gateway-copy"><span class="status-dot"></span><div><small>OPENAI-COMPATIBLE ENDPOINT</small><strong id="api-base">http://127.0.0.1:20128/v1</strong></div></div>
+          <div class="gateway-details"><span><b id="model-count">0</b> available models</span><span class="divider"></span><span><b id="uptime">0s</b> uptime</span></div>
+          <button class="copy-button" id="copy-endpoint" type="button">Copy endpoint <span aria-hidden="true">↗</span></button>
+        </section>
+
+        <section class="metric-row" aria-label="Usage summary">
+          <div class="metric metric-lead"><span class="metric-label">TOTAL ATTEMPTS</span><strong id="metric-requests">0</strong><small>Lifetime local history</small></div>
+          <div class="metric"><span class="metric-label">SUCCESSFUL</span><strong id="metric-success" class="good">0</strong><small>Completed upstream calls</small></div>
+          <div class="metric"><span class="metric-label">FAILED</span><strong id="metric-failed" class="warn">0</strong><small>Failed upstream attempts</small></div>
+          <div class="metric"><span class="metric-label">TOKENS SEEN</span><strong id="metric-tokens">0</strong><small>Reported by upstreams</small></div>
+        </section>
+
+        <section class="section-block model-catalog-section" id="models" aria-labelledby="model-catalog-title">
+          <div class="section-heading"><div><div class="eyebrow">MODEL ROUTES</div><h2 id="model-catalog-title">Model catalog</h2><p>Find the public model name a client should send, see its provider or combo path, and copy it. Provider credentials are not shown.</p></div></div>
+          <div class="model-catalog-toolbar">
+            <label>Search models<input id="model-catalog-search" type="search" autocomplete="off" placeholder="Alias, provider, upstream ID" aria-label="Search model catalog"></label>
+            <label>Route type<select id="model-catalog-kind" aria-label="Filter model catalog by route type"><option value="all">All routes</option><option value="provider">Provider models</option><option value="combo">Combos</option></select></label>
+            <span id="model-catalog-count" class="model-catalog-count" aria-live="polite">Loading model routes…</span>
+          </div>
+          <div id="model-catalog-table-wrap" class="table-wrap model-catalog-table-wrap"><table class="model-catalog-table"><thead><tr><th>MODEL NAME</th><th>TYPE</th><th>ROUTE</th><th>UPSTREAM / TARGETS</th><th>STATUS</th><th>ACTION</th></tr></thead><tbody id="model-catalog-rows"><tr><td colspan="6" class="table-empty">Loading model routes…</td></tr></tbody></table></div>
+        </section>
+
+        <section class="section-block client-setup-section" id="connect" aria-labelledby="client-setup-title">
+          <div class="section-heading"><div><div class="eyebrow">CLIENT CONFIGURATION</div><h2 id="client-setup-title">Client setup</h2><p>Use an active D-router model in any OpenAI-compatible Chat Completions client. Snippets use your local dashboard address and never include a real API key.</p></div></div>
+          <div class="client-setup-layout">
+            <article class="client-setup-panel" aria-label="Connection details">
+              <div class="client-setup-panel-body">
+                <div class="client-setup-kicker">01 / CONNECTION</div>
+                <label class="client-setup-field">API base URL
+                  <span class="client-setup-value-row"><code id="client-setup-base-url" class="client-setup-value">Loading endpoint…</code><button class="mini-button" id="copy-client-setup-url" type="button">Copy</button></span>
+                </label>
+                <label class="client-setup-field" for="client-setup-model">Model
+                  <select id="client-setup-model" aria-label="Choose an active model route"><option value="">Loading model routes…</option></select>
+                </label>
+                <p class="client-setup-key-note">Create a client key in <a href="#api-keys">API Keys</a>. Replace the cURL placeholder or set <code>D_ROUTER_API_KEY</code> for Python. A new key is shown once; do not paste it into shared configs or commit it.</p>
+              </div>
+            </article>
+            <article class="client-setup-panel" aria-label="Starter request">
+              <div class="client-setup-snippet-head"><div><div class="client-setup-kicker">02 / STARTER REQUEST</div><strong>OpenAI-compatible Chat Completions</strong></div><label class="sr-only" for="client-setup-format">Code format</label><select id="client-setup-format" aria-label="Code format"><option value="curl">cURL</option><option value="python">Python · OpenAI SDK</option></select></div>
+              <pre class="client-setup-code"><code id="client-setup-snippet" aria-live="polite">Loading setup snippet…</code></pre>
+              <div class="client-setup-snippet-actions"><small>Start with a harmless “Reply with OK” request. Provider usage or billing is controlled by your upstream provider.</small><button class="button button-quiet" id="copy-client-setup-snippet" type="button" disabled>Copy snippet</button></div>
+            </article>
+          </div>
+          <p class="client-setup-empty" id="client-setup-empty" hidden>No active model routes yet. <a href="#providers">Add or enable a provider</a> and map a model, or create a combo.</p>
+        </section>
+
+        <section class="section-block playground-section" id="playground" aria-labelledby="playground-title">
+          <div class="section-heading"><div><div class="eyebrow">TRY A ROUTE</div><h2 id="playground-title">Request playground</h2><p>Send one Chat Completions request through an active model route. Nothing is sent upstream until you choose a model and submit.</p></div></div>
+          <div class="playground-layout">
+            <form id="playground-form" class="playground-form">
+              <label>Model route<select id="playground-model" aria-label="Choose a model route" required><option value="">Loading model routes…</option></select></label>
+              <label>System instruction <span class="playground-optional">OPTIONAL</span><textarea id="playground-system" rows="3" maxlength="12000" placeholder="Set a tone or constraint for this request"></textarea></label>
+              <label>Your message<textarea id="playground-message" rows="5" maxlength="24000" required placeholder="Type a message to send through the selected route"></textarea></label>
+              <label>Client API key <span class="playground-optional">OPTIONAL</span><input id="playground-api-key" type="password" autocomplete="off" placeholder="Needed only if client-key access is enabled"><small>Used only for this request, cleared when it starts, and never saved by the dashboard.</small></label>
+              <div class="playground-actions"><button class="button button-quiet" id="playground-clear" type="reset">Clear</button><button class="button button-primary" id="playground-send" type="submit" disabled>No active routes</button></div>
+            </form>
+            <article class="playground-response" aria-label="Playground response">
+              <div class="playground-response-head"><div><div class="client-setup-kicker">RESPONSE</div><strong id="playground-status" role="status" aria-live="polite">Choose a route and enter a message.</strong></div><button class="mini-button" id="playground-copy" type="button" disabled>Copy response</button></div>
+              <div class="playground-meta" aria-label="Request details"><span><small>HTTP</small><strong id="playground-http">—</strong></span><span><small>LATENCY</small><strong id="playground-latency">—</strong></span><span><small>TOKENS</small><strong id="playground-tokens">—</strong></span></div>
+              <pre class="playground-output"><code id="playground-output" aria-live="polite">Response text appears here.</code></pre>
+            </article>
+          </div>
+          <p class="playground-note">Requests may incur usage or charges at your upstream provider. Request and response bodies are not written to D-router’s request log.</p>
+        </section>
+
+        <section class="section-block analytics-section" id="analytics">
+          <div class="section-heading"><div><div class="eyebrow">01 / USAGE</div><h2>Usage analytics</h2><p>Persistent local request and token totals. Counts include each upstream attempt; prompt and response bodies are never stored.</p></div><div class="analytics-controls"><label class="select-wrap">Period<select id="analytics-period" aria-label="Analytics period"><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="30d">Last 30 days</option><option value="all">All time</option></select></label><label class="analytics-filter">Filter breakdowns<input id="analytics-filter" type="search" autocomplete="off" placeholder="Model, provider, or date" aria-label="Filter analytics breakdowns"></label><button class="button button-quiet" id="export-analytics" type="button">Export CSV</button></div></div>
+          <div class="analytics-summary" id="analytics-summary" aria-live="polite">Loading analytics…</div>
+          <div class="analytics-grid">
+            <article class="analytics-card"><div class="analytics-card-head"><h3>By model</h3><span>TOP 100</span></div><div class="table-wrap"><table class="analytics-table"><thead><tr><th>MODEL</th><th>ATTEMPTS</th><th>TOKENS</th><th>EST. COST</th></tr></thead><tbody id="analytics-model-rows"><tr><td colspan="4" class="table-empty">Loading…</td></tr></tbody></table></div></article>
+            <article class="analytics-card"><div class="analytics-card-head"><h3>By provider</h3><span>TOP 100</span></div><div class="table-wrap"><table class="analytics-table"><thead><tr><th>PROVIDER</th><th>ATTEMPTS</th><th>TOKENS</th><th>EST. COST</th></tr></thead><tbody id="analytics-provider-rows"><tr><td colspan="4" class="table-empty">Loading…</td></tr></tbody></table></div></article>
+            <article class="analytics-card"><div class="analytics-card-head"><h3>Daily usage</h3><span>UTC</span></div><div class="table-wrap"><table class="analytics-table"><thead><tr><th>DATE</th><th>ATTEMPTS</th><th>TOKENS</th><th>EST. COST</th></tr></thead><tbody id="analytics-daily-rows"><tr><td colspan="4" class="table-empty">Loading…</td></tr></tbody></table></div></article>
+          </div>
+          <section class="price-settings" id="price-settings" aria-labelledby="price-settings-title">
+            <div class="price-settings-copy"><div><div class="eyebrow">YOUR RATES · USD / 1M TOKENS</div><h3 id="price-settings-title">Model prices</h3></div><p>Enter rates yourself. D-router does not fetch provider price lists. Changes apply to the selected analytics period using saved token counts.</p></div>
+            <form id="model-price-form" class="price-form">
+              <label>Model name<input id="model-price-model" type="text" maxlength="200" required placeholder="e.g. workhorse"><small>Use the public model alias sent by clients.</small></label>
+              <label>Input rate · USD / 1M<input id="model-price-input" type="number" min="0" step="any" required placeholder="e.g. 2.50"></label>
+              <label>Output rate · USD / 1M<input id="model-price-output" type="number" min="0" step="any" required placeholder="e.g. 10.00"></label>
+              <div class="price-form-actions"><button class="button button-quiet" id="cancel-price-edit" type="button" hidden>Cancel edit</button><button class="button button-primary" type="submit">Save rate</button></div>
+            </form>
+            <div class="table-wrap price-table-wrap"><table><thead><tr><th>MODEL</th><th>INPUT · USD / 1M</th><th>OUTPUT · USD / 1M</th><th>ACTIONS</th></tr></thead><tbody id="model-price-rows"><tr><td colspan="4" class="table-empty">No model prices configured.</td></tr></tbody></table></div>
+          </section>
+        </section>
+
+        <section class="section-block latency-section" id="latency" aria-labelledby="latency-title">
+          <div class="section-heading">
+            <div><div class="eyebrow">ROUTE PERFORMANCE</div><h2 id="latency-title">Latency insights</h2><p>Compare observed upstream attempt speed and success rate by provider or public model, using persisted local request metadata.</p></div>
+            <div class="analytics-controls">
+              <label class="select-wrap">Period<select id="latency-period" aria-label="Latency analytics period"><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="30d">Last 30 days</option><option value="all">All time</option></select></label>
+              <button class="button button-quiet" id="refresh-latency" type="button">Refresh</button>
+            </div>
+          </div>
+          <div class="analytics-summary latency-summary" id="latency-summary" aria-live="polite"><span><small>ATTEMPTS</small><strong>Loading…</strong></span><span><small>MEASURED</small><strong>Loading…</strong></span><span><small>P50</small><strong>Loading…</strong></span><span><small>P95</small><strong>Loading…</strong></span><span><small>SUCCESS RATE</small><strong>Loading…</strong></span></div>
+          <p class="latency-note" role="note">Each record is one upstream attempt, so failover requests may count more than once. Streaming duration is measured to the first upstream response headers—not stream completion; zero-duration legacy records are excluded from percentile samples.</p>
+          <div class="analytics-grid latency-grid">
+            <article class="analytics-card"><div class="analytics-card-head"><h3>By provider</h3><span>TOP 100 · ATTEMPTS</span></div><div class="table-wrap"><table class="latency-table"><thead><tr><th>PROVIDER</th><th>SUCCESS</th><th>P50</th><th>P95</th></tr></thead><tbody id="latency-provider-rows"><tr><td colspan="4" class="table-empty">Loading provider latency…</td></tr></tbody></table></div></article>
+            <article class="analytics-card"><div class="analytics-card-head"><h3>By model</h3><span>TOP 100 · ATTEMPTS</span></div><div class="table-wrap"><table class="latency-table"><thead><tr><th>MODEL</th><th>SUCCESS</th><th>P50</th><th>P95</th></tr></thead><tbody id="latency-model-rows"><tr><td colspan="4" class="table-empty">Loading model latency…</td></tr></tbody></table></div></article>
+          </div>
+        </section>
+
+        <section class="section-block budget-section" id="budget" aria-labelledby="budget-title">
+          <div class="section-heading"><div><div class="eyebrow">MONTHLY COST CONTROL</div><h2 id="budget-title">Cost &amp; Budget</h2><p>Track this month’s estimated spend against a local monthly limit. Costs are estimates from rates you enter under Analytics.</p></div><span id="budget-month" class="budget-month">Loading month…</span></div>
+          <form id="monthly-budget-form" class="budget-form">
+            <label for="monthly-budget-input">Monthly limit <span>USD</span><input id="monthly-budget-input" type="number" min="0.01" step="any" inputmode="decimal" placeholder="e.g. 50.00" aria-describedby="budget-input-help"></label>
+            <small id="budget-input-help">Leave blank and choose “Remove limit” to track spend without a cap.</small>
+            <div class="budget-form-actions"><button class="button button-primary" type="submit">Save limit</button><button class="button button-quiet" id="clear-monthly-budget" type="button">Remove limit</button></div>
+          </form>
+          <div class="budget-panel" aria-live="polite">
+            <div class="budget-metrics">
+              <div><span>ESTIMATED SPEND</span><strong id="budget-spend">Loading…</strong></div>
+              <div><span>MONTHLY LIMIT</span><strong id="budget-limit">Not set</strong></div>
+              <div><span>REMAINING</span><strong id="budget-remaining">—</strong></div>
+            </div>
+            <div class="budget-meter" id="budget-progress" role="progressbar" aria-label="Monthly budget used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Budget usage unavailable">
+              <span id="budget-progress-fill"></span>
+            </div>
+            <div class="budget-meter-labels"><span id="budget-progress-label">—</span><strong id="budget-utilization">—</strong></div>
+            <p id="budget-status" class="budget-status" role="status">Loading monthly cost data…</p>
+          </div>
+          <div class="analytics-grid budget-breakdowns">
+            <article class="analytics-card"><div class="analytics-card-head"><h3>By model</h3><span>THIS MONTH</span></div><div class="table-wrap"><table><thead><tr><th>MODEL</th><th>ATTEMPTS</th><th>EST. COST</th></tr></thead><tbody id="budget-model-rows"><tr><td colspan="3" class="table-empty">Loading…</td></tr></tbody></table></div></article>
+            <article class="analytics-card"><div class="analytics-card-head"><h3>By provider</h3><span>THIS MONTH</span></div><div class="table-wrap"><table><thead><tr><th>PROVIDER</th><th>ATTEMPTS</th><th>EST. COST</th></tr></thead><tbody id="budget-provider-rows"><tr><td colspan="3" class="table-empty">Loading…</td></tr></tbody></table></div></article>
+            <article class="analytics-card"><div class="analytics-card-head"><h3>Daily spend</h3><span>UTC</span></div><div class="table-wrap"><table><thead><tr><th>DATE</th><th>ATTEMPTS</th><th>EST. COST</th></tr></thead><tbody id="budget-daily-rows"><tr><td colspan="3" class="table-empty">Loading…</td></tr></tbody></table></div></article>
+          </div>
+          <p class="budget-disclaimer">A cost is shown only when the model rate and complete input/output token usage are available for every included upstream attempt. This is not a provider invoice or a hard spending cap; routing continues when the limit is reached.</p>
+        </section>
+        <section class="section-block provider-caps-section" id="provider-caps" aria-labelledby="provider-caps-title">
+          <div class="section-heading"><div><div class="eyebrow">PER-PROVIDER COST CONTROL</div><h2 id="provider-caps-title">Provider spending caps</h2><p>Set an optional monthly USD cap for each provider, summed across its models. When observed spend reaches the cap, new requests fall through to other eligible providers.</p></div></div>
+          <div class="provider-cap-note" role="note"><strong>Estimate-based guardrail</strong><span>Caps use the model prices and complete token usage you have recorded. If spend is unknown, a capped provider is skipped. An in-flight request can still push spend past the cap; this is not a guaranteed billing ceiling.</span></div>
+          <div class="table-wrap provider-cap-table"><table><thead><tr><th>PROVIDER</th><th>THIS MONTH · UTC</th><th>MONTHLY CAP · USD</th><th>ROUTING</th><th>ACTION</th></tr></thead><tbody id="provider-cap-rows"><tr><td colspan="5" class="table-empty">Loading provider spend…</td></tr></tbody></table></div>
+        </section>
+
+        <section class="section-block combo-section" id="combos">
+          <div class="section-heading"><div><div class="eyebrow">02 / ROUTING</div><h2>Model combos</h2><p>One public model name can use sequential fallback or round-robin starts. Smart routing is unsupported because no reliable routing signals are available.</p></div><button class="button button-quiet" id="add-combo" type="button">＋ New combo</button></div>
+          <div id="combo-list" class="combo-list" aria-live="polite"></div>
+          <div id="combo-empty" class="empty-state"><div class="combo-mark" aria-hidden="true">↘</div><div><h3>No model combos yet</h3><p>Create a named model with at least two existing provider/model targets. The target order is the fallback order.</p></div><button class="button button-primary" id="add-combo-empty" type="button">Create a combo</button></div>
+        </section>
+
+        <section class="section-block" id="providers">
+          <div class="section-heading"><div><div class="eyebrow">03 / CONNECTIONS</div><h2>Provider lanes</h2><p>Accounts are tried by tier, then priority. Peers rotate before fallback. Quota status uses generic response headers only.</p></div><button class="button button-quiet" id="add-provider-inline" type="button">＋ New lane</button></div>
+          <div id="provider-list" class="provider-list" aria-live="polite"></div>
+          <div id="empty-state" class="empty-state"><div class="empty-mark">D<span>+</span></div><div><h3>Start with your first provider</h3><p>Add an OpenAI-compatible or Anthropic Messages endpoint, then map a public model name to its upstream ID.</p></div><button class="button button-primary" id="add-provider-empty" type="button">Connect a provider</button></div>
+        </section>
+
+        <section class="section-block quota-section" id="quota" aria-labelledby="quota-title">
+          <div class="section-heading"><div><div class="eyebrow">04 / CAPACITY</div><h2 id="quota-title">Quota &amp; availability</h2><p>One place to review the most recent provider quota headers and temporary cooldowns.</p></div></div>
+          <div class="analytics-summary quota-summary" aria-live="polite">
+            <span><small>CONFIGURED LANES</small><strong id="quota-provider-count">0</strong></span>
+            <span><small>QUOTA SNAPSHOTS</small><strong id="quota-reported-count">0</strong></span>
+            <span><small>COOLING DOWN</small><strong id="quota-cooldown-count" class="warn">0</strong></span>
+          </div>
+          <div class="table-wrap quota-table-wrap"><table class="quota-table"><thead><tr><th>PROVIDER</th><th>ROUTING STATUS</th><th>REMAINING / LIMIT</th><th>RESET / RETRY</th><th>LAST OBSERVED</th></tr></thead><tbody id="quota-rows"><tr><td colspan="5" class="table-empty">Loading provider quota status…</td></tr></tbody></table></div>
+          <p class="quota-note">D-router reads generic rate-limit and retry headers from routed responses. It does not probe vendor quota APIs or infer account-level limits; a missing snapshot means no supported headers have been observed yet.</p>
+        </section>
+        <section class="section-block alerts-section" id="alerts" aria-labelledby="alerts-title">
+          <div class="section-heading alerts-heading"><div><div class="eyebrow">05 / LOCAL NOTIFICATIONS</div><h2 id="alerts-title">Alerts</h2><p>See estimated budget warnings, daily cost spikes, and availability signals from local data.</p></div><div class="alert-thresholds"><label>Quota remaining<select id="alert-quota-threshold" aria-label="Warn when reported quota remaining is at or below"><option value="5">5% or less</option><option value="10">10% or less</option><option value="20" selected>20% or less</option><option value="30">30% or less</option></select></label><label>Monthly budget<select id="alert-budget-threshold" aria-label="Warn when estimated monthly budget reaches"><option value="50">50% used</option><option value="70">70% used</option><option value="80" selected>80% used</option><option value="90">90% used</option></select></label><label>Cost spike<select id="alert-cost-spike" aria-label="Alert when today's estimated spend exceeds this multiple of the recent average"><option value="0">Off</option><option value="2" selected>More than 2×</option><option value="3">More than 3×</option><option value="5">More than 5×</option></select></label></div></div>
+          <div id="alerts-summary" class="alert-summary" aria-live="polite"><span><small>OPEN</small><strong>—</strong></span><span><small>CRITICAL</small><strong>—</strong></span><span><small>ACKNOWLEDGED</small><strong>—</strong></span></div>
+          <div id="alerts-list" class="alert-list" aria-live="polite"><div class="alert-empty"><strong>Loading alert sources…</strong><span>Waiting for provider and budget status.</span></div></div>
+          <p class="alert-source-note">Quota warnings use only generic rate-limit headers D-router has observed; they do not probe vendor quota APIs or infer units. Cost-spike alerts compare today’s complete estimate with the average of at least three prior usage days in the last six UTC days; incomplete cost data suppresses the alert. Thresholds and acknowledgements are saved in this browser. Alerts do not block or change routing. Optional webhook delivery is configured below and never sends automatically.</p>
+        </section>
+        <section class="section-block alert-delivery-section" id="alert-delivery" aria-labelledby="alert-delivery-title">
+          <div class="section-heading"><div><div class="eyebrow">05 / ALERT DELIVERY</div><h2 id="alert-delivery-title">Webhook delivery</h2><p>Send a test event or a batch of up to 25 active local alerts to a destination you control.</p></div></div>
+          <div class="webhook-panel">
+            <div class="webhook-configuration">
+              <label class="webhook-url-label" for="alert-webhook-url">Destination URL<input id="alert-webhook-url" type="url" maxlength="2048" autocomplete="off" spellcheck="false" placeholder="https://example.com/webhooks/d-router" aria-describedby="alert-webhook-note"></label>
+              <div class="webhook-config-actions"><button class="button button-primary" id="save-alert-webhook" type="button">Save URL</button><button class="button button-quiet" id="remove-alert-webhook" type="button" disabled>Remove</button></div>
+            </div>
+              <div class="webhook-delivery-actions"><button class="button button-quiet" id="test-alert-webhook" type="button" disabled>Send test</button><button class="button button-primary" id="send-alert-webhook" type="button" disabled>Send active alerts (up to 25) <span id="alert-webhook-active-count">0</span></button></div>
+            <p id="alert-webhook-status" class="webhook-status" role="status" aria-live="polite">Loading saved webhook status…</p>
+          </div>
+          <p class="webhook-note" id="alert-webhook-note">Nothing is sent automatically. “Send test” sends only a synthetic test event; “Send active alerts” sends up to 25 alerts (critical first) with category, severity, title, detail, and observation time, which can include provider or account names. The URL is stored in the local config file, never returned by the API, and may itself contain a secret token. Remote destinations require HTTPS; redirects are not followed. HTTP is accepted only for loopback testing.</p>
+        </section>
+        <section class="section-block client-keys-section" id="api-keys" aria-labelledby="client-keys-title">
+          <div class="section-heading"><div><div class="eyebrow">06 / ACCESS</div><h2 id="client-keys-title">Client API keys</h2><p>Create separate Bearer keys for each app or tool using this gateway. Secrets are shown once; only hashes are saved in the local config.</p></div><button class="button button-primary" id="add-client-key" type="button"><span aria-hidden="true">＋</span> New key</button></div>
+          <div class="key-access-panel">
+            <div><strong>Require a key for client requests</strong><p id="client-key-access-status" aria-live="polite">Loading access settings…</p></div>
+            <label class="switch"><input id="require-client-key" type="checkbox"><span></span><span class="sr-only">Require API key for client requests</span></label>
+          </div>
+          <div id="client-key-created" class="key-created" role="status" aria-live="polite" hidden>
+            <div class="key-created-copy"><strong>Copy this key now</strong><p>It will not be shown again. Store it in the client that will call D-router.</p><code id="created-client-key-value"></code></div>
+            <div class="key-created-actions"><button class="button button-quiet" id="copy-client-key" type="button">Copy key</button><button class="icon-button" id="dismiss-client-key" type="button" aria-label="Dismiss newly created key">×</button></div>
+          </div>
+          <div class="table-wrap"><table><thead><tr><th>NAME</th><th>KEY PREFIX</th><th>CREATED</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody id="client-key-rows"><tr><td colspan="5" class="table-empty">Loading client keys…</td></tr></tbody></table></div>
+          <div id="client-key-empty" class="empty-state" hidden><div class="combo-mark" aria-hidden="true">⌘</div><div><h3>No client keys yet</h3><p>Create a key for an app or tool. Adding the first managed key turns on key-required access.</p></div><button class="button button-primary" id="add-client-key-empty" type="button">Create a key</button></div>
+        </section>
+
+        <section class="section-block traffic-section" id="traffic">
+          <div class="section-heading"><div><div class="eyebrow">07 / OBSERVABILITY</div><h2>Recent requests</h2><p>Metadata only; request and response bodies are never logged. The newest 200 requests include their complete upstream attempt traces.</p></div><div class="traffic-actions"><button class="button button-quiet" id="export-logs" type="button" disabled>Export CSV</button><span class="live-note"><span class="pulse"></span>LIVE PROCESS</span></div></div>
+          <div class="log-controls"><label>Search<input id="log-search" type="search" autocomplete="off" placeholder="Model, route, account, request ID" aria-label="Search recent requests"></label><label>Result<select id="log-outcome" aria-label="Filter requests by result"><option value="all">All results</option><option value="success">Success</option><option value="failed">Failed</option></select></label><label>Time<select id="log-period" aria-label="Filter requests by time"><option value="all">All loaded</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option></select></label><span id="log-filter-count" class="log-filter-count" aria-live="polite"></span></div>
+          <div class="table-wrap"><table><thead><tr><th>WHEN</th><th>REQUEST</th><th>MODEL</th><th>ROUTE</th><th>RESULT</th><th>TOKENS</th><th>LATENCY</th></tr></thead><tbody id="log-rows"><tr><td colspan="7" class="table-empty">No request traces yet. Traffic will appear here when a client calls the gateway.</td></tr></tbody></table></div>
+          <div class="sr-only" id="log-export-status" role="status" aria-live="polite"></div>
+        </section>
+
+        <section class="section-block settings-section" id="settings">
+          <div class="section-heading"><div><div class="eyebrow">08 / BEHAVIOR</div><h2>Routing settings</h2><p>Small, explicit controls. No hidden model selection.</p></div></div>
+          <div class="settings-grid">
+            <div class="setting-row"><div><strong>Tool output cleanup <span class="experimental">EXPERIMENTAL</span></strong><p>For text results ≥1 KiB after request normalization: collapse repeated exactly-empty lines. Whitespace-only lines and non-string OpenAI results are left alone. Logs report UTF-8 bytes removed, not token savings.</p></div><label class="switch"><input id="compact-setting" type="checkbox"><span></span><span class="sr-only">Enable tool output cleanup</span></label></div>
+            <div class="setting-row"><div><strong>Command-aware output filters <span class="experimental">LIMITED</span></strong><p>Runs only while tool output cleanup is enabled. Its choice is retained when cleanup is off. <code>cargo test</code> hides passing-test lines only after a success summary; plain <code>git status</code> removes recognized Git help hints; plain <code>git log</code> removes only the default four-space message indentation; plain <code>git diff</code> replaces validated unchanged context in standard text unified diffs with an omission marker while keeping diff headers and every added/removed line. Failures, binary/combined diffs, malformed hunks, unknown commands, and unrecognized output formats stay raw.</p><small id="command-aware-dependency" class="setting-dependency" aria-live="polite"></small></div><label class="switch"><input id="command-aware-setting" type="checkbox"><span></span><span class="sr-only">Enable command-aware output filters</span></label></div>
+            <div class="setting-row"><div><strong>Maximum provider attempts</strong><p>Cap fallback attempts for each request, including ordered combo targets.</p></div><label class="select-wrap"><select id="attempts-setting" aria-label="Maximum provider attempts"><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option><option>12</option></select><span>attempts</span></label></div>
+          </div>
+          <div class="notice"><span class="notice-mark">i</span><p>Streaming responses are relayed or translated as events. Tool output cleanup runs on incoming request history and does not inspect streamed response bodies.</p></div>
+        </section>
+        <footer class="footer"><span>D-router is a local gateway. Provider credentials stay in your config file.</span><a href="https://github.com/decolua/9router" target="_blank" rel="noreferrer">Inspired by 9Router ↗</a></footer>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="provider-dialog" class="provider-dialog">
+    <form id="provider-form" method="dialog">
+      <div class="dialog-head"><div><div class="eyebrow">PROVIDER CONNECTION</div><h2 id="provider-dialog-title">Add a provider lane</h2><p>One lane can map several public model names to upstream IDs.</p></div><button class="icon-button close-dialog" type="button" aria-label="Close dialog">×</button></div>
+      <div class="form-grid">
+        <label>Display name<input name="name" required maxlength="80" placeholder="e.g. OpenAI primary"></label>
+        <label>Wire format<select name="format"><option value="open_ai">OpenAI-compatible</option><option value="anthropic">Anthropic Messages</option></select></label>
+        <label class="span-two">Base URL<input name="base_url" type="url" required placeholder="https://api.example.com/v1"><small>Use HTTPS for remote providers. Credentials in URLs are rejected.</small></label>
+        <label>Fallback tier<select name="tier"><option value="subscription">Subscription</option><option value="cheap">Cheap</option><option value="free">Free</option></select></label>
+        <label>Priority<input name="priority" type="number" value="0" min="-100" max="100"><small>Lower number is tried first within a tier.</small></label>
+        <label class="check-row"><input name="enabled" type="checkbox" checked><span>Use this provider for routing</span></label>
+        <label class="span-two">Model mappings<textarea name="models" rows="3" placeholder="workhorse=provider-model-id&#10;fast=provider-fast-model"></textarea><small>Optional. One mapping per line: <code>public-alias=upstream-model</code>. You can also discover models after saving an OpenAI-compatible provider.</small></label>
+        <p id="provider-edit-note" class="helper-note span-two" hidden>Editing changes routing details only. Saved credentials stay untouched; use Accounts to manage API keys. OAuth values remain write-only.</p>
+        <div id="provider-credential-fields" class="provider-credential-fields span-two">
+          <label>API key <span class="optional">OPTIONAL</span><input name="api_key" type="password" autocomplete="off" placeholder="Stored locally; never shown back"></label>
+          <details class="advanced"><summary>OAuth Authorization Code + PKCE or refresh token (optional)</summary><div class="form-grid advanced-grid">
+            <label class="span-two">Authorization endpoint<input name="authorization_url" type="url" placeholder="https://auth.example.com/oauth/authorize"></label>
+            <label class="span-two">Token endpoint<input name="token_url" type="url" placeholder="https://auth.example.com/oauth/token"></label>
+            <label>Client ID<input name="client_id" autocomplete="off"></label><label>Client secret <span class="optional">OPTIONAL</span><input name="client_secret" type="password" autocomplete="off"></label>
+            <label class="span-two">Registered callback URI<input name="redirect_uri" type="url" placeholder="http://127.0.0.1:20128/oauth/callback"><small>Register this exact URI with your OAuth server. HTTP is allowed only on loopback.</small></label>
+            <label class="span-two">Scopes <span class="optional">OPTIONAL</span><input name="scope" autocomplete="off" placeholder="read models:write"></label>
+            <label class="span-two">Access token <span class="optional">OPTIONAL · MANUAL</span><input name="access_token" type="password" autocomplete="off"></label>
+            <label class="span-two">Refresh token <span class="optional">OPTIONAL · MANUAL</span><input name="refresh_token" type="password" autocomplete="off"></label>
+            <label class="span-two">Expires at<input name="expires_at" type="datetime-local"></label>
+          </div><p class="helper-note">Generic OAuth 2.0 only. Authorization Code uses state + PKCE S256; vendor-specific sign-in, device-code, and custom token formats are not included.</p></details>
+        </div>
+      </div>
+      <div id="form-error" class="form-error" role="alert"></div>
+      <div class="dialog-actions"><button class="button button-quiet close-dialog" type="button">Cancel</button><button class="button button-primary" id="provider-form-submit" type="submit">Save provider</button></div>
+    </form>
+  </dialog>
+  <dialog id="account-dialog" class="provider-dialog account-dialog">
+    <div class="account-dialog-body">
+      <div class="dialog-head"><div><div class="eyebrow">PROVIDER CREDENTIALS</div><h2 id="account-dialog-title">Manage accounts</h2><p>Credential values are write-only here; saved secrets are never returned to the dashboard.</p></div><button class="icon-button close-account-dialog" type="button" aria-label="Close dialog">×</button></div>
+      <label class="select-wrap account-selection">Account selection<select id="account-selection"><option value="round_robin">Round-robin</option><option value="priority">Priority</option></select></label>
+      <div id="account-list" class="account-list" aria-live="polite"></div>
+      <form id="account-form" class="account-form">
+        <h3 id="account-form-title">Add an account</h3>
+        <div class="form-grid">
+          <label>Account name<input name="name" required maxlength="80" placeholder="e.g. Personal key"></label>
+          <label>Priority<input name="priority" type="number" value="0" min="-100" max="100"><small>Lower numbers are tried first in priority mode.</small></label>
+          <label class="span-two">API key<input name="api_key" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved key"><small id="account-secret-note">Required when creating an API-key account. Never shown after saving.</small></label>
+          <label class="account-enabled"><input name="enabled" type="checkbox" checked> Use this account for routing</label>
+        </div>
+        <div id="account-form-error" class="form-error" role="alert"></div>
+        <div class="dialog-actions"><button class="button button-quiet" id="cancel-account-edit" type="button">Cancel edit</button><button class="button button-primary" type="submit">Save account</button></div>
+      </form>
+      <div class="dialog-actions account-dialog-close"><button class="button button-quiet close-account-dialog" type="button">Done</button></div>
+    </div>
+  </dialog>
+  <dialog id="model-dialog" class="provider-dialog model-dialog">
+    <form id="model-form" method="dialog">
+      <div class="dialog-head"><div><div class="eyebrow">MODEL CATALOG</div><h2>Discover upstream models</h2><p>Choose IDs to import and set the public aliases your clients will use. Existing aliases on this provider will be updated.</p></div><button class="icon-button close-model-dialog" type="button" aria-label="Close dialog">×</button></div>
+      <p class="helper-note compatibility-note">OpenAI-compatible endpoint features are defined by the upstream provider; not all OpenAI parameters are guaranteed to be supported.</p>
+      <div id="discovered-model-list" class="discovered-model-list" aria-live="polite"></div>
+      <div id="model-form-error" class="form-error" role="alert"></div>
+      <div class="dialog-actions"><button class="button button-quiet close-model-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Import selected</button></div>
+    </form>
+  </dialog>
+  <dialog id="combo-dialog" class="provider-dialog combo-dialog">
+    <form id="combo-form" method="dialog">
+      <div class="dialog-head"><div><div class="eyebrow">NAMED MODEL</div><h2 id="combo-dialog-title">Create a model combo</h2><p>The public combo name is sent as the client's <code>model</code> value.</p></div><button class="icon-button close-combo-dialog" type="button" aria-label="Close dialog">×</button></div>
+      <div class="form-grid">
+        <label class="span-two">Public model name<input id="combo-name" name="name" required maxlength="80" placeholder="e.g. reliable-chat"><small>Must be unique and cannot match an existing provider model alias.</small></label>
+        <label class="span-two">Execution strategy<select id="combo-strategy" name="strategy"><option value="sequential">Sequential fallback</option><option value="round_robin">Round-robin start</option><option value="smart" disabled>Smart routing · unsupported</option></select><small>Round-robin rotates the starting target per request, then falls through in cycle order. Smart routing needs reliable routing signals that are not available yet.</small></label>
+      </div>
+      <div class="target-editor-head"><div><strong>Target order</strong><small>At least 2, at most 12 existing targets</small></div><button class="mini-button" id="add-combo-target" type="button">＋ Add target</button></div>
+      <ol id="combo-target-editor" class="combo-target-editor"></ol>
+      <aside id="combo-preview" class="combo-preview" aria-labelledby="combo-preview-title" aria-live="polite"><div class="combo-preview-head"><strong id="combo-preview-title">Route preview</strong><span id="combo-preview-cap"></span></div><ol id="combo-preview-steps"></ol><p id="combo-preview-note"></p></aside>
+      <p class="helper-note">Sequential starts at the first target each time; round-robin starts at the next target and wraps through this order after upstream errors. The global maximum-attempts setting still caps attempts per request.</p>
+      <div id="combo-form-error" class="form-error" role="alert"></div>
+      <div class="dialog-actions"><button class="button button-quiet close-combo-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Save combo</button></div>
+    </form>
+  </dialog>
+  <dialog id="client-key-dialog" class="provider-dialog client-key-dialog">
+    <form id="client-key-form" method="dialog">
+      <div class="dialog-head"><div><div class="eyebrow">CLIENT ACCESS</div><h2>Create an API key</h2><p>Use one key per app or tool so you can disable it without changing other clients.</p></div><button class="icon-button close-client-key-dialog" type="button" aria-label="Close dialog">×</button></div>
+      <label class="client-key-name">Key name<input name="name" required maxlength="80" autocomplete="off" placeholder="e.g. VS Code extension"></label>
+      <p class="helper-note">The generated key is shown only once. Keep it private and use it as a Bearer token for <code>/v1</code> requests.</p>
+      <div id="client-key-form-error" class="form-error" role="alert"></div>
+      <div class="dialog-actions"><button class="button button-quiet close-client-key-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Create key</button></div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/assets/request-playground.js" defer></script>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>
