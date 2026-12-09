@@ -238,6 +238,7 @@
     $('#compact-setting').checked = Boolean(data.compact_tool_output);
     $('#command-aware-setting').checked = Boolean(data.command_aware_tool_output);
     $('#attempts-setting').value = String(data.max_attempts || 4);
+    $('#request-timeout-setting').value = String(data.request_timeout_seconds || 300);
     $('#nav-provider-count').textContent = String(data.provider_count || 0);
     renderCleanupDependency();
   }
@@ -1545,7 +1546,7 @@
   async function saveSettings() {
     renderCleanupDependency();
     try {
-      await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ compact_tool_output: $('#compact-setting').checked, command_aware_tool_output: $('#command-aware-setting').checked, max_attempts: Number($('#attempts-setting').value) }) });
+      await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ compact_tool_output: $('#compact-setting').checked, command_aware_tool_output: $('#command-aware-setting').checked, max_attempts: Number($('#attempts-setting').value), request_timeout_seconds: Number($('#request-timeout-setting').value) }) });
       toast('Routing settings saved.');
     } catch (error) { toast(error.message); await loadOverview().catch(() => {}); }
   }
@@ -1686,6 +1687,7 @@
   $('#compact-setting').addEventListener('change', saveSettings);
   $('#command-aware-setting').addEventListener('change', saveSettings);
   $('#attempts-setting').addEventListener('change', () => { renderComboPreview(); saveSettings(); });
+  $('#request-timeout-setting').addEventListener('change', saveSettings);
   ['#add-client-key','#add-client-key-empty'].forEach((selector) => $(selector).addEventListener('click', openClientKeyDialog));
   document.querySelectorAll('.close-client-key-dialog').forEach((button) => button.addEventListener('click', () => clientKeyDialog.close()));
   document.querySelectorAll('.close-client-key-models-dialog').forEach((button) => button.addEventListener('click', () => {

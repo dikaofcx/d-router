@@ -40,6 +40,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_STRUCTURED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REQUEST_TIMEOUT_SECONDS: u64 = 1_800;
 
 pub fn app(state: AppState) -> Router {
     Router::new()
@@ -263,6 +264,24 @@ fn error(status: StatusCode, message: impl Into<String>, kind: &str) -> Response
     )
         .into_response()
 }
+
+fn request_deadline(config: &AppConfig) -> Instant {
+    Instant::now()
+        + Duration::from_secs(
+            config
+                .request_timeout_seconds
+                .clamp(1, MAX_REQUEST_TIMEOUT_SECONDS),
+        )
+}
+
+fn request_timeout_response() -> Response {
+    error(
+        StatusCode::GATEWAY_TIMEOUT,
+        "The configured routing deadline expired before a provider completed the request",
+        "request_timeout",
+    )
+}
+
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
@@ -1519,7 +1538,7 @@ async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return unauthorized("Admin token required");
     }
     let cfg = state.config_snapshot().await;
-    Json(json!({"compact_tool_output":cfg.compact_tool_output,"command_aware_tool_output":cfg.command_aware_tool_output,"max_attempts":cfg.max_attempts}))
+    Json(json!({"compact_tool_output":cfg.compact_tool_output,"command_aware_tool_output":cfg.command_aware_tool_output,"max_attempts":cfg.max_attempts,"request_timeout_seconds":cfg.request_timeout_seconds}))
         .into_response()
 }
 
@@ -1530,6 +1549,16 @@ async fn put_settings(
 ) -> Response {
     if !admin_allowed(&state, &headers) {
         return unauthorized("Admin token required");
+    }
+    if input
+        .request_timeout_seconds
+        .is_some_and(|seconds| !(1..=MAX_REQUEST_TIMEOUT_SECONDS).contains(&seconds))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("request_timeout_seconds must be between 1 and {MAX_REQUEST_TIMEOUT_SECONDS}"),
+            "invalid_request_error",
+        );
     }
     match state.update_settings(input).await {
         Ok(()) => Json(json!({"ok":true})).into_response(),
@@ -2239,6 +2268,28 @@ fn valid_embedding_input(input: &Value) -> bool {
 }
 
 async fn execute_embeddings(state: AppState, body: Value, requested_model: String) -> Response {
+    let deadline = request_deadline(&state.config_snapshot().await);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let model = requested_model.clone();
+    match tokio::time::timeout(
+        remaining,
+        execute_embeddings_inner(state, body, requested_model),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!(model = %model, "request exceeded configured routing deadline; in-flight provider work was cancelled");
+            request_timeout_response()
+        }
+    }
+}
+
+async fn execute_embeddings_inner(
+    state: AppState,
+    body: Value,
+    requested_model: String,
+) -> Response {
     let config = state.config_snapshot().await;
     let route = state.candidates_for_model(&requested_model).await;
     let route_configured = route.configured;
@@ -2591,6 +2642,33 @@ async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), Str
 }
 
 async fn execute_chat(
+    state: AppState,
+    body: Value,
+    caller_anthropic: bool,
+    max_response_bytes: Option<usize>,
+) -> Response {
+    let deadline = request_deadline(&state.config_snapshot().await);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    match tokio::time::timeout(
+        remaining,
+        execute_chat_inner(state, body, caller_anthropic, max_response_bytes),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!(model = %model, "request exceeded configured routing deadline; in-flight provider work was cancelled");
+            request_timeout_response()
+        }
+    }
+}
+
+async fn execute_chat_inner(
     state: AppState,
     body: Value,
     caller_anthropic: bool,
@@ -4535,6 +4613,8 @@ mod tests {
     struct ComboMockState {
         calls: Arc<Mutex<Vec<String>>>,
         first_status: Arc<Mutex<StatusCode>>,
+        openai_delay: Duration,
+        anthropic_delay: Duration,
     }
 
     #[derive(Clone)]
@@ -4786,6 +4866,7 @@ mod tests {
     ) -> Response {
         let model = body["model"].as_str().unwrap_or_default().to_owned();
         mock.calls.lock().unwrap().push(format!("openai:{model}"));
+        tokio::time::sleep(mock.openai_delay).await;
         if model == "first-upstream" {
             let status = *mock.first_status.lock().unwrap();
             return (
@@ -4814,6 +4895,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(format!("anthropic:{model}"));
+        tokio::time::sleep(mock.anthropic_delay).await;
         Json(json!({
             "id":"msg-mock",
             "type":"message",
@@ -6068,6 +6150,8 @@ mod tests {
         let mock = ComboMockState {
             calls: calls.clone(),
             first_status: first_status.clone(),
+            openai_delay: Duration::ZERO,
+            anthropic_delay: Duration::ZERO,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -6171,11 +6255,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_deadline_expires_during_fallback_without_marking_provider_unhealthy() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::BAD_REQUEST)),
+            openai_delay: Duration::from_millis(700),
+            anthropic_delay: Duration::from_millis(700),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .route("/v1/messages", post(mock_combo_anthropic))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let mut config = combo_config(
+            &format!("http://{address}/v1"),
+            vec![ModelCombo {
+                id: "deadline-combo".to_owned(),
+                name: "deadline-combo".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: combo_targets(),
+            }],
+        );
+        config.request_timeout_seconds = 1;
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"deadline-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["type"], "request_timeout");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["openai:first-upstream", "anthropic:backup-upstream"]
+        );
+        assert_eq!(
+            state
+                .provider_runtime_status("p-openai")
+                .await
+                .consecutive_failures,
+            0
+        );
+        assert_eq!(
+            state
+                .provider_runtime_status("p-anthropic")
+                .await
+                .consecutive_failures,
+            0
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn fallback_succeeds_when_it_finishes_within_the_configured_deadline() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::BAD_REQUEST)),
+            openai_delay: Duration::from_millis(10),
+            anthropic_delay: Duration::from_millis(10),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .route("/v1/messages", post(mock_combo_anthropic))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let mut config = combo_config(
+            &format!("http://{address}/v1"),
+            vec![ModelCombo {
+                id: "deadline-combo".to_owned(),
+                name: "deadline-combo".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: combo_targets(),
+            }],
+        );
+        config.request_timeout_seconds = 1;
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"deadline-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["choices"][0]["message"]["content"],
+            "anthropic fallback"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["openai:first-upstream", "anthropic:backup-upstream"]
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
     async fn smart_combo_routes_to_the_more_reliable_recent_target() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mock = ComboMockState {
             calls: calls.clone(),
             first_status: Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS)),
+            openai_delay: Duration::ZERO,
+            anthropic_delay: Duration::ZERO,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -6261,6 +6467,8 @@ mod tests {
         let mock = ComboMockState {
             calls: calls.clone(),
             first_status,
+            openai_delay: Duration::ZERO,
+            anthropic_delay: Duration::ZERO,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -6474,6 +6682,91 @@ mod tests {
             assert!(!persisted.contains(canary));
         }
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn request_timeout_setting_is_bounded_and_persisted() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-request-timeout-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(AppConfig::default(), config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-test-token".to_owned());
+
+        for invalid in [0, MAX_REQUEST_TIMEOUT_SECONDS + 1] {
+            let response = app(state.clone())
+                .oneshot(bearer_json_request(
+                    "PUT",
+                    "/api/settings",
+                    &json!({
+                        "compact_tool_output":false,
+                        "max_attempts":4,
+                        "request_timeout_seconds":invalid
+                    }),
+                    "admin-test-token",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+
+        for valid in [1, MAX_REQUEST_TIMEOUT_SECONDS] {
+            let response = app(state.clone())
+                .oneshot(bearer_json_request(
+                    "PUT",
+                    "/api/settings",
+                    &json!({
+                        "compact_tool_output":false,
+                        "max_attempts":4,
+                        "request_timeout_seconds":valid
+                    }),
+                    "admin-test-token",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let response = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/settings",
+                &json!({
+                    "compact_tool_output":false,
+                    "max_attempts":4,
+                    "request_timeout_seconds":42
+                }),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/settings",
+                &json!({"compact_tool_output":false,"max_attempts":4}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/api/settings",
+                &json!({}),
+                "admin-test-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["request_timeout_seconds"], 42);
+
+        let persisted = std::fs::read_to_string(&config_path).unwrap();
+        let stored: AppConfig = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(stored.request_timeout_seconds, 42);
+        std::fs::remove_file(config_path).unwrap();
     }
 
     #[tokio::test]

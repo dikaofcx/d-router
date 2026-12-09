@@ -440,6 +440,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .analytics-controls > .button { min-height: 38px; }
 .select-wrap { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
 .select-wrap select { min-height: 36px; padding: 6px 9px; }
+.select-wrap input[type="number"] { width: 104px; }
 
 .budget-month { flex: none; padding: 7px 10px; border-left: 2px solid var(--blue); background: #101e2b; color: #c0dff5; font: 11px var(--mono); }
 .budget-form { display: grid; grid-template-columns: minmax(190px, .8fr) minmax(200px, 1fr) auto; align-items: end; gap: 11px 16px; padding: 14px 15px; border: 1px solid var(--line); border-radius: var(--radius-md); background: #0e171f; }

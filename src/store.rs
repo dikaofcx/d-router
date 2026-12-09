@@ -565,6 +565,9 @@ impl AppState {
             cfg.command_aware_tool_output = enabled;
         }
         cfg.max_attempts = input.max_attempts.clamp(1, 12);
+        if let Some(seconds) = input.request_timeout_seconds {
+            cfg.request_timeout_seconds = seconds;
+        }
         self.save_config(cfg).await
     }
 
@@ -997,6 +1000,7 @@ impl AppState {
             "compact_tool_output": cfg.compact_tool_output,
             "command_aware_tool_output": cfg.command_aware_tool_output,
             "max_attempts": cfg.max_attempts,
+            "request_timeout_seconds": cfg.request_timeout_seconds,
         })
     }
 

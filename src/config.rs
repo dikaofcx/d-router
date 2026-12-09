@@ -274,6 +274,12 @@ pub struct AppConfig {
     #[serde(default)]
     pub command_aware_tool_output: bool,
     pub max_attempts: usize,
+    #[serde(default = "default_request_timeout_seconds")]
+    pub request_timeout_seconds: u64,
+}
+
+fn default_request_timeout_seconds() -> u64 {
+    300
 }
 
 impl Default for AppConfig {
@@ -288,6 +294,7 @@ impl Default for AppConfig {
             compact_tool_output: false,
             command_aware_tool_output: false,
             max_attempts: 4,
+            request_timeout_seconds: default_request_timeout_seconds(),
         }
     }
 }
@@ -435,6 +442,8 @@ pub struct SettingsInput {
     #[serde(default)]
     pub command_aware_tool_output: Option<bool>,
     pub max_attempts: usize,
+    #[serde(default)]
+    pub request_timeout_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -480,6 +489,7 @@ mod tests {
         assert!(!config.require_api_key);
         assert_eq!(config.monthly_budget_usd, None);
         assert_eq!(config.alert_webhook_url, None);
+        assert_eq!(config.request_timeout_seconds, 300);
         let accounts = config.providers[0].credential_accounts();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, "default");
@@ -521,6 +531,7 @@ mod tests {
         let input: SettingsInput =
             serde_json::from_str(r#"{"compact_tool_output":true,"max_attempts":4}"#).unwrap();
         assert_eq!(input.command_aware_tool_output, None);
+        assert_eq!(input.request_timeout_seconds, None);
     }
 
     #[test]
