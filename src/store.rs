@@ -16,10 +16,12 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, RwLock};
+
+type OAuthRefreshLockMap = HashMap<(String, String), Weak<Mutex<()>>>;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct UsageEvent {
@@ -153,6 +155,7 @@ pub struct InnerState {
     quota_status: Mutex<HashMap<String, QuotaStatus>>,
     account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
     api_rate_limiter: Mutex<ApiRateLimiter>,
+    oauth_refresh_locks: Mutex<OAuthRefreshLockMap>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
     metrics: Mutex<UsageMetrics>,
     pub api_key: Option<String>,
@@ -206,6 +209,7 @@ impl AppState {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: env::var("D_ROUTER_API_KEY").ok().filter(|s| !s.is_empty()),
@@ -228,6 +232,7 @@ impl AppState {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: None,
@@ -238,6 +243,18 @@ impl AppState {
 
     pub async fn config_snapshot(&self) -> AppConfig {
         self.0.config.read().await.clone()
+    }
+
+    pub async fn oauth_refresh_lock(&self, provider_id: &str, account_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.0.oauth_refresh_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let key = (provider_id.to_owned(), account_id.to_owned());
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     pub async fn add_client_api_key(&self, key: ClientApiKey) -> anyhow::Result<()> {
@@ -1811,6 +1828,7 @@ mod tests {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: None,

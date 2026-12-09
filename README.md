@@ -127,6 +127,8 @@ Untuk konfigurasi default, daftarkan callback `http://127.0.0.1:20128/oauth/call
 
 Respons token harus berupa JSON dengan `access_token`; `refresh_token` dan `expires_in` diterima bila tersedia. Jika `refresh_token` tidak diberikan, D-router mempertahankan token refresh sebelumnya. Bila field Authorization Code mulai dikonfigurasi, endpoint dan callback wajib lengkap saat provider disimpan; konfigurasi refresh-only/manual tetap bisa digunakan tanpa authorization endpoint. Callback hanya menyimpan token dan mengarahkan kembali ke dashboard; token tidak ditampilkan ke browser atau log aplikasi.
 
+Untuk inference Chat/Responses dan embeddings, bila upstream menolak access token OAuth dengan HTTP 401/403, D-router mencoba satu refresh pada akun yang sama, menyimpan token yang dirotasi, lalu mengulang request satu kali sebelum menerapkan fallback biasa. Refresh serentak pada akun yang sama diserialkan.
+
 State dan verifier sementara hanya berada di memori, sehingga restart menggagalkan login yang belum selesai. Token, client secret, dan API key disimpan sebagai plaintext di file konfigurasi lokal; pada Unix file ditulis dengan permission `0600`, tetapi D-router belum mengenkripsi secret-at-rest. Lindungi akun OS dan backup konfigurasi. Endpoint token dipanggil langsung oleh D-router, jadi host-nya harus dapat dijangkau dari mesin gateway.
 
 Ini bukan adaptor vendor: device-code flow, token format nonstandar, pertukaran client-secret melalui HTTP Basic, token endpoint redirect, pemilihan endpoint dinamis, serta aturan provider-specific tidak didukung. OAuth server/vendor tetap harus mengizinkan callback, grant, scope, dan metode autentikasi tersebut.

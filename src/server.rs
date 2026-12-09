@@ -2392,13 +2392,18 @@ async fn execute_embeddings(state: AppState, body: Value, requested_model: Strin
                 continue;
             }
         };
-        let request = auth_headers(
-            client.post(url).json(&upstream_body),
-            ApiFormat::OpenAi,
-            &token,
-        );
-        let upstream = match request.send().await {
-            Ok(response) => response,
+        let (upstream, account, _) = match send_with_oauth_refresh(
+            &state,
+            &client,
+            &url,
+            &upstream_body,
+            &provider,
+            account,
+            token,
+        )
+        .await
+        {
+            Ok(result) => result,
             Err(_) => {
                 state.mark_provider_failure(&provider.id, None).await;
                 blocked_providers.insert(provider.id.clone());
@@ -2761,10 +2766,18 @@ async fn execute_chat(
                 continue;
             }
         };
-        let mut request = client.post(url).json(&upstream_body);
-        request = auth_headers(request, provider.format, &token);
-        let upstream = match request.send().await {
-            Ok(response) => response,
+        let (upstream, account, _) = match send_with_oauth_refresh(
+            &state,
+            &client,
+            &url,
+            &upstream_body,
+            &provider,
+            account,
+            token,
+        )
+        .await
+        {
+            Ok(result) => result,
             Err(_) => {
                 state.mark_provider_failure(&provider.id, None).await;
                 blocked_providers.insert(provider.id.clone());
@@ -3216,6 +3229,24 @@ async fn credential_for_account(
     let mut credential_provider = provider.clone();
     credential_provider.api_key = account.api_key.clone();
     credential_provider.oauth = account.oauth.clone();
+    let refresh_lock = if oauth_needs_refresh(credential_provider.oauth.as_ref()) {
+        Some(state.oauth_refresh_lock(&provider.id, &account.id).await)
+    } else {
+        None
+    };
+    let _refresh_guard = if let Some(lock) = refresh_lock.as_ref() {
+        Some(lock.lock().await)
+    } else {
+        None
+    };
+    if _refresh_guard.is_some()
+        && let Some((_, latest_account)) =
+            latest_credential_account(state, &provider.id, &account.id).await
+    {
+        account = latest_account;
+        credential_provider.api_key = account.api_key.clone();
+        credential_provider.oauth = account.oauth.clone();
+    }
     let (credential_provider, token) = credential_for_single(credential_provider).await?;
     let changed = account.api_key != credential_provider.api_key
         || account
@@ -3242,16 +3273,19 @@ async fn credential_for_account(
     if changed {
         account.api_key = credential_provider.api_key;
         account.oauth = credential_provider.oauth;
-        state
+        let replaced = state
             .replace_account(&provider.id, account.clone())
             .await
             .map_err(|_| "OAuth token refreshed but could not persist configuration".to_owned())?;
+        if !replaced {
+            return Err("OAuth token refreshed but could not persist configuration".to_owned());
+        }
     }
     Ok((provider, account, token))
 }
 
-async fn credential_for_single(mut provider: Provider) -> Result<(Provider, String), String> {
-    let needs_refresh = provider.oauth.as_ref().is_some_and(|oauth| {
+fn oauth_needs_refresh(oauth: Option<&OAuthConfig>) -> bool {
+    oauth.is_some_and(|oauth| {
         oauth
             .refresh_token
             .as_deref()
@@ -3260,92 +3294,192 @@ async fn credential_for_single(mut provider: Provider) -> Result<(Provider, Stri
                 || oauth
                     .expires_at
                     .is_some_and(|expiry| expiry <= Utc::now() + ChronoDuration::seconds(60)))
-    });
-    if needs_refresh {
+    })
+}
+
+async fn latest_credential_account(
+    state: &AppState,
+    provider_id: &str,
+    account_id: &str,
+) -> Option<(Provider, CredentialAccount)> {
+    let config = state.config_snapshot().await;
+    let provider = config
+        .providers
+        .into_iter()
+        .find(|provider| provider.id == provider_id)?;
+    let account = provider
+        .credential_accounts()
+        .into_iter()
+        .find(|account| account.id == account_id)?;
+    Some((provider, account))
+}
+
+async fn refresh_oauth(oauth: OAuthConfig) -> Result<OAuthConfig, String> {
+    let token_url = oauth
+        .token_url
+        .as_deref()
+        .ok_or("OAuth token URL is not configured")?;
+    let parsed_token_url =
+        validate_endpoint(token_url).map_err(|_| "OAuth token URL must use HTTPS or localhost")?;
+    if parsed_token_url.query().is_some() {
+        return Err("OAuth token URL must not contain a query string".to_owned());
+    }
+    let refresh_token = oauth
+        .refresh_token
+        .as_deref()
+        .ok_or("OAuth refresh token is missing")?;
+    let mut form = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("refresh_token", refresh_token.to_owned()),
+    ];
+    if let Some(value) = oauth.client_id.as_deref() {
+        form.push(("client_id", value.to_owned()));
+    }
+    if let Some(value) = oauth.client_secret.as_deref() {
+        form.push(("client_secret", value.to_owned()));
+    }
+    let (client, parsed_token_url) =
+        network::prepare_client(parsed_token_url.as_str(), Duration::from_secs(15))
+            .await
+            .map_err(|_| "OAuth token endpoint is blocked or unavailable".to_owned())?;
+    let response = client
+        .post(parsed_token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|_| "OAuth token refresh request failed".to_owned())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "OAuth token refresh returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    const TOKEN_RESPONSE_LIMIT: usize = 1_048_576;
+    if response
+        .content_length()
+        .is_some_and(|length| length > TOKEN_RESPONSE_LIMIT as u64)
+    {
+        return Err("OAuth token refresh response is too large".to_owned());
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|_| "OAuth token refresh response could not be read".to_owned())?;
+        if bytes.len().saturating_add(chunk.len()) > TOKEN_RESPONSE_LIMIT {
+            return Err("OAuth token refresh response is too large".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "OAuth token refresh returned invalid JSON".to_owned())?;
+    let access = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|token| {
+            !token.is_empty() && token.len() <= 16_384 && !token.chars().any(char::is_control)
+        })
+        .ok_or("OAuth refresh response has no valid access_token")?
+        .to_owned();
+    let expires_at = body
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .map(|seconds| Utc::now() + ChronoDuration::seconds(seconds.min(315_360_000) as i64));
+    let mut updated = oauth;
+    updated.access_token = Some(access);
+    if let Some(token) = body.get("refresh_token").and_then(Value::as_str) {
+        if token.is_empty() || token.len() > 16_384 || token.chars().any(char::is_control) {
+            return Err("OAuth refresh response has an invalid refresh_token".to_owned());
+        }
+        updated.refresh_token = Some(token.to_owned());
+    }
+    updated.expires_at = expires_at;
+    Ok(updated)
+}
+
+async fn refresh_account_after_rejection(
+    state: &AppState,
+    provider: &Provider,
+    account: &CredentialAccount,
+    rejected_token: &str,
+) -> Result<(CredentialAccount, String), String> {
+    let lock = state.oauth_refresh_lock(&provider.id, &account.id).await;
+    let _guard = lock.lock().await;
+    let (current_provider, mut current_account) =
+        latest_credential_account(state, &provider.id, &account.id)
+            .await
+            .unwrap_or_else(|| (provider.clone(), account.clone()));
+    let mut credential_provider = current_provider;
+    credential_provider.api_key = current_account.api_key.clone();
+    credential_provider.oauth = current_account.oauth.clone();
+
+    let rejected_token_is_current = current_account
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.access_token.as_deref())
+        == Some(rejected_token);
+    if rejected_token_is_current {
+        let oauth = credential_provider
+            .oauth
+            .as_mut()
+            .ok_or("OAuth credentials are missing")?;
+        if !oauth
+            .refresh_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+        {
+            return Err("OAuth refresh token is missing".to_owned());
+        }
+        oauth.expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+    }
+
+    let (credential_provider, token) = credential_for_single(credential_provider).await?;
+    let changed = current_account.api_key != credential_provider.api_key
+        || current_account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.access_token.as_deref())
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|oauth| oauth.access_token.as_deref())
+        || current_account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.refresh_token.as_deref())
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|oauth| oauth.refresh_token.as_deref())
+        || current_account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.expires_at)
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|oauth| oauth.expires_at);
+    if changed {
+        current_account.api_key = credential_provider.api_key;
+        current_account.oauth = credential_provider.oauth;
+        let replaced = state
+            .replace_account(&provider.id, current_account.clone())
+            .await
+            .map_err(|_| "OAuth token refreshed but could not persist configuration".to_owned())?;
+        if !replaced {
+            return Err("OAuth token refreshed but could not persist configuration".to_owned());
+        }
+    }
+    Ok((current_account, token))
+}
+
+async fn credential_for_single(mut provider: Provider) -> Result<(Provider, String), String> {
+    if oauth_needs_refresh(provider.oauth.as_ref()) {
         let oauth = provider
             .oauth
             .clone()
             .ok_or("OAuth credentials are missing")?;
-        let token_url = oauth
-            .token_url
-            .as_deref()
-            .ok_or("OAuth token URL is not configured")?;
-        let parsed_token_url = validate_endpoint(token_url)
-            .map_err(|_| "OAuth token URL must use HTTPS or localhost")?;
-        if parsed_token_url.query().is_some() {
-            return Err("OAuth token URL must not contain a query string".to_owned());
-        }
-        let refresh_token = oauth
-            .refresh_token
-            .as_deref()
-            .ok_or("OAuth refresh token is missing")?;
-        let mut form = vec![
-            ("grant_type", "refresh_token".to_owned()),
-            ("refresh_token", refresh_token.to_owned()),
-        ];
-        if let Some(value) = oauth.client_id.as_deref() {
-            form.push(("client_id", value.to_owned()));
-        }
-        if let Some(value) = oauth.client_secret.as_deref() {
-            form.push(("client_secret", value.to_owned()));
-        }
-        let (client, parsed_token_url) =
-            network::prepare_client(parsed_token_url.as_str(), Duration::from_secs(15))
-                .await
-                .map_err(|_| "OAuth token endpoint is blocked or unavailable".to_owned())?;
-        let response = client
-            .post(parsed_token_url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| "OAuth token refresh request failed".to_owned())?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "OAuth token refresh returned HTTP {}",
-                response.status().as_u16()
-            ));
-        }
-        const TOKEN_RESPONSE_LIMIT: usize = 1_048_576;
-        if response
-            .content_length()
-            .is_some_and(|length| length > TOKEN_RESPONSE_LIMIT as u64)
-        {
-            return Err("OAuth token refresh response is too large".to_owned());
-        }
-        let mut stream = response.bytes_stream();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|_| "OAuth token refresh response could not be read".to_owned())?;
-            if bytes.len().saturating_add(chunk.len()) > TOKEN_RESPONSE_LIMIT {
-                return Err("OAuth token refresh response is too large".to_owned());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let body: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| "OAuth token refresh returned invalid JSON".to_owned())?;
-        let access = body
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|token| {
-                !token.is_empty() && token.len() <= 16_384 && !token.chars().any(char::is_control)
-            })
-            .ok_or("OAuth refresh response has no valid access_token")?
-            .to_owned();
-        let expires_at = body
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .map(|seconds| Utc::now() + ChronoDuration::seconds(seconds.min(315_360_000) as i64));
-        let mut updated = oauth;
-        updated.access_token = Some(access);
-        if let Some(token) = body.get("refresh_token").and_then(Value::as_str) {
-            if token.is_empty() || token.len() > 16_384 || token.chars().any(char::is_control) {
-                return Err("OAuth refresh response has an invalid refresh_token".to_owned());
-            }
-            updated.refresh_token = Some(token.to_owned());
-        }
-        updated.expires_at = expires_at;
-        provider.oauth = Some(updated);
+        provider.oauth = Some(refresh_oauth(oauth).await?);
     }
     let token = provider
         .oauth
@@ -3385,6 +3519,51 @@ async fn credential_for_single(mut provider: Provider) -> Result<(Provider, Stri
         );
     }
     Ok((provider, token))
+}
+
+async fn send_with_oauth_refresh(
+    state: &AppState,
+    client: &reqwest::Client,
+    url: &url::Url,
+    body: &Value,
+    provider: &Provider,
+    account: CredentialAccount,
+    token: String,
+) -> Result<(reqwest::Response, CredentialAccount, String), reqwest::Error> {
+    let send =
+        |token: &str| auth_headers(client.post(url.clone()).json(body), provider.format, token);
+    let response = send(&token).send().await?;
+    let auth_rejection = matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    );
+    let refreshable_token = account.oauth.as_ref().is_some_and(|oauth| {
+        oauth.access_token.as_deref() == Some(token.as_str())
+            && oauth
+                .refresh_token
+                .as_deref()
+                .is_some_and(|refresh_token| !refresh_token.is_empty())
+    });
+    if !auth_rejection || !refreshable_token {
+        return Ok((response, account, token));
+    }
+
+    match refresh_account_after_rejection(state, provider, &account, &token).await {
+        Ok((refreshed_account, refreshed_token)) => {
+            drop(response);
+            let response = send(&refreshed_token).send().await?;
+            Ok((response, refreshed_account, refreshed_token))
+        }
+        Err(refresh_error) => {
+            tracing::warn!(
+                provider_id = %provider.id,
+                account_id = %account.id,
+                error = %refresh_error,
+                "OAuth refresh after upstream authorization rejection failed"
+            );
+            Ok((response, account, token))
+        }
+    }
 }
 
 async fn test_provider(
@@ -4170,6 +4349,106 @@ mod tests {
     struct AccountMockState {
         calls: Arc<Mutex<Vec<String>>>,
         reject_all: bool,
+    }
+
+    #[derive(Clone)]
+    struct OAuthRefreshMockState {
+        access_tokens: Arc<Mutex<Vec<String>>>,
+        refresh_tokens: Arc<Mutex<Vec<String>>>,
+        refresh_status: Arc<Mutex<StatusCode>>,
+        refresh_count: Arc<std::sync::atomic::AtomicUsize>,
+        refresh_delay: Duration,
+        reject_rotated_access: bool,
+    }
+
+    async fn mock_oauth_refresh_endpoint(
+        State(mock): State<OAuthRefreshMockState>,
+        Form(fields): Form<HashMap<String, String>>,
+    ) -> Response {
+        assert_eq!(
+            fields.get("grant_type").map(String::as_str),
+            Some("refresh_token")
+        );
+        mock.refresh_tokens
+            .lock()
+            .unwrap()
+            .push(fields.get("refresh_token").cloned().unwrap_or_default());
+        mock.refresh_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(mock.refresh_delay).await;
+        let status = *mock.refresh_status.lock().unwrap();
+        if !status.is_success() {
+            return (
+                status,
+                Json(json!({"error":{"message":"refresh rejected"}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "access_token":"rotated-access-token",
+            "refresh_token":"rotated-refresh-token",
+            "expires_in":3600,
+            "token_type":"Bearer"
+        }))
+        .into_response()
+    }
+
+    async fn mock_oauth_refresh_chat(
+        State(mock): State<OAuthRefreshMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        mock.access_tokens.lock().unwrap().push(token.clone());
+        if token != "rotated-access-token" || mock.reject_rotated_access {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":{"message":"access token rejected"}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "id":"oauth-refresh-test",
+            "object":"chat.completion",
+            "created":1,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"refreshed"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response()
+    }
+
+    async fn mock_oauth_refresh_embeddings(
+        State(mock): State<OAuthRefreshMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        mock.access_tokens.lock().unwrap().push(token.clone());
+        if token != "rotated-access-token" || mock.reject_rotated_access {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":{"message":"access token rejected"}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "object":"list",
+            "data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],
+            "model":body["model"],
+            "usage":{"prompt_tokens":1,"total_tokens":1}
+        }))
+        .into_response()
     }
 
     async fn mock_completion_chat(
@@ -4993,6 +5272,57 @@ mod tests {
         }
     }
 
+    fn oauth_refresh_config(base_url: &str, token_url: &str) -> AppConfig {
+        let mut provider = combo_provider(
+            "oauth-provider",
+            "OAuth provider",
+            base_url,
+            ApiFormat::OpenAi,
+            "oauth-model",
+            "upstream-model",
+        );
+        provider.accounts = vec![CredentialAccount {
+            id: "oauth-account".to_owned(),
+            name: "OAuth account".to_owned(),
+            enabled: true,
+            priority: 0,
+            api_key: None,
+            oauth: Some(OAuthConfig {
+                access_token: Some("rejected-access-token".to_owned()),
+                refresh_token: Some("initial-refresh-token".to_owned()),
+                token_url: Some(token_url.to_owned()),
+                client_id: Some("oauth-test-client".to_owned()),
+                client_secret: Some("oauth-test-secret".to_owned()),
+                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                ..OAuthConfig::default()
+            }),
+        }];
+        AppConfig {
+            providers: vec![provider],
+            ..AppConfig::default()
+        }
+    }
+
+    async fn serve_oauth_refresh_mock(
+        mock: OAuthRefreshMockState,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/token", post(mock_oauth_refresh_endpoint))
+                    .route("/v1/chat/completions", post(mock_oauth_refresh_chat))
+                    .route("/v1/embeddings", post(mock_oauth_refresh_embeddings))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
     #[tokio::test]
     async fn account_auth_failure_falls_back_and_credentials_are_redacted() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -5083,6 +5413,283 @@ mod tests {
         assert!(body.contains("[redacted]"));
         assert!(!body.contains("bad-account-secret"));
         assert!(!body.contains("good-account-secret"));
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_auth_rejection_refreshes_once_retries_and_persists_rotated_tokens() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token")),
+            config_path.clone(),
+        );
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"oauth-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["choices"][0]["message"]["content"],
+            "refreshed"
+        );
+        assert_eq!(
+            *mock.access_tokens.lock().unwrap(),
+            ["rejected-access-token", "rotated-access-token"]
+        );
+        assert_eq!(
+            *mock.refresh_tokens.lock().unwrap(),
+            ["initial-refresh-token"]
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let config = state.config_snapshot().await;
+        let oauth = config.providers[0].accounts[0].oauth.as_ref().unwrap();
+        assert_eq!(oauth.access_token.as_deref(), Some("rotated-access-token"));
+        assert_eq!(
+            oauth.refresh_token.as_deref(),
+            Some("rotated-refresh-token")
+        );
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let persisted_oauth = persisted.providers[0].accounts[0].oauth.as_ref().unwrap();
+        assert_eq!(
+            persisted_oauth.access_token.as_deref(),
+            Some("rotated-access-token")
+        );
+        assert_eq!(
+            persisted_oauth.refresh_token.as_deref(),
+            Some("rotated-refresh-token")
+        );
+        std::fs::remove_file(config_path).unwrap();
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn embeddings_auth_rejection_refreshes_and_replays_once() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-embeddings-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token")),
+            config_path.clone(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"oauth-model","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["data"][0]["embedding"], json!([0.1, 0.2]));
+        assert_eq!(
+            *mock.access_tokens.lock().unwrap(),
+            ["rejected-access-token", "rotated-access-token"]
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        std::fs::remove_file(config_path).unwrap();
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn responses_auth_rejection_refreshes_and_preserves_response_translation() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-responses-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token")),
+            config_path.clone(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"oauth-model","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["object"], "response");
+        assert_eq!(body["output"][0]["content"][0]["text"], "refreshed");
+        assert_eq!(
+            *mock.access_tokens.lock().unwrap(),
+            ["rejected-access-token", "rotated-access-token"]
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        std::fs::remove_file(config_path).unwrap();
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_oauth_auth_rejections_share_one_refresh_exchange() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::from_millis(40),
+            reject_rotated_access: false,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token")),
+            config_path.clone(),
+        );
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let state = state.clone();
+            requests.push(tokio::spawn(async move {
+                app(state)
+                    .oneshot(json_request(
+                        "POST",
+                        "/v1/chat/completions",
+                        &json!({"model":"oauth-model","messages":[{"role":"user","content":"hello"}]}),
+                    ))
+                    .await
+                    .unwrap()
+                    .status()
+            }));
+        }
+        for request in requests {
+            assert_eq!(request.await.unwrap(), StatusCode::OK);
+        }
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(mock.refresh_tokens.lock().unwrap().len(), 1);
+        let seen_tokens = mock.access_tokens.lock().unwrap();
+        assert!(seen_tokens.len() >= 8);
+        assert!(
+            seen_tokens
+                .iter()
+                .any(|token| token == "rotated-access-token")
+        );
+        assert!(
+            seen_tokens.iter().all(|token| {
+                token == "rejected-access-token" || token == "rotated-access-token"
+            })
+        );
+        drop(seen_tokens);
+        std::fs::remove_file(config_path).unwrap();
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_failure_does_not_replay_the_rejected_request() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::SERVICE_UNAVAILABLE)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token")),
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"oauth-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            *mock.access_tokens.lock().unwrap(),
+            ["rejected-access-token"]
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_refreshed_oauth_token_is_not_retried_recursively() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: true,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-bounded-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token")),
+            config_path.clone(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"oauth-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            *mock.access_tokens.lock().unwrap(),
+            ["rejected-access-token", "rotated-access-token"]
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        std::fs::remove_file(config_path).unwrap();
         upstream.abort();
     }
 
