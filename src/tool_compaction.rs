@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MIN_TOOL_RESULT_BYTES_FOR_COMPACTION: usize = 1024;
 const MAX_GREP_MATCHES_PER_FILE: usize = 10;
@@ -10,6 +10,10 @@ const MAX_GO_TEST_JSON_BYTES: usize = 10 * 1024 * 1024;
 const MAX_DEDUP_LOG_BYTES: usize = 10 * 1024 * 1024;
 const AUTO_DETECT_PREFIX_BYTES: usize = 1024;
 const MAX_AUTO_DETECT_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_NUMBERED_READ_BYTES: usize = 10 * 1024 * 1024;
+const NUMBERED_READ_HEAD_LINES: usize = 120;
+const NUMBERED_READ_TAIL_LINES: usize = 60;
+const NUMBERED_READ_MIN_LINES: usize = 250;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -32,6 +36,7 @@ enum CommandAwareFilter {
     Find,
     Tree,
     Ls,
+    NumberedRead,
 }
 
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
@@ -83,6 +88,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 CommandAwareFilter::Find => compact_find_output(&compacted),
                 CommandAwareFilter::Tree => compact_tree_output(&compacted),
                 CommandAwareFilter::Ls => compact_ls_long_output(&compacted),
+                CommandAwareFilter::NumberedRead => compact_numbered_read_output(&compacted),
             };
             if let Some(filtered) = filtered {
                 if auto_detected_filter && filtered.len() >= input_bytes {
@@ -102,6 +108,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                         | CommandAwareFilter::Find
                         | CommandAwareFilter::Tree
                         | CommandAwareFilter::Ls
+                        | CommandAwareFilter::NumberedRead
                 )
             {
                 preserve_raw = true;
@@ -373,6 +380,23 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
     }
     if program == "ls" {
         return classify_ls_options(parts).then_some(CommandAwareFilter::Ls);
+    }
+    if program == "nl" {
+        let mut numbers_blank_lines = false;
+        for option in parts {
+            if matches!(option, "-ba" | "--body-numbering=a") {
+                numbers_blank_lines = true;
+                continue;
+            }
+            if option == "--" {
+                break;
+            }
+            if option.starts_with('-') {
+                return None;
+            }
+            break;
+        }
+        return numbers_blank_lines.then_some(CommandAwareFilter::NumberedRead);
     }
     match (Some(program), parts.next()) {
         (Some("cargo"), Some("test")) if is_plain_cargo_test_command(command) => {
@@ -785,6 +809,70 @@ fn compact_go_package(name: &str) -> &str {
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or(name)
+}
+
+fn compact_numbered_read_output(text: &str) -> Option<String> {
+    if text.len() > MAX_NUMBERED_READ_BYTES || text.contains('\r') {
+        return None;
+    }
+
+    let has_final_newline = text.ends_with('\n');
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let mut head = Vec::with_capacity(NUMBERED_READ_HEAD_LINES);
+    let mut tail = VecDeque::with_capacity(NUMBERED_READ_TAIL_LINES);
+    let mut previous_number = None;
+    let mut line_count = 0usize;
+
+    for line in body.split('\n') {
+        let number = numbered_read_line_number(line)?;
+        if previous_number.is_some_and(|previous: usize| previous.checked_add(1) != Some(number)) {
+            return None;
+        }
+        previous_number = Some(number);
+        line_count += 1;
+
+        if head.len() < NUMBERED_READ_HEAD_LINES {
+            head.push(line);
+        } else {
+            if tail.len() == NUMBERED_READ_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+    }
+
+    if line_count < NUMBERED_READ_MIN_LINES {
+        return None;
+    }
+    let omitted = line_count - head.len() - tail.len();
+    let marker = format!("... +{omitted} lines truncated (file continues)");
+    let mut output = String::new();
+    for line in head
+        .iter()
+        .copied()
+        .chain(std::iter::once(marker.as_str()))
+        .chain(tail.iter().copied())
+    {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(line);
+    }
+    if has_final_newline {
+        output.push('\n');
+    }
+
+    (output.len() < text.len()).then_some(output)
+}
+
+fn numbered_read_line_number(line: &str) -> Option<usize> {
+    let line = line.trim_start_matches([' ', '\t']);
+    let number_end = line.bytes().take_while(u8::is_ascii_digit).count();
+    if number_end == 0 || !matches!(line.as_bytes().get(number_end), Some(b'\t' | b'|')) {
+        return None;
+    }
+    let number = line.get(..number_end)?.parse::<usize>().ok()?;
+    (number > 0).then_some(number)
 }
 
 fn compact_pytest_output(text: &str) -> Option<String> {
@@ -1802,6 +1890,24 @@ mod tests {
         json!({"messages":[{"role":"tool","tool_call_id":"orphaned-call","content":output}]})
     }
 
+    fn numbered_read_request(command: &str, output: String) -> Value {
+        json!({"messages":[
+            {"role":"assistant","tool_calls":[{
+                "id":"call-numbered-read",
+                "type":"function",
+                "function":{"name":"run_command","arguments":{"command":command}}
+            }]},
+            {"role":"tool","tool_call_id":"call-numbered-read","content":output}
+        ]})
+    }
+
+    fn numbered_read_output(lines: usize) -> String {
+        (1..=lines)
+            .map(|number| format!("{number:>6}\tline_{number:03}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn duplicate_log_filter_is_opt_in_scoped_and_counts_removed_lines() {
         let line = "2026-12-10T00:00:00Z worker[42]: retrying transaction id=abc\n";
@@ -1845,6 +1951,74 @@ mod tests {
         let stats = compact_tool_results(&mut unrelated, true);
         assert_eq!(stats, ToolCompactionStats::default());
         assert_eq!(unrelated["messages"][1]["content"], output);
+    }
+
+    #[test]
+    fn numbered_read_keeps_head_and_tail_only_for_explicit_all_line_numbered_command() {
+        let output = format!("{}\n", numbered_read_output(300));
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let original_len = output.len();
+        let mut body = numbered_read_request("nl -ba src/main.rs", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("     1\tline_001\n"));
+        assert!(
+            compacted.contains("   120\tline_120\n... +120 lines truncated (file continues)\n")
+        );
+        assert!(!compacted.contains("   121\tline_121"));
+        assert!(compacted.contains("   241\tline_241"));
+        assert!(compacted.ends_with("   300\tline_300\n"));
+        assert!(compacted.len() < original_len);
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.input_bytes, original_len);
+        assert_eq!(stats.output_bytes, compacted.len());
+    }
+
+    #[test]
+    fn numbered_read_rejects_ambiguous_commands_malformed_lines_and_unbounded_input() {
+        assert!(matches!(
+            classify_command("nl -ba src/main.rs"),
+            Some(CommandAwareFilter::NumberedRead)
+        ));
+        assert!(matches!(
+            classify_command("nl --body-numbering=a src/main.rs"),
+            Some(CommandAwareFilter::NumberedRead)
+        ));
+        for command in [
+            "nl src/main.rs",
+            "nl -b a src/main.rs",
+            "nl -ba file | head -n 20",
+        ] {
+            assert!(classify_command(command).is_none());
+        }
+
+        let valid = numbered_read_output(300);
+        let gap = valid.replace("   200\tline_200", "   201\tline_200");
+        assert!(compact_numbered_read_output(&gap).is_none());
+
+        let mixed = valid.replacen("   200\tline_200", "unrecognized line", 1);
+        assert!(compact_numbered_read_output(&mixed).is_none());
+        assert!(compact_numbered_read_output(&valid.replace('\n', "\r\n")).is_none());
+        assert!(compact_numbered_read_output(&numbered_read_output(249)).is_none());
+        assert!(compact_numbered_read_output(&"x".repeat(MAX_NUMBERED_READ_BYTES + 1)).is_none());
+
+        let mut disabled = numbered_read_request("nl -ba src/main.rs", valid.clone());
+        let stats = compact_tool_results(&mut disabled, false);
+        assert_eq!(disabled["messages"][1]["content"], valid);
+        assert_eq!(stats, ToolCompactionStats::default());
+    }
+
+    #[test]
+    fn numbered_read_is_not_lossily_autodetected_without_explicit_command_metadata() {
+        let output = numbered_read_output(300);
+        let mut body = tool_result_request(output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+
+        assert_eq!(body["messages"][0]["content"], output);
+        assert_eq!(stats, ToolCompactionStats::default());
     }
 
     #[test]
