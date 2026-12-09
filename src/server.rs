@@ -5,6 +5,7 @@ use crate::{
         OAuthConfig, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput,
         Tier,
     },
+    network,
     oauth::{
         CALLBACK_PATH, FLOW_TTL, PendingOAuth, build_authorization_url, parse_callback_query,
         pkce_challenge, validate_callback_host, validate_endpoint, validate_redirect_uri,
@@ -31,7 +32,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, net::IpAddr, time::Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 pub fn app(state: AppState) -> Router {
@@ -1221,28 +1225,32 @@ async fn delete_combo(
 }
 
 fn validate_base_url(value: &str) -> Result<(), String> {
+    if value.len() > 2_048 {
+        return Err("Provider base URL is too long".to_owned());
+    }
     let parsed =
         url::Url::parse(value).map_err(|_| "Enter a valid provider base URL".to_owned())?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Do not put credentials in the URL; use the API key field".to_owned());
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() || parsed.host().is_none() {
+        return Err(
+            "Provider base URL must include a host and must not contain a query or fragment"
+                .to_owned(),
+        );
+    }
     match parsed.scheme() {
         "https" => Ok(()),
-        "http" => {
-            let host = parsed.host_str().unwrap_or_default();
-            let loopback = host == "localhost"
-                || host == "127.0.0.1"
-                || host == "[::1]"
-                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-            if loopback {
-                Ok(())
-            } else {
-                Err(
-                    "Use HTTPS for remote providers; plain HTTP is allowed only for localhost"
-                        .to_owned(),
-                )
-            }
+        "http"
+            if parsed
+                .host()
+                .is_some_and(|host| network::is_loopback_host(&host)) =>
+        {
+            Ok(())
         }
+        "http" => Err(
+            "Use HTTPS for remote providers; plain HTTP is allowed only for localhost".to_owned(),
+        ),
         _ => Err("Provider URL must use HTTPS (or HTTP on localhost)".to_owned()),
     }
 }
@@ -1801,7 +1809,52 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
             cloned
         };
         let url = endpoint(&provider.base_url, provider.format, false);
-        let mut request = state.0.client.post(url).json(&upstream_body);
+        let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                let policy_rejection = failure.is_policy_rejection();
+                last_status = StatusCode::BAD_GATEWAY;
+                last_error = if policy_rejection {
+                    format!(
+                        "Provider '{}' endpoint is blocked by network policy",
+                        provider.name
+                    )
+                } else {
+                    format!("Provider '{}' could not be resolved", provider.name)
+                };
+                last_retry_after_seconds = None;
+                if !policy_rejection {
+                    state.mark_provider_failure(&provider.id, None).await;
+                    blocked_providers.insert(provider.id.clone());
+                    last_retry_after_seconds = state
+                        .provider_runtime_status(&provider.id)
+                        .await
+                        .cooldown_remaining_seconds;
+                }
+                tracing::warn!(
+                    provider_id = %provider.id,
+                    failure = ?failure,
+                    "provider endpoint rejected before network request"
+                );
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        None,
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some(if policy_rejection {
+                            "endpoint_policy"
+                        } else {
+                            "endpoint_resolution"
+                        }),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let mut request = client.post(url).json(&upstream_body);
         request = auth_headers(request, provider.format, &token);
         let upstream = match request.send().await {
             Ok(response) => response,
@@ -2274,11 +2327,10 @@ async fn credential_for_single(mut provider: Provider) -> Result<(Provider, Stri
         if let Some(value) = oauth.client_secret.as_deref() {
             form.push(("client_secret", value.to_owned()));
         }
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| "OAuth token refresh client could not be initialized".to_owned())?;
+        let (client, parsed_token_url) =
+            network::prepare_client(parsed_token_url.as_str(), Duration::from_secs(15))
+                .await
+                .map_err(|_| "OAuth token endpoint is blocked or unavailable".to_owned())?;
         let response = client
             .post(parsed_token_url)
             .form(&form)
@@ -2392,14 +2444,29 @@ async fn test_provider(
         Ok(credentials) => credentials,
         Err(message) => return error(StatusCode::BAD_GATEWAY, message, "upstream_error"),
     };
-    let request = auth_headers(
-        state
-            .0
-            .client
-            .get(endpoint(&provider.base_url, provider.format, true)),
-        provider.format,
-        &token,
-    );
+    let (client, url) = match network::prepare_client(
+        &endpoint(&provider.base_url, provider.format, true),
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(failure) if failure.is_policy_rejection() => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider endpoint is blocked by network policy",
+                "unsafe_endpoint",
+            );
+        }
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not resolve the provider endpoint",
+                "upstream_error",
+            );
+        }
+    };
+    let request = auth_headers(client.get(url), provider.format, &token);
     match request.send().await {
         Ok(response) => {
             state
@@ -2487,25 +2554,29 @@ async fn discover_provider_models(
             );
         }
     };
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let (client, url) = match network::prepare_client(
+        &endpoint(&provider.base_url, ApiFormat::OpenAi, true),
+        Duration::from_secs(15),
+    )
+    .await
     {
-        Ok(client) => client,
+        Ok(prepared) => prepared,
+        Err(failure) if failure.is_policy_rejection() => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider endpoint is blocked by network policy",
+                "unsafe_endpoint",
+            );
+        }
         Err(_) => {
             return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Model discovery is temporarily unavailable",
-                "server_error",
+                StatusCode::BAD_GATEWAY,
+                "Could not resolve the provider models endpoint",
+                "upstream_error",
             );
         }
     };
-    let request = auth_headers(
-        client.get(endpoint(&provider.base_url, ApiFormat::OpenAi, true)),
-        ApiFormat::OpenAi,
-        &token,
-    );
+    let request = auth_headers(client.get(url), ApiFormat::OpenAi, &token);
     let response = match request.send().await {
         Ok(response) => response,
         Err(_) => {
@@ -2855,14 +2926,11 @@ async fn oauth_callback(
     if let Some(client_secret) = pending_flow.config.client_secret.as_deref() {
         form.push(("client_secret", client_secret.to_owned()));
     }
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return oauth_callback_error(StatusCode::BAD_GATEWAY),
-    };
+    let (client, token_url) =
+        match network::prepare_client(token_url.as_str(), Duration::from_secs(15)).await {
+            Ok(prepared) => prepared,
+            Err(_) => return oauth_callback_error(StatusCode::BAD_GATEWAY),
+        };
     let response = match client.post(token_url).form(&form).send().await {
         Ok(response) if response.status().is_success() => response,
         _ => return oauth_callback_error(StatusCode::BAD_GATEWAY),
@@ -3392,6 +3460,14 @@ mod tests {
             ),
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         );
+    }
+
+    #[test]
+    fn provider_base_urls_reject_query_strings_and_fragments() {
+        assert!(validate_base_url("https://api.example.test/v1").is_ok());
+        assert!(validate_base_url("http://localhost:11434").is_ok());
+        assert!(validate_base_url("https://api.example.test/v1?tenant=x").is_err());
+        assert!(validate_base_url("https://api.example.test/v1#fragment").is_err());
     }
 
     #[tokio::test]

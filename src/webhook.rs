@@ -1,11 +1,8 @@
-use reqwest::{Client, redirect::Policy};
+use crate::network::{self, is_loopback_host, is_public_ip};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    net::{IpAddr, SocketAddr},
-    time::Duration,
-};
-use tokio::net::lookup_host;
+use std::{net::IpAddr, time::Duration};
 use url::{Host, Url};
 
 const MAX_URL_LENGTH: usize = 2_048;
@@ -58,15 +55,15 @@ pub fn validate_target(raw: &str) -> Result<Url, WebhookError> {
     }
     match url.scheme() {
         "https"
-            if match host {
-                Host::Ipv4(address) => is_public_ip(IpAddr::V4(address)),
-                Host::Ipv6(address) => is_public_ip(IpAddr::V6(address)),
+            if match &host {
+                Host::Ipv4(address) => is_public_ip(IpAddr::V4(*address)),
+                Host::Ipv6(address) => is_public_ip(IpAddr::V6(*address)),
                 Host::Domain(_) => true,
             } =>
         {
             Ok(url)
         }
-        "http" if is_loopback_host(host) => Ok(url),
+        "http" if is_loopback_host(&host) => Ok(url),
         _ => Err(WebhookError::InvalidTarget),
     }
 }
@@ -136,86 +133,16 @@ async fn send_payload(raw_url: &str, payload: &Value) -> Result<u16, WebhookErro
 }
 
 async fn target_client(url: &Url) -> Result<Client, WebhookError> {
-    let host = url.host_str().ok_or(WebhookError::InvalidTarget)?;
-    let port = url
-        .port_or_known_default()
-        .ok_or(WebhookError::InvalidTarget)?;
-    let local_host = is_loopback_host(url.host().ok_or(WebhookError::InvalidTarget)?);
-    let addresses: Vec<SocketAddr> = lookup_host((host, port))
+    network::prepare_client(url.as_str(), REQUEST_TIMEOUT)
         .await
-        .map_err(|_| WebhookError::Unreachable)?
-        .collect();
-    if addresses.is_empty() {
-        return Err(WebhookError::Unreachable);
-    }
-    if local_host {
-        if addresses.iter().any(|address| !address.ip().is_loopback()) {
-            return Err(WebhookError::InvalidTarget);
-        }
-    } else if addresses.iter().any(|address| !is_public_ip(address.ip())) {
-        return Err(WebhookError::InvalidTarget);
-    }
-
-    let mut builder = Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(Policy::none())
-        .no_proxy();
-    if !matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) {
-        builder = builder.resolve_to_addrs(host, &addresses);
-    }
-    builder.build().map_err(|_| WebhookError::Unreachable)
-}
-
-fn is_loopback_host(host: Host<&str>) -> bool {
-    match host {
-        Host::Ipv4(address) => address.is_loopback(),
-        Host::Ipv6(address) => address.is_loopback(),
-        Host::Domain(name) => {
-            let normalized = name.trim_end_matches('.');
-            normalized.eq_ignore_ascii_case("localhost")
-                || normalized.to_ascii_lowercase().ends_with(".localhost")
-        }
-    }
-}
-
-fn is_public_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                || ip.is_unspecified()
-                || a == 0
-                || a >= 224
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 192
-                    && (b == 168 || (b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)))
-                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-                || (a == 203 && b == 0 && c == 113))
-        }
-        IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            let octets = ip.octets();
-            let mapped_v4 = segments[..5] == [0, 0, 0, 0, 0] && segments[5] == 0xffff;
-            if mapped_v4 {
-                return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(
-                    octets[12], octets[13], octets[14], octets[15],
-                )));
+        .map(|(client, _)| client)
+        .map_err(|failure| {
+            if failure.is_policy_rejection() {
+                WebhookError::InvalidTarget
+            } else {
+                WebhookError::Unreachable
             }
-            let global_unicast = segments[0] & 0xe000 == 0x2000;
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_unicast_link_local()
-                || (segments[0] & 0xfe00 == 0xfc00)
-                || !global_unicast
-                || (segments[0] == 0x2001 && (segments[1] == 0x0db8 || segments[1] <= 0x01ff))
-                || segments[0] == 0x2002)
-        }
-    }
+        })
 }
 
 #[cfg(test)]

@@ -99,7 +99,6 @@ pub struct InnerState {
     account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
     metrics: Mutex<UsageMetrics>,
-    pub client: reqwest::Client,
     pub api_key: Option<String>,
     pub admin_token: Option<String>,
     started: Instant,
@@ -141,9 +140,6 @@ impl AppState {
         };
         let usage_db_path = configured_usage_db_path_for(&config_path);
         let usage_db = open_usage_db(&usage_db_path)?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()?;
         Ok(Self(Arc::new(InnerState {
             config: RwLock::new(config),
             config_path,
@@ -155,7 +151,6 @@ impl AppState {
             account_quota_status: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
-            client,
             api_key: env::var("D_ROUTER_API_KEY").ok().filter(|s| !s.is_empty()),
             admin_token: env::var("D_ROUTER_ADMIN_TOKEN")
                 .ok()
@@ -177,7 +172,6 @@ impl AppState {
             account_quota_status: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
-            client: reqwest::Client::new(),
             api_key: None,
             admin_token: None,
             started: Instant::now(),
@@ -1663,7 +1657,6 @@ mod tests {
             account_quota_status: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
-            client: reqwest::Client::new(),
             api_key: None,
             admin_token: None,
             started: Instant::now(),

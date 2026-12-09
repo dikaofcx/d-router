@@ -120,3 +120,7 @@
 Status di tabel tetap mencatat apakah perilaku tersebut teramati/terdokumentasi di upstream 9Router; status itu bukan hitungan implementasi D-router.
 
 - **f100 — implemented in D-router (Rust):** SQLite online backup otomatis sebelum migrasi skema pada database lama; sidecar SHA-256; pemeriksaan `integrity_check`; retensi tiga generasi; dan `d-router restore <backup-path> [database-path]` yang memverifikasi backup sebelum mengganti database. Restore bersifat eksplisit, bukan rollback otomatis.
+
+- **f019 — implemented in D-router (Rust, subset):** jalur provider chat/test/model discovery dan token OAuth memvalidasi seluruh jawaban DNS, menolak endpoint remote yang memuat alamat non-publik, mem-pin DNS yang tervalidasi, serta menonaktifkan redirect dan proxy sistem. Loopback tetap diizinkan untuk model lokal seperti Ollama; allowlist private CIDR untuk jaringan LAN belum termasuk.
+
+  Referensi perilaku lokal: [Ollama Local executor 9Router](https://raw.githubusercontent.com/decolua/9router/master/open-sse/executors/ollama-local.js) membentuk rute `/api/chat`, dan [konfigurasi provider 9Router](https://raw.githubusercontent.com/decolua/9router/master/open-sse/config/providers.js) menetapkan `http://localhost:11434` sebagai default. Kebijakan SSRF di D-router adalah implementasi terpisah, bukan perilaku yang diklaim berasal dari upstream.
