@@ -1,8 +1,8 @@
-# Roadmap backlog dan ledger implementasi: 101 fitur D-router
+# Roadmap backlog dan ledger implementasi: 102 fitur D-router
 
 **Status dokumen:** backlog sintesis riset dan catatan implementasi. Entri **implemented in D-router** hanya ditandai setelah implementasi native Rust, tes, dan dokumentasi diverifikasi. Entri berstatus **implemented (upstream 9Router)** adalah perilaku/kontrak yang teramati atau terdokumentasi di upstream dan belum boleh dianggap tersedia di D-router. Entri **proposal** adalah usulan/derived untuk D-router dan belum terverifikasi sebagai fitur upstream.
 
-**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 101 ID unik (`f001`–`f101`), P1 8, P2 52, P3 41. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
+**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 102 ID unik (`f001`–`f102`), P1 8, P2 52, P3 42. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
 
 | ID | Fitur / inti | Fase | Status | Sumber primer |
 |---|---|---:|---|---|
@@ -107,6 +107,7 @@
 | f099 | **OIDC and SAML dashboard SSO** — Tambahkan OIDC discovery/PKCE dan SAML ACS dengan state/nonce, attribute mapping, secure session cookie, dan rate limits. | P3 | implemented (upstream 9Router) | [https://github.com/decolua/9router/blob/master/src/app/api/auth/oidc/start/route.js](https://github.com/decolua/9router/blob/master/src/app/api/auth/oidc/start/route.js) |
 | f100 | **SQLite migration backup and retention** — Buat backup SQLite sebelum migration, checksum/fsync, retention tiga generasi, dan restore command eksplisit; jangan mengklaim auto-restore. | P3 | implemented (upstream 9Router) | [https://github.com/decolua/9router/blob/master/src/lib/db/backup.js](https://github.com/decolua/9router/blob/master/src/lib/db/backup.js) |
 | f101 | **Pytest failure-context compaction** — Buang preamble sebelum heading `FAILURES`/`ERRORS` yang dikenali, hapus ANSI CSI, dan pertahankan seluruh bagian kegagalan serta tail tanpa pemotongan. | P3 | implemented (upstream 9Router) | [upstream pytest filter](https://raw.githubusercontent.com/decolua/9router/master/open-sse/rtk/filters/pytest.js); [Rust implementation](../src/tool_compaction.rs) |
+| f102 | **Go test JSON failure-context compaction** — Parse NDJSON test2json events, summarize pass/fail/skip and package/build failures, and retain complete diagnostics for failed tests. | P3 | implemented (upstream 9Router) | [upstream Go test filter](https://raw.githubusercontent.com/decolua/9router/master/open-sse/rtk/filters/goTest.js) |
 
 ## Catatan penggunaan
 
@@ -123,6 +124,8 @@ Status di tabel tetap mencatat apakah perilaku tersebut teramati/terdokumentasi 
 - **f100 — implemented in D-router (Rust):** SQLite online backup otomatis sebelum migrasi skema pada database lama; sidecar SHA-256; pemeriksaan `integrity_check`; retensi tiga generasi; dan `d-router restore <backup-path> [database-path]` yang memverifikasi backup sebelum mengganti database. Restore bersifat eksplisit, bukan rollback otomatis.
 
 - **f101 — implemented in D-router (Rust, bounded opt-in subset):** saat cleanup tool-output dan command-aware sama-sama aktif, hanya perintah langsung `pytest` dengan output ≥1 KiB yang diperiksa. Filter membuang preamble hanya jika menemukan heading standar `FAILURES`/`ERRORS`, menghapus escape ANSI CSI, dan mempertahankan seluruh failure details serta tail. Output tanpa heading, command berantai, dan hasil pendek tetap mentah; byte statistik bukan ukuran token.
+
+- **f102 — implemented in D-router (Rust, bounded opt-in subset):** hanya `go test -json` langsung dengan cleanup tool-output dan command-aware aktif yang diproses; ukuran yang diperiksa 1 KiB–10 MiB. Parser NDJSON menerima event `test2json` standar, BOM, dan preamble `go: downloading ...`; ringkasan menghitung pass/fail/skip, test failure, build failure, dan package-level failure. Seluruh output event dari tes gagal, build error untuk build gagal, serta package-level failure dipertahankan tanpa pemotongan. Output tes yang lulus tidak disertakan. Action/JSON malformed atau tidak dikenal serta input di luar batas tetap persis; command lain tidak mendapat filter ini. Byte statistik bukan ukuran token.
 
 - **Smart combo routing (D-router native subset):** strategi `smart` memakai percobaan lokal tujuh hari untuk combo tersebut, mengurutkan dengan batas bawah Wilson 95% pada tingkat sukses lalu p95 latency respons sukses; nilai seri dan cold start mempertahankan urutan target tersimpan. Ini bukan probing provider dan belum mencakup backlog f036–f038 tentang kuota dan capability.
 

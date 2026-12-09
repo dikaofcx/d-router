@@ -6,6 +6,7 @@ const MAX_GREP_MATCHES_PER_FILE: usize = 10;
 const MAX_FIND_FILES_PER_DIRECTORY: usize = 10;
 const MAX_FIND_DIRECTORIES: usize = 20;
 const MAX_LS_ENTRIES: usize = 20_000;
+const MAX_GO_TEST_JSON_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -18,6 +19,7 @@ pub struct ToolCompactionStats {
 enum CommandAwareFilter {
     CargoTest,
     Pytest,
+    GoTestJson,
     GitStatus,
     GitLog,
     GitDiff,
@@ -57,6 +59,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
                 CommandAwareFilter::Pytest => compact_pytest_output(&compacted),
+                CommandAwareFilter::GoTestJson => compact_go_test_json_output(&compacted),
                 CommandAwareFilter::GitStatus => compact_git_status_hints(&compacted),
                 CommandAwareFilter::GitLog => compact_git_log_message_indentation(&compacted),
                 CommandAwareFilter::GitDiff => compact_git_diff_context(&compacted),
@@ -71,6 +74,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 filter,
                 CommandAwareFilter::GitDiff
                     | CommandAwareFilter::Pytest
+                    | CommandAwareFilter::GoTestJson
                     | CommandAwareFilter::Grep
                     | CommandAwareFilter::Find
                     | CommandAwareFilter::Tree
@@ -154,6 +158,20 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
     }
     let mut parts = command.split_whitespace();
     let program = parts.next()?;
+    if program == "go" {
+        if parts.next()? != "test" {
+            return None;
+        }
+        for option in parts {
+            if matches!(option, "-args" | "--") {
+                break;
+            }
+            if option == "-json" {
+                return Some(CommandAwareFilter::GoTestJson);
+            }
+        }
+        return None;
+    }
     if program == "pytest" {
         return Some(CommandAwareFilter::Pytest);
     }
@@ -241,6 +259,263 @@ fn compact_successful_cargo_test_output(text: &str) -> Option<String> {
         }
     }
     (removed && output.len() < text.len()).then_some(output)
+}
+
+#[derive(Default)]
+struct GoTestPackageSummary {
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    failed_tests: Vec<String>,
+    package_output: String,
+    package_failed: bool,
+    build_failed: bool,
+    build_import: Option<String>,
+}
+
+fn go_test_package_index(
+    name: &str,
+    packages: &mut Vec<(String, GoTestPackageSummary)>,
+    indexes: &mut HashMap<String, usize>,
+) -> usize {
+    if let Some(index) = indexes.get(name) {
+        return *index;
+    }
+    let index = packages.len();
+    packages.push((name.to_owned(), GoTestPackageSummary::default()));
+    indexes.insert(name.to_owned(), index);
+    index
+}
+
+fn is_go_test_action(action: &str) -> bool {
+    matches!(
+        action,
+        "run"
+            | "pause"
+            | "cont"
+            | "pass"
+            | "bench"
+            | "fail"
+            | "output"
+            | "skip"
+            | "start"
+            | "build-output"
+            | "build-fail"
+    )
+}
+
+fn parse_go_test_event(line: &str) -> Option<Value> {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
+    let event = serde_json::from_str::<Value>(trimmed).ok()?;
+    if !event.is_object() {
+        return None;
+    }
+    let action = event.get("Action")?.as_str()?;
+    if !is_go_test_action(action) {
+        return None;
+    }
+    for field in ["Package", "Test", "Output", "FailedBuild", "ImportPath"] {
+        if event.get(field).is_some_and(|value| !value.is_string()) {
+            return None;
+        }
+    }
+    if event.get("Elapsed").is_some_and(|value| !value.is_number()) {
+        return None;
+    }
+    if matches!(action, "output" | "build-output")
+        && event.get("Output").and_then(Value::as_str).is_none()
+    {
+        return None;
+    }
+    if action == "build-output" && event.get("ImportPath").and_then(Value::as_str).is_none() {
+        return None;
+    }
+    Some(event)
+}
+
+fn compact_go_test_json_output(text: &str) -> Option<String> {
+    if text.len() > MAX_GO_TEST_JSON_BYTES {
+        return None;
+    }
+
+    let mut events = Vec::new();
+    let mut preamble = Vec::new();
+    let mut saw_test_event = false;
+    for line in text.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("go: downloading ") {
+            preamble.push(line.to_owned());
+            continue;
+        }
+        let event = parse_go_test_event(line)?;
+        saw_test_event |= ["Package", "Test", "Output", "Elapsed", "FailedBuild"]
+            .iter()
+            .any(|field| event.get(field).is_some());
+        events.push(event);
+    }
+    if events.is_empty() || !saw_test_event {
+        return None;
+    }
+
+    let mut packages = Vec::<(String, GoTestPackageSummary)>::new();
+    let mut package_indexes = HashMap::<String, usize>::new();
+    let mut build_output = HashMap::<String, String>::new();
+    let mut test_output = HashMap::<(String, String), String>::new();
+
+    for event in events {
+        let action = event.get("Action").and_then(Value::as_str)?;
+        let package_name = event
+            .get("Package")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        let test_name = event
+            .get("Test")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+
+        if action == "build-output" {
+            let import_path = event.get("ImportPath").and_then(Value::as_str)?;
+            let output = event.get("Output").and_then(Value::as_str)?;
+            build_output
+                .entry(import_path.to_owned())
+                .or_default()
+                .push_str(output);
+            continue;
+        }
+        if action == "build-fail" {
+            continue;
+        }
+        if action == "output" {
+            let output = event.get("Output").and_then(Value::as_str)?;
+            if let Some(test_name) = test_name {
+                test_output
+                    .entry((package_name, test_name.to_owned()))
+                    .or_default()
+                    .push_str(output);
+            } else if !output.is_empty() {
+                let index =
+                    go_test_package_index(&package_name, &mut packages, &mut package_indexes);
+                packages[index].1.package_output.push_str(output);
+            }
+            continue;
+        }
+
+        let index = go_test_package_index(&package_name, &mut packages, &mut package_indexes);
+        let package = &mut packages[index].1;
+        match action {
+            "pass" if test_name.is_some() => package.passed += 1,
+            "skip" if test_name.is_some() => package.skipped += 1,
+            "fail" => {
+                if let Some(test_name) = test_name {
+                    package.failed += 1;
+                    package.failed_tests.push(test_name.to_owned());
+                } else if let Some(import_path) = event
+                    .get("FailedBuild")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                {
+                    package.build_failed = true;
+                    package.build_import = Some(import_path.to_owned());
+                } else {
+                    package.package_failed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let total_passed: usize = packages.iter().map(|(_, package)| package.passed).sum();
+    let total_test_failures: usize = packages.iter().map(|(_, package)| package.failed).sum();
+    let total_skipped: usize = packages.iter().map(|(_, package)| package.skipped).sum();
+    let total_build_failures = packages
+        .iter()
+        .filter(|(_, package)| package.build_failed)
+        .count();
+    let total_package_failures = packages
+        .iter()
+        .filter(|(_, package)| {
+            package.package_failed && package.failed == 0 && !package.build_failed
+        })
+        .count();
+    let total_failures = total_test_failures + total_build_failures + total_package_failures;
+    if total_passed + total_failures + total_skipped == 0 {
+        return None;
+    }
+
+    let mut output = String::new();
+    for line in preamble {
+        output.push_str(&line);
+        output.push('\n');
+    }
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    output.push_str(&format!(
+        "Go test: {total_passed} passed, {total_failures} failed"
+    ));
+    if total_skipped > 0 {
+        output.push_str(&format!(", {total_skipped} skipped"));
+    }
+    output.push_str(&format!(" in {} packages", packages.len()));
+
+    for (name, package) in &packages {
+        if package.package_failed && package.failed == 0 && !package.build_failed {
+            output.push_str(&format!("\n\n{} [FAIL]\n", compact_go_package(name)));
+            append_go_test_output(&mut output, &package.package_output);
+        }
+    }
+    for (name, package) in &packages {
+        if !package.build_failed {
+            continue;
+        }
+        output.push_str(&format!(
+            "\n\n{} [build failed]\n",
+            compact_go_package(name)
+        ));
+        if let Some(import_path) = package.build_import.as_deref()
+            && let Some(errors) = build_output.get(import_path)
+        {
+            append_go_test_output(&mut output, errors);
+        }
+    }
+    for (name, package) in &packages {
+        if package.failed == 0 {
+            continue;
+        }
+        output.push_str(&format!(
+            "\n\n{} ({} passed, {} failed)\n",
+            compact_go_package(name),
+            package.passed,
+            package.failed
+        ));
+        for test_name in &package.failed_tests {
+            output.push_str(&format!("  [FAIL] {test_name}\n"));
+            if let Some(details) = test_output.get(&(name.clone(), test_name.clone())) {
+                append_go_test_output(&mut output, details);
+            }
+        }
+    }
+    Some(output)
+}
+
+fn append_go_test_output(output: &mut String, details: &str) {
+    output.push_str(details);
+    if !details.is_empty() && !details.ends_with('\n') {
+        output.push('\n');
+    }
+}
+
+fn compact_go_package(name: &str) -> &str {
+    name.rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(name)
 }
 
 fn compact_pytest_output(text: &str) -> Option<String> {
@@ -1150,6 +1425,22 @@ mod tests {
         ]})
     }
 
+    fn go_test_request(command: &str, output: String) -> Value {
+        json!({"messages":[
+            {"role":"assistant","tool_calls":[{
+                "id":"call-go-test",
+                "type":"function",
+                "function":{"name":"run_command","arguments":{"command":command}}
+            }]},
+            {"role":"tool","tool_call_id":"call-go-test","content":output}
+        ]})
+    }
+
+    fn append_go_event(output: &mut String, event: Value) {
+        output.push_str(&event.to_string());
+        output.push('\n');
+    }
+
     fn git_request(command: &str, output: String) -> Value {
         json!({"messages":[
             {"role":"assistant","tool_calls":[{
@@ -1307,6 +1598,128 @@ mod tests {
             Some(CommandAwareFilter::Pytest)
         ));
         assert!(classify_command("pytest -q && echo done").is_none());
+    }
+
+    #[test]
+    fn go_test_json_summarizes_passes_and_keeps_entire_failed_test_output() {
+        let mut output = String::from("go: downloading example.com/lib v1.0.0\n\u{feff}");
+        append_go_event(
+            &mut output,
+            json!({"Action":"start","Package":"example.com/project"}),
+        );
+        for index in 0..80 {
+            let test_name = format!("TestPass{index}");
+            append_go_event(
+                &mut output,
+                json!({"Action":"run","Package":"example.com/project","Test":test_name}),
+            );
+            if index == 0 {
+                append_go_event(
+                    &mut output,
+                    json!({"Action":"output","Package":"example.com/project","Test":"TestPass0","Output":"successful test noise\n"}),
+                );
+            }
+            append_go_event(
+                &mut output,
+                json!({"Action":"pass","Package":"example.com/project","Test":test_name,"Elapsed":0.001}),
+            );
+        }
+        let failure_details = format!(
+            "--- FAIL: TestBroken (0.00s)\n    test.go:12: expected complete output\n{}",
+            "    stack frame must remain byte-for-byte  \n".repeat(30)
+        );
+        append_go_event(
+            &mut output,
+            json!({"Action":"output","Package":"example.com/project","Test":"TestBroken","Output":failure_details}),
+        );
+        append_go_event(
+            &mut output,
+            json!({"Action":"fail","Package":"example.com/project","Test":"TestBroken","Elapsed":0.02}),
+        );
+        append_go_event(
+            &mut output,
+            json!({"Action":"skip","Package":"example.com/project","Test":"TestSkipped","Elapsed":0.0}),
+        );
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let mut body = go_test_request("go test -json ./...", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("go: downloading example.com/lib v1.0.0"));
+        assert!(compacted.contains("Go test: 80 passed, 1 failed, 1 skipped in 1 packages"));
+        assert!(compacted.contains("[FAIL] TestBroken"));
+        assert!(compacted.contains(&failure_details));
+        assert!(!compacted.contains("successful test noise"));
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.input_bytes, output.len());
+        assert_eq!(stats.output_bytes, compacted.len());
+    }
+
+    #[test]
+    fn go_test_json_keeps_build_and_package_failure_diagnostics() {
+        let mut output = String::new();
+        for index in 0..80 {
+            append_go_event(
+                &mut output,
+                json!({"Action":"pass","Package":"example.com/healthy","Test":format!("Test{index}"),"Elapsed":0.001}),
+            );
+        }
+        let build_details = "# example.com/broken-build\n./broken.go:9: undefined: MissingSymbol\n";
+        append_go_event(
+            &mut output,
+            json!({"Action":"build-output","ImportPath":"example.com/broken-build","Output":build_details}),
+        );
+        append_go_event(
+            &mut output,
+            json!({"Action":"fail","Package":"example.com/broken-build","FailedBuild":"example.com/broken-build","Elapsed":0.0}),
+        );
+        let package_details = "panic: TestMain failed\ncomplete package diagnostic\n";
+        append_go_event(
+            &mut output,
+            json!({"Action":"output","Package":"example.com/broken-package","Output":package_details}),
+        );
+        append_go_event(
+            &mut output,
+            json!({"Action":"fail","Package":"example.com/broken-package","Elapsed":0.01}),
+        );
+        let mut body = go_test_request("go test -json ./...", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.contains("Go test: 80 passed, 2 failed in 3 packages"));
+        assert!(compacted.contains("broken-build [build failed]"));
+        assert!(compacted.contains(build_details));
+        assert!(compacted.contains("broken-package [FAIL]"));
+        assert!(compacted.contains(package_details));
+        assert_eq!(stats.compacted_results, 1);
+    }
+
+    #[test]
+    fn go_test_json_unknown_or_malformed_events_and_unsafe_commands_stay_raw() {
+        let raw = format!(
+            "{{\"Action\":\"start\",\"Package\":\"example.com/project\"}}\n{{\"Action\":\"future-event\",\"Package\":\"example.com/project\"}}\n{}",
+            "unrecognized output must remain\n".repeat(80)
+        );
+        assert!(raw.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let mut body = go_test_request("go test -json", raw.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], raw);
+        assert_eq!(stats.compacted_results, 0);
+
+        let mut body = go_test_request("go test -json", raw.clone());
+        let stats = compact_tool_results(&mut body, false);
+        assert_eq!(body["messages"][1]["content"], raw);
+        assert_eq!(stats.compacted_results, 0);
+
+        assert!(matches!(
+            classify_command("go test -json ./..."),
+            Some(CommandAwareFilter::GoTestJson)
+        ));
+        assert!(classify_command("go test").is_none());
+        assert!(classify_command("go test -args -json").is_none());
+        assert!(classify_command("go test -json && echo done").is_none());
     }
 
     #[test]
