@@ -624,6 +624,8 @@ async fn list_providers(State(state): State<AppState>, headers: HeaderMap) -> Re
             let mut account_summary = AccountSummary::from(&account);
             account_summary.cooldown_remaining_seconds = runtime.cooldown_remaining_seconds;
             account_summary.consecutive_failures = runtime.consecutive_failures;
+            account_summary.quota_status =
+                state.account_quota_status(&provider.id, &account.id).await;
             summary.accounts.push(account_summary);
         }
         summaries.push(summary);
@@ -697,6 +699,7 @@ async fn list_accounts(
         let mut summary = AccountSummary::from(&account);
         summary.cooldown_remaining_seconds = runtime.cooldown_remaining_seconds;
         summary.consecutive_failures = runtime.consecutive_failures;
+        summary.quota_status = state.account_quota_status(&provider.id, &account.id).await;
         accounts.push(summary);
     }
     Json(json!({"selection":provider.account_selection,"accounts":accounts})).into_response()
@@ -1828,6 +1831,9 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
         state
             .observe_provider_quota(&provider.id, upstream.headers())
             .await;
+        state
+            .observe_account_quota(&provider.id, &account_id, upstream.headers())
+            .await;
         if !status.is_success() {
             let status_code = status.as_u16();
             if account_cooldown_status(status) {
@@ -2179,13 +2185,12 @@ fn auth_headers(
 async fn credential_for(
     state: &AppState,
     provider: Provider,
-) -> Result<(Provider, String), String> {
+) -> Result<(Provider, CredentialAccount, String), String> {
     let (accounts, _) = state.account_candidates(&provider).await;
     let Some(account) = accounts.into_iter().next() else {
         return Err("No enabled credential account is available".to_owned());
     };
-    let (provider, _, token) = credential_for_account(state, provider, account).await?;
-    Ok((provider, token))
+    credential_for_account(state, provider, account).await
 }
 
 async fn credential_for_account(
@@ -2383,8 +2388,8 @@ async fn test_provider(
             "not_found_error",
         );
     };
-    let (provider, token) = match credential_for(&state, provider).await {
-        Ok(pair) => pair,
+    let (provider, account, token) = match credential_for(&state, provider).await {
+        Ok(credentials) => credentials,
         Err(message) => return error(StatusCode::BAD_GATEWAY, message, "upstream_error"),
     };
     let request = auth_headers(
@@ -2399,6 +2404,9 @@ async fn test_provider(
         Ok(response) => {
             state
                 .observe_provider_quota(&provider.id, response.headers())
+                .await;
+            state
+                .observe_account_quota(&provider.id, &account.id, response.headers())
                 .await;
             let status = response.status();
             Json(json!({"ok":status.is_success(),"status":status.as_u16(),"message":if status.is_success() { "Provider responded to a non-billable models check" } else { "Provider returned an error" }})).into_response()
@@ -2469,7 +2477,7 @@ async fn discover_provider_models(
         );
     }
 
-    let (provider, token) = match credential_for(&state, provider).await {
+    let (provider, account, token) = match credential_for(&state, provider).await {
         Ok(credentials) => credentials,
         Err(_) => {
             return error(
@@ -2509,6 +2517,12 @@ async fn discover_provider_models(
         }
     };
     let status = response.status();
+    state
+        .observe_provider_quota(&provider.id, response.headers())
+        .await;
+    state
+        .observe_account_quota(&provider.id, &account.id, response.headers())
+        .await;
     if !status.is_success() {
         return error(
             StatusCode::BAD_GATEWAY,
@@ -4325,6 +4339,14 @@ mod tests {
         let mut config = combo_config("https://provider.example/v1", Vec::new());
         config.providers[0].api_key = Some("legacy-account-secret".to_owned());
         let state = AppState::test_with_config(config, config_path.clone());
+        let mut quota_headers = reqwest::header::HeaderMap::new();
+        quota_headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("17"),
+        );
+        state
+            .observe_account_quota("p-openai", "default", &quota_headers)
+            .await;
 
         let listed = app(state.clone())
             .oneshot(
@@ -4337,6 +4359,7 @@ mod tests {
             .unwrap();
         let listed = response_json(listed).await;
         assert_eq!(listed[0]["accounts"][0]["id"], "default");
+        assert_eq!(listed[0]["accounts"][0]["quota_status"]["remaining"], 17);
         let listed_text = listed.to_string();
         assert!(!listed_text.contains("legacy-account-secret"));
 
@@ -4376,6 +4399,13 @@ mod tests {
             .unwrap();
         let listed = response_json(listed).await;
         assert_eq!(listed["selection"], "priority");
+        let default_account = listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "default")
+            .unwrap();
+        assert_eq!(default_account["quota_status"]["remaining"], 17);
         let edited_account = listed["accounts"]
             .as_array()
             .unwrap()

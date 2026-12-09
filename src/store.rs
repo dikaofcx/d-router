@@ -96,6 +96,7 @@ pub struct InnerState {
     cooldowns: Mutex<HashMap<String, ProviderCooldown>>,
     account_cooldowns: Mutex<HashMap<(String, String), ProviderCooldown>>,
     quota_status: Mutex<HashMap<String, QuotaStatus>>,
+    account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
     metrics: Mutex<UsageMetrics>,
     pub client: reqwest::Client,
@@ -139,6 +140,7 @@ impl AppState {
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
+            account_quota_status: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             client,
@@ -160,6 +162,7 @@ impl AppState {
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
+            account_quota_status: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             client: reqwest::Client::new(),
@@ -274,6 +277,11 @@ impl AppState {
         self.save_config(cfg).await?;
         self.0.cooldowns.lock().await.remove(id);
         self.0.quota_status.lock().await.remove(id);
+        self.0
+            .account_quota_status
+            .lock()
+            .await
+            .retain(|(provider_id, _), _| provider_id != id);
         Ok(true)
     }
 
@@ -320,6 +328,11 @@ impl AppState {
             .account_cooldowns
             .lock()
             .await
+            .remove(&(provider_id.to_owned(), account_id.clone()));
+        self.0
+            .account_quota_status
+            .lock()
+            .await
             .remove(&(provider_id.to_owned(), account_id));
         Ok(true)
     }
@@ -342,6 +355,11 @@ impl AppState {
         self.save_config(cfg).await?;
         self.0
             .account_cooldowns
+            .lock()
+            .await
+            .remove(&(provider_id.to_owned(), account_id.to_owned()));
+        self.0
+            .account_quota_status
             .lock()
             .await
             .remove(&(provider_id.to_owned(), account_id.to_owned()));
@@ -977,6 +995,34 @@ impl AppState {
     pub async fn provider_quota_status(&self, provider_id: &str) -> Option<QuotaStatus> {
         self.0.quota_status.lock().await.get(provider_id).cloned()
     }
+
+    pub async fn observe_account_quota(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        let key = (provider_id.to_owned(), account_id.to_owned());
+        let mut statuses = self.0.account_quota_status.lock().await;
+        let status = statuses.entry(key.clone()).or_default();
+        let updated = status.observe_headers(headers, Utc::now());
+        if !updated && status.is_empty() {
+            statuses.remove(&key);
+        }
+    }
+
+    pub async fn account_quota_status(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> Option<QuotaStatus> {
+        self.0
+            .account_quota_status
+            .lock()
+            .await
+            .get(&(provider_id.to_owned(), account_id.to_owned()))
+            .cloned()
+    }
 }
 
 pub fn hash_client_api_key(secret: &str) -> String {
@@ -1599,6 +1645,7 @@ mod tests {
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
+            account_quota_status: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             client: reqwest::Client::new(),
@@ -2432,5 +2479,109 @@ mod tests {
             Some(9)
         );
         assert!(state.provider_quota_status("provider-b").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn account_quota_status_is_scoped_to_provider_and_account() {
+        let state = test_state();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("4"),
+        );
+        state
+            .observe_account_quota("provider-a", "account-one", &headers)
+            .await;
+
+        assert_eq!(
+            state
+                .account_quota_status("provider-a", "account-one")
+                .await
+                .and_then(|status| status.remaining),
+            Some(4)
+        );
+        assert!(
+            state
+                .account_quota_status("provider-a", "account-two")
+                .await
+                .is_none()
+        );
+        assert!(
+            state
+                .account_quota_status("provider-b", "account-one")
+                .await
+                .is_none()
+        );
+        assert!(state.provider_quota_status("provider-a").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn account_quota_is_cleared_when_account_or_provider_is_removed_or_replaced() {
+        let mut provider = test_provider("provider-a");
+        provider.accounts = vec![account("account-a", 0)];
+        let config = AppConfig {
+            providers: vec![provider, test_provider("provider-b")],
+            ..AppConfig::default()
+        };
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-account-quota-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::test_with_config(config, config_path.clone());
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("7"),
+        );
+
+        state
+            .observe_account_quota("provider-a", "account-a", &headers)
+            .await;
+        assert!(
+            state
+                .account_quota_status("provider-a", "account-a")
+                .await
+                .is_some()
+        );
+        assert!(
+            state
+                .replace_account("provider-a", account("account-a", 1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .account_quota_status("provider-a", "account-a")
+                .await
+                .is_none()
+        );
+
+        state
+            .observe_account_quota("provider-a", "account-a", &headers)
+            .await;
+        assert!(
+            state
+                .delete_account("provider-a", "account-a")
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .account_quota_status("provider-a", "account-a")
+                .await
+                .is_none()
+        );
+
+        state
+            .observe_account_quota("provider-a", "stale-account", &headers)
+            .await;
+        assert!(state.delete_provider("provider-a").await.unwrap());
+        assert!(
+            state
+                .account_quota_status("provider-a", "stale-account")
+                .await
+                .is_none()
+        );
+        let _ = std::fs::remove_file(config_path);
     }
 }

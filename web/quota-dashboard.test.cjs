@@ -43,6 +43,32 @@ test('keeps providers without standard quota headers visible as no snapshot', ()
   assert.match(result.rows[0], /Disabled/);
 });
 
+test('shows provider and account snapshots separately without inheriting provider quota', () => {
+  const result = buildDashboard([{
+    name: 'Shared lane', enabled: true, tier: 'cheap', priority: 1,
+    quota_status: { remaining: 90, limit: 100, updated_at: new Date(now - 5_000).toISOString() },
+    accounts: [
+      {
+        name: 'Account one', enabled: true,
+        quota_status: { remaining: 3, limit: 20, updated_at: new Date(now - 2_000).toISOString() },
+      },
+      { name: 'Account two', enabled: true, cooldown_remaining_seconds: 35 },
+    ],
+  }], now);
+
+  assert.equal(result.providerCount, 1);
+  assert.equal(result.reportedCount, 2);
+  assert.equal(result.cooldownCount, 1);
+  assert.equal(result.rows.length, 3);
+  assert.match(result.rows[0], /Shared lane/);
+  assert.match(result.rows[0], /90 \/ 100/);
+  assert.match(result.rows[1], /Account one/);
+  assert.match(result.rows[1], /3 \/ 20/);
+  assert.match(result.rows[2], /Account two/);
+  assert.match(result.rows[2], /No snapshot/);
+  assert.match(result.rows[2], /Cooling · 35s/);
+});
+
 test('escapes provider-controlled text and treats invalid dates as missing', () => {
   const result = buildDashboard([{
     name: '<img src=x onerror=alert(1)>', enabled: true,

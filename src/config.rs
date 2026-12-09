@@ -302,6 +302,7 @@ pub struct AccountSummary {
     pub oauth_configured: bool,
     pub cooldown_remaining_seconds: Option<u64>,
     pub consecutive_failures: u32,
+    pub quota_status: Option<QuotaStatus>,
 }
 
 impl From<&CredentialAccount> for AccountSummary {
@@ -339,6 +340,7 @@ impl From<&CredentialAccount> for AccountSummary {
             }),
             cooldown_remaining_seconds: None,
             consecutive_failures: 0,
+            quota_status: None,
         }
     }
 }

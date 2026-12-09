@@ -1401,7 +1401,7 @@
     const cooldown = Number(account.cooldown_remaining_seconds || 0);
     const auth = account.oauth_enabled ? 'OAuth credentials' : (account.oauth_configured ? 'OAuth setup' : (account.has_api_key ? 'API key saved' : 'No API key'));
     const state = cooldown > 0 ? `cooldown · ${cooldown}s` : (account.enabled ? 'enabled' : 'disabled');
-    return `<article class="account-row"><div class="account-row-copy"><strong>${escapeHtml(account.name)}</strong><small>${escapeHtml(auth)} · ${escapeHtml(state)} · priority ${Number(account.priority || 0)}</small></div><div class="account-row-actions"><button class="mini-button edit-account" type="button" data-id="${escapeHtml(account.id)}">Edit</button><button class="mini-button danger delete-account" type="button" data-id="${escapeHtml(account.id)}" aria-label="Delete account ${escapeHtml(account.name)}">Delete</button></div></article>`;
+    return `<article class="account-row"><div class="account-row-copy"><strong>${escapeHtml(account.name)}</strong><small>${escapeHtml(auth)} · ${escapeHtml(state)} · priority ${Number(account.priority || 0)}</small>${quotaMarkup(account.quota_status)}</div><div class="account-row-actions"><button class="mini-button edit-account" type="button" data-id="${escapeHtml(account.id)}">Edit</button><button class="mini-button danger delete-account" type="button" data-id="${escapeHtml(account.id)}" aria-label="Delete account ${escapeHtml(account.name)}">Delete</button></div></article>`;
   }
 
   function resetAccountForm() {
