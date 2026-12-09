@@ -12,11 +12,12 @@ use crate::{
     },
     quota::retry_after_delay,
     store::{ApiRequestAccess, AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
-    streaming::{StreamMode, relay, relay_legacy, track_usage},
+    streaming::{StreamMode, relay, relay_legacy, relay_responses, track_usage},
     tool_compaction::compact_tool_results,
     translate::{
         anthropic_to_openai, anthropic_to_openai_response, chat_completion_to_legacy,
-        legacy_completion_to_chat, openai_to_anthropic_request, openai_to_anthropic_response,
+        chat_completion_to_responses, legacy_completion_to_chat, openai_to_anthropic_request,
+        openai_to_anthropic_response, responses_request_to_chat,
     },
     webhook::{self, AlertBatchInput, WebhookError, WebhookTargetInput},
 };
@@ -140,6 +141,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/responses", post(responses))
         .route("/v1/messages", post(anthropic_messages))
         .with_state(state)
 }
@@ -1925,6 +1927,120 @@ async fn legacy_completion_response(response: Response) -> Response {
         }
     };
     parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
+}
+
+async fn responses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    let mut body = match responses_request_to_chat(&input) {
+        Ok(body) => body,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    if let Err(message) = normalize_request(&mut body, &state).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if !access.allows_model(&requested_model) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        );
+    }
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if streaming {
+        body["stream_options"] = json!({"include_usage":true});
+    }
+    let response = execute_chat(state, body, false).await;
+    if streaming {
+        responses_stream(response, requested_model)
+    } else {
+        responses_response(response, &requested_model).await
+    }
+}
+
+fn responses_stream(response: Response, model: String) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    parts
+        .headers
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    parts
+        .headers
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let stream = relay_responses(
+        body.into_data_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other)),
+        model,
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+async fn responses_response(response: Response, model: &str) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not read the Chat Completions response",
+                "upstream_error",
+            );
+        }
+    };
+    let chat_response: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider returned an invalid Chat Completions response",
+                "upstream_error",
+            );
+        }
+    };
+    let response = match chat_completion_to_responses(&chat_response, model) {
+        Ok(value) => value,
+        Err(message) => return error(StatusCode::BAD_GATEWAY, message, "upstream_error"),
+    };
+    let body = match serde_json::to_vec(&response) {
+        Ok(body) => body,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not encode the Responses API response",
+                "upstream_error",
+            );
+        }
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     Response::from_parts(parts, Body::from(body))
 }
 
@@ -3948,6 +4064,61 @@ mod tests {
         .into_response()
     }
 
+    async fn mock_responses_chat(
+        State(requests): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        requests.lock().unwrap().push(body.clone());
+        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+            return mock_sse_response(
+                "data: {\"id\":\"chatcmpl-response-stream\",\"created\":42,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_weather\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\"}}]},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Paris\\\"}\"}}]},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n\
+                 data: [DONE]\n\n",
+            );
+        }
+        Json(json!({
+            "id":"chatcmpl-response-nonstream",
+            "object":"chat.completion",
+            "created":42,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"Responses adapter ok","tool_calls":[{"id":"call_weather","type":"function","function":{"name":"lookup","arguments":r#"{"city":"Paris"}"#}}]},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}
+        }))
+        .into_response()
+    }
+
+    async fn mock_responses_anthropic(
+        State(requests): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        requests.lock().unwrap().push(body.clone());
+        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+            return mock_sse_response(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-responses-anthropic\",\"usage\":{\"input_tokens\":8}}}\n\n\
+                 event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                 event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"anthropic response ok\"}}\n\n\
+                 event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                 event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n\
+                 event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            );
+        }
+        Json(json!({
+            "id":"msg-responses-anthropic",
+            "type":"message",
+            "role":"assistant",
+            "model":body["model"],
+            "content":[{"type":"text","text":"anthropic response ok"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":8,"output_tokens":2}
+        }))
+        .into_response()
+    }
+
     async fn mock_account_chat(
         State(mock): State<AccountMockState>,
         headers: HeaderMap,
@@ -5750,6 +5921,226 @@ mod tests {
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(limited.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(upstream_requests.lock().unwrap().len(), 2);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn responses_route_adapts_openai_and_anthropic_with_managed_key_policies() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_requests = Arc::new(Mutex::new(Vec::new()));
+        let captured_requests = upstream_requests.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_responses_chat))
+                    .route("/v1/messages", post(mock_responses_anthropic))
+                    .with_state(captured_requests),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client_secret = "responses-client-key";
+        let mut config = combo_config(&format!("http://{upstream_address}/v1"), Vec::new());
+        config.require_api_key = true;
+        config.client_api_keys.push(ClientApiKey {
+            id: "responses-client".to_owned(),
+            name: "Responses client".to_owned(),
+            prefix: "drk_responses".to_owned(),
+            key_hash: hash_client_api_key(client_secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: vec!["primary".to_owned(), "backup".to_owned()],
+            requests_per_minute: Some(4),
+        });
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let unauthorized_response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"primary","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_response.status(), StatusCode::UNAUTHORIZED);
+
+        let disallowed_model = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"blocked","input":"hello"}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(disallowed_model.status(), StatusCode::FORBIDDEN);
+
+        let unsupported_input = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"primary","input":[{"type":"input_image","image_url":"https://example.com/image.png"}]}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unsupported_input.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream_requests.lock().unwrap().is_empty());
+
+        let completed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({
+                    "model":"primary",
+                    "instructions":"Be concise",
+                    "input":[{"role":"user","content":[{"type":"input_text","text":"Look up Paris"}]}],
+                    "max_output_tokens":40,
+                    "tools":[{"type":"function","name":"lookup","description":"Look up a city","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}],
+                    "tool_choice":{"type":"function","name":"lookup"}
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), StatusCode::OK);
+        let completed = response_json(completed).await;
+        assert_eq!(completed["object"], "response");
+        assert_eq!(completed["model"], "primary");
+        assert_eq!(completed["status"], "completed");
+        assert_eq!(completed["output"][0]["type"], "message");
+        assert_eq!(
+            completed["output"][0]["content"][0]["text"],
+            "Responses adapter ok"
+        );
+        assert_eq!(completed["output"][1]["type"], "function_call");
+        assert_eq!(completed["output"][1]["call_id"], "call_weather");
+        assert_eq!(completed["output"][1]["arguments"], "{\"city\":\"Paris\"}");
+        assert_eq!(completed["usage"]["input_tokens"], 5);
+        assert_eq!(completed["usage"]["output_tokens"], 6);
+        {
+            let captured = upstream_requests.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0]["model"], "first-upstream");
+            assert_eq!(captured[0]["messages"][0]["role"], "system");
+            assert_eq!(captured[0]["messages"][0]["content"], "Be concise");
+            assert_eq!(captured[0]["messages"][1]["content"], "Look up Paris");
+            assert_eq!(captured[0]["max_tokens"], 40);
+            assert_eq!(captured[0]["tools"][0]["function"]["name"], "lookup");
+            assert_eq!(captured[0]["tool_choice"]["function"]["name"], "lookup");
+        }
+
+        let streamed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"primary","input":"stream text and a tool call","stream":true}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(streamed.status(), StatusCode::OK);
+        assert!(
+            streamed.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        let bytes = axum::body::to_bytes(streamed.into_body(), 32_768)
+            .await
+            .unwrap();
+        let streamed_body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(streamed_body.contains("event: response.output_text.delta"));
+        assert!(streamed_body.contains("event: response.function_call_arguments.delta"));
+        assert_eq!(
+            streamed_body.matches("event: response.completed").count(),
+            1
+        );
+        let completed_event = streamed_body
+            .split("\n\n")
+            .filter_map(|frame| {
+                frame.lines().find_map(|line| {
+                    line.strip_prefix("data: ")
+                        .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                })
+            })
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(completed_event["response"]["model"], "primary");
+        assert_eq!(
+            completed_event["response"]["output"][0]["content"][0]["text"],
+            "hello world"
+        );
+        assert_eq!(
+            completed_event["response"]["output"][1]["arguments"],
+            "{\"city\":\"Paris\"}"
+        );
+        assert_eq!(completed_event["response"]["usage"]["input_tokens"], 3);
+        {
+            let captured = upstream_requests.lock().unwrap();
+            assert_eq!(captured.len(), 2);
+            assert_eq!(captured[1]["stream"], true);
+            assert_eq!(captured[1]["stream_options"]["include_usage"], true);
+        }
+
+        let anthropic = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"backup","input":"Anthropic adapter","max_output_tokens":24}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anthropic.status(), StatusCode::OK);
+        let anthropic = response_json(anthropic).await;
+        assert_eq!(anthropic["model"], "backup");
+        assert_eq!(
+            anthropic["output"][0]["content"][0]["text"],
+            "anthropic response ok"
+        );
+        assert_eq!(anthropic["usage"]["input_tokens"], 8);
+
+        let anthropic_stream = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"backup","input":"Anthropic streamed response","stream":true}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anthropic_stream.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(anthropic_stream.into_body(), 32_768)
+            .await
+            .unwrap();
+        let anthropic_stream_body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(anthropic_stream_body.contains("event: response.output_text.delta"));
+        assert!(anthropic_stream_body.contains("anthropic response ok"));
+        assert!(anthropic_stream_body.contains("event: response.completed"));
+        {
+            let captured = upstream_requests.lock().unwrap();
+            assert_eq!(captured.len(), 4);
+            assert_eq!(captured[2]["model"], "backup-upstream");
+            assert_eq!(captured[2]["max_tokens"], 24);
+            assert_eq!(captured[3]["stream"], true);
+        }
+
+        let limited = app(state)
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"primary","input":"over the limit"}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(upstream_requests.lock().unwrap().len(), 4);
         upstream.abort();
     }
 

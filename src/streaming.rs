@@ -1,8 +1,9 @@
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     future::Future,
     io,
     pin::Pin,
@@ -12,6 +13,7 @@ use std::{
 pub enum StreamMode {
     AnthropicToOpenAi { model: String, include_usage: bool },
     OpenAiToLegacy { model: String },
+    OpenAiToResponses { model: String },
     OpenAiToAnthropic { model: String },
     AnthropicPassthrough { model: String },
 }
@@ -61,6 +63,41 @@ where
     let state = RelayState {
         upstream: Box::pin(upstream),
         translator: SseTranslator::new(StreamMode::OpenAiToLegacy { model }),
+        ended: false,
+    };
+    stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(output) = state.translator.outputs.pop_front() {
+                return Some((Ok(Bytes::from(output)), state));
+            }
+            if state.ended {
+                return None;
+            }
+            match state.upstream.next().await {
+                Some(Ok(chunk)) => state.translator.push(&chunk),
+                Some(Err(error)) => {
+                    state.ended = true;
+                    return Some((Err(error), state));
+                }
+                None => {
+                    state.translator.finish();
+                    state.ended = true;
+                }
+            }
+        }
+    })
+}
+
+pub fn relay_responses<S>(
+    upstream: S,
+    model: String,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
+    let state = RelayState {
+        upstream: Box::pin(upstream),
+        translator: SseTranslator::new(StreamMode::OpenAiToResponses { model }),
         ended: false,
     };
     stream::unfold(state, |mut state| async move {
@@ -257,6 +294,7 @@ struct SseTranslator {
 enum Translator {
     AnthropicToOpenAi(AnthropicToOpenAi),
     OpenAiToLegacy(OpenAiToLegacy),
+    OpenAiToResponses(OpenAiToResponses),
     OpenAiToAnthropic(OpenAiToAnthropic),
     AnthropicPassthrough { model: String },
 }
@@ -270,6 +308,9 @@ impl SseTranslator {
             } => Translator::AnthropicToOpenAi(AnthropicToOpenAi::new(model, include_usage)),
             StreamMode::OpenAiToLegacy { model } => {
                 Translator::OpenAiToLegacy(OpenAiToLegacy::new(model))
+            }
+            StreamMode::OpenAiToResponses { model } => {
+                Translator::OpenAiToResponses(OpenAiToResponses::new(model))
             }
             StreamMode::OpenAiToAnthropic { model } => {
                 Translator::OpenAiToAnthropic(OpenAiToAnthropic::new(model))
@@ -302,6 +343,7 @@ impl SseTranslator {
         let output = match &mut self.mode {
             Translator::AnthropicToOpenAi(translator) => translator.finish(),
             Translator::OpenAiToLegacy(translator) => translator.finish(),
+            Translator::OpenAiToResponses(translator) => translator.finish(),
             Translator::OpenAiToAnthropic(translator) => translator.finish(),
             Translator::AnthropicPassthrough { .. } => Vec::new(),
         };
@@ -316,6 +358,7 @@ impl SseTranslator {
         let output = match &mut self.mode {
             Translator::AnthropicToOpenAi(translator) => translator.process(&frame),
             Translator::OpenAiToLegacy(translator) => translator.process(&frame),
+            Translator::OpenAiToResponses(translator) => translator.process(&frame),
             Translator::OpenAiToAnthropic(translator) => translator.process(&frame),
             Translator::AnthropicPassthrough { model } => {
                 if frame.data.trim() == "[DONE]" {
@@ -794,6 +837,505 @@ impl OpenAiToLegacy {
     }
 }
 
+struct ResponseFunctionCall {
+    output_index: usize,
+    call_id: String,
+    has_call_id: bool,
+    name: String,
+    arguments: String,
+    started: bool,
+}
+
+struct OpenAiToResponses {
+    model: String,
+    id: String,
+    created_at: i64,
+    started: bool,
+    completed: bool,
+    sequence_number: u64,
+    next_output_index: usize,
+    text_output_index: Option<usize>,
+    text: String,
+    tool_calls: BTreeMap<u64, ResponseFunctionCall>,
+    usage: Option<Value>,
+    finish_reason: Option<String>,
+}
+
+impl OpenAiToResponses {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
+            created_at: chrono::Utc::now().timestamp(),
+            started: false,
+            completed: false,
+            sequence_number: 0,
+            next_output_index: 0,
+            text_output_index: None,
+            text: String::new(),
+            tool_calls: BTreeMap::new(),
+            usage: None,
+            finish_reason: None,
+        }
+    }
+
+    fn response_id_for_chat(id: &str) -> String {
+        if id.starts_with("resp_") {
+            id.to_owned()
+        } else if let Some(suffix) = id.strip_prefix("chatcmpl-") {
+            format!("resp_{suffix}")
+        } else {
+            format!("resp_{id}")
+        }
+    }
+
+    fn id_suffix(&self) -> &str {
+        self.id.strip_prefix("resp_").unwrap_or(&self.id)
+    }
+
+    fn message_id(&self) -> String {
+        format!("msg_{}", self.id_suffix())
+    }
+
+    fn emit(&mut self, event: &str, mut data: Value, output: &mut Vec<String>) {
+        self.sequence_number = self.sequence_number.saturating_add(1);
+        data["sequence_number"] = json!(self.sequence_number);
+        output.push(format!("event: {event}\ndata: {data}\n\n"));
+    }
+
+    fn response_base(&self, status: &str, output: Value, usage: Value) -> Value {
+        json!({
+            "id":self.id,
+            "object":"response",
+            "created_at":self.created_at,
+            "status":status,
+            "model":self.model,
+            "output":output,
+            "error":Value::Null,
+            "incomplete_details":Value::Null,
+            "usage":usage
+        })
+    }
+
+    fn ensure_started(&mut self, value: &Value, output: &mut Vec<String>) {
+        if self.started {
+            return;
+        }
+        if let Some(id) = value.get("id").and_then(Value::as_str) {
+            self.id = Self::response_id_for_chat(id);
+        }
+        if let Some(created_at) = value.get("created").and_then(Value::as_i64) {
+            self.created_at = created_at;
+        }
+        self.started = true;
+        let response = self.response_base("in_progress", json!([]), Value::Null);
+        self.emit(
+            "response.created",
+            json!({"type":"response.created","response":response}),
+            output,
+        );
+        let response = self.response_base("in_progress", json!([]), Value::Null);
+        self.emit(
+            "response.in_progress",
+            json!({"type":"response.in_progress","response":response}),
+            output,
+        );
+    }
+
+    fn start_text(&mut self, output: &mut Vec<String>) {
+        if self.text_output_index.is_some() {
+            return;
+        }
+        let index = self.next_output_index;
+        self.next_output_index = self.next_output_index.saturating_add(1);
+        self.text_output_index = Some(index);
+        let item_id = self.message_id();
+        self.emit(
+            "response.output_item.added",
+            json!({
+                "type":"response.output_item.added",
+                "output_index":index,
+                "item":{"id":item_id,"type":"message","status":"in_progress","role":"assistant","content":[]}
+            }),
+            output,
+        );
+        self.emit(
+            "response.content_part.added",
+            json!({
+                "type":"response.content_part.added",
+                "item_id":item_id,
+                "output_index":index,
+                "content_index":0,
+                "part":{"type":"output_text","text":"","annotations":[]}
+            }),
+            output,
+        );
+    }
+
+    fn start_tool_call(&mut self, index: u64, output: &mut Vec<String>) -> Result<(), String> {
+        let Some(call) = self.tool_calls.get_mut(&index) else {
+            return Err("Provider returned an invalid function call".to_owned());
+        };
+        if call.started || call.name.is_empty() {
+            return Ok(());
+        }
+        if !call.has_call_id {
+            call.call_id = format!("call_{index}");
+            call.has_call_id = true;
+        }
+        call.started = true;
+        let output_index = call.output_index;
+        let call_id = call.call_id.clone();
+        let name = call.name.clone();
+        let buffered_arguments = std::mem::take(&mut call.arguments);
+        let item_id = format!("fc_{call_id}");
+        self.emit(
+            "response.output_item.added",
+            json!({
+                "type":"response.output_item.added",
+                "output_index":output_index,
+                "item":{"id":item_id,"type":"function_call","status":"in_progress","call_id":call_id,"name":name,"arguments":""}
+            }),
+            output,
+        );
+        if !buffered_arguments.is_empty() {
+            if let Some(call) = self.tool_calls.get_mut(&index) {
+                call.arguments.push_str(&buffered_arguments);
+            }
+            self.emit(
+                "response.function_call_arguments.delta",
+                json!({"type":"response.function_call_arguments.delta","item_id":item_id,"output_index":output_index,"delta":buffered_arguments}),
+                output,
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        self.complete()
+    }
+
+    fn process(&mut self, frame: &SseFrame) -> Vec<String> {
+        if self.completed {
+            return Vec::new();
+        }
+        if frame.data.trim() == "[DONE]" {
+            return self.complete();
+        }
+        let value = match serde_json::from_str::<Value>(&frame.data) {
+            Ok(value) => value,
+            Err(_) => return self.fail("Provider returned malformed streaming JSON"),
+        };
+        let event = event_name(frame, &value);
+        if event == "error" || value.get("error").is_some() {
+            let error = value.get("error").cloned().unwrap_or(value);
+            return self.fail_with_value(error);
+        }
+        let mut output = Vec::new();
+        if let Some(usage) = value.get("usage")
+            && let Some(usage) = responses_usage(usage)
+        {
+            self.usage = Some(usage);
+        }
+        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+            return self.fail("Provider returned a malformed Chat Completions stream chunk");
+        };
+        if choices.is_empty() {
+            if value.get("usage").is_some() {
+                return output;
+            }
+            return self.fail("Provider returned a Chat Completions chunk without choices");
+        }
+        if choices.len() != 1 {
+            return self.fail("Only one choice can be represented by Responses");
+        }
+        self.ensure_started(&value, &mut output);
+        let choice = &choices[0];
+        let delta = choice.get("delta").unwrap_or(&Value::Null);
+        match delta.get("content") {
+            Some(Value::String(text)) if !text.is_empty() => {
+                self.start_text(&mut output);
+                self.text.push_str(text);
+                let item_id = self.message_id();
+                let output_index = self.text_output_index.unwrap_or_default();
+                self.emit(
+                    "response.output_text.delta",
+                    json!({
+                        "type":"response.output_text.delta",
+                        "item_id":item_id,
+                        "output_index":output_index,
+                        "content_index":0,
+                        "delta":text
+                    }),
+                    &mut output,
+                );
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => {
+                return self.fail("Provider returned non-text content in a Responses stream");
+            }
+        }
+        if delta
+            .get("function_call")
+            .is_some_and(|call| !call.is_null())
+        {
+            return self.fail("Legacy function_call deltas are not supported by Responses");
+        }
+        if let Some(calls) = delta.get("tool_calls") {
+            let Some(calls) = calls.as_array() else {
+                return self.fail("Provider returned malformed function-call deltas");
+            };
+            for (position, entry) in calls.iter().enumerate() {
+                let index = entry
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(position as u64);
+                let output_index = self.next_output_index;
+                let call = self.tool_calls.entry(index).or_insert_with(|| {
+                    self.next_output_index = self.next_output_index.saturating_add(1);
+                    ResponseFunctionCall {
+                        output_index,
+                        call_id: String::new(),
+                        has_call_id: false,
+                        name: String::new(),
+                        arguments: String::new(),
+                        started: false,
+                    }
+                });
+                if !call.started
+                    && let Some(call_id) = entry.get("id").and_then(Value::as_str)
+                    && !call_id.is_empty()
+                {
+                    call.call_id = call_id.to_owned();
+                    call.has_call_id = true;
+                }
+                let function = entry.get("function").unwrap_or(&Value::Null);
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    call.name.push_str(name);
+                }
+                let arguments = match function.get("arguments") {
+                    Some(Value::String(arguments)) => arguments,
+                    Some(Value::Null) | None => "",
+                    Some(_) => return self.fail("Provider returned malformed function arguments"),
+                };
+                call.arguments.push_str(arguments);
+                let was_started = call.started;
+                if let Err(message) = self.start_tool_call(index, &mut output) {
+                    return self.fail(&message);
+                }
+                if was_started && !arguments.is_empty() {
+                    let call = &self.tool_calls[&index];
+                    self.emit(
+                        "response.function_call_arguments.delta",
+                        json!({
+                            "type":"response.function_call_arguments.delta",
+                            "item_id":format!("fc_{}",call.call_id),
+                            "output_index":call.output_index,
+                            "delta":arguments
+                        }),
+                        &mut output,
+                    );
+                }
+            }
+        }
+        match choice.get("finish_reason") {
+            Some(Value::String(reason)) => {
+                if !matches!(
+                    reason.as_str(),
+                    "stop" | "length" | "tool_calls" | "function_call" | "content_filter"
+                ) {
+                    return self.fail("Provider returned an unsupported finish reason");
+                }
+                self.finish_reason = Some(reason.clone());
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => return self.fail("Provider returned a malformed finish reason"),
+        }
+        output
+    }
+
+    fn finish_items(&mut self, output: &mut Vec<String>) -> Result<(), String> {
+        if let Some(index) = self.text_output_index {
+            let item_id = self.message_id();
+            self.emit(
+                "response.output_text.done",
+                json!({
+                    "type":"response.output_text.done",
+                    "item_id":item_id,
+                    "output_index":index,
+                    "content_index":0,
+                    "text":self.text
+                }),
+                output,
+            );
+            self.emit(
+                "response.content_part.done",
+                json!({
+                    "type":"response.content_part.done",
+                    "item_id":item_id,
+                    "output_index":index,
+                    "content_index":0,
+                    "part":{"type":"output_text","text":self.text,"annotations":[]}
+                }),
+                output,
+            );
+            self.emit(
+                "response.output_item.done",
+                json!({
+                    "type":"response.output_item.done",
+                    "output_index":index,
+                    "item":{"id":item_id,"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}
+                }),
+                output,
+            );
+        }
+        let calls = self
+            .tool_calls
+            .iter()
+            .map(|(index, call)| {
+                (
+                    *index,
+                    call.output_index,
+                    call.call_id.clone(),
+                    call.name.clone(),
+                    call.arguments.clone(),
+                    call.started,
+                )
+            })
+            .collect::<Vec<_>>();
+        for (_, output_index, call_id, name, arguments, started) in calls {
+            if !started {
+                return Err("Provider returned a function call without a name".to_owned());
+            }
+            let item_id = format!("fc_{call_id}");
+            self.emit(
+                "response.function_call_arguments.done",
+                json!({"type":"response.function_call_arguments.done","item_id":item_id,"output_index":output_index,"arguments":arguments}),
+                output,
+            );
+            self.emit(
+                "response.output_item.done",
+                json!({
+                    "type":"response.output_item.done",
+                    "output_index":output_index,
+                    "item":{"id":item_id,"type":"function_call","status":"completed","call_id":call_id,"name":name,"arguments":arguments}
+                }),
+                output,
+            );
+        }
+        Ok(())
+    }
+
+    fn completed_response(&self) -> Value {
+        let finish_reason = self.finish_reason.as_deref().unwrap_or("stop");
+        let (status, incomplete_details) = match finish_reason {
+            "length" => ("incomplete", json!({"reason":"max_output_tokens"})),
+            "content_filter" => ("incomplete", json!({"reason":"content_filter"})),
+            _ => ("completed", Value::Null),
+        };
+        let mut output = Vec::new();
+        if let Some(index) = self.text_output_index {
+            output.push((
+                index,
+                json!({
+                    "id":self.message_id(),
+                    "type":"message",
+                    "status":"completed",
+                    "role":"assistant",
+                    "content":[{"type":"output_text","text":self.text,"annotations":[]}]
+                }),
+            ));
+        }
+        for call in self.tool_calls.values() {
+            output.push((
+                call.output_index,
+                json!({
+                    "id":format!("fc_{}",call.call_id),
+                    "type":"function_call",
+                    "status":"completed",
+                    "call_id":call.call_id,
+                    "name":call.name,
+                    "arguments":call.arguments
+                }),
+            ));
+        }
+        output.sort_by_key(|(index, _)| *index);
+        self.response_base(
+            status,
+            json!(output.into_iter().map(|(_, item)| item).collect::<Vec<_>>()),
+            self.usage.clone().unwrap_or(Value::Null),
+        )
+        .as_object()
+        .map(|response| {
+            let mut response = response.clone();
+            response.insert("incomplete_details".to_owned(), incomplete_details);
+            Value::Object(response)
+        })
+        .unwrap_or(Value::Null)
+    }
+
+    fn complete(&mut self) -> Vec<String> {
+        if self.completed {
+            return Vec::new();
+        }
+        let mut output = Vec::new();
+        self.ensure_started(&Value::Null, &mut output);
+        if self.text_output_index.is_none() && self.tool_calls.is_empty() {
+            self.start_text(&mut output);
+        }
+        if let Err(message) = self.finish_items(&mut output) {
+            output.extend(self.fail(&message));
+            return output;
+        }
+        let response = self.completed_response();
+        self.emit(
+            "response.completed",
+            json!({"type":"response.completed","response":response}),
+            &mut output,
+        );
+        self.completed = true;
+        output
+    }
+
+    fn fail(&mut self, message: &str) -> Vec<String> {
+        self.fail_with_value(
+            json!({"message":message,"type":"upstream_error","code":"invalid_response"}),
+        )
+    }
+
+    fn fail_with_value(&mut self, error: Value) -> Vec<String> {
+        if self.completed {
+            return Vec::new();
+        }
+        let mut output = Vec::new();
+        let error = if error.is_object() {
+            error
+        } else {
+            json!({"message":"Provider returned an invalid error event","type":"upstream_error"})
+        };
+        self.emit("error", json!({"type":"error","error":error}), &mut output);
+        self.completed = true;
+        output
+    }
+}
+
+fn responses_usage(usage: &Value) -> Option<Value> {
+    let input_tokens = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64)?;
+    let output_tokens = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)?;
+    Some(json!({
+        "input_tokens":input_tokens,
+        "output_tokens":output_tokens,
+        "total_tokens":usage.get("total_tokens").and_then(Value::as_u64)
+            .unwrap_or_else(|| input_tokens.saturating_add(output_tokens))
+    }))
+}
+
 struct OpenAiToAnthropic {
     model: String,
     id: String,
@@ -1029,6 +1571,85 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn openai_stream_becomes_responses_lifecycle_text_tool_and_usage_events() {
+        let mut translator = SseTranslator::new(StreamMode::OpenAiToResponses {
+            model: "public-model".to_owned(),
+        });
+        let chunks = [
+            json!({"id":"chatcmpl-42","created":123,"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"city\":"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"true}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}),
+        ];
+        let input = chunks
+            .iter()
+            .map(|value| format!("data: {value}\n\n"))
+            .collect::<String>();
+        let input = format!("{input}data: [DONE]\n\n");
+        let output = drain(&mut translator, &[input.as_bytes()]);
+        let events = events(&output);
+        assert_eq!(events[0].0, "response.created");
+        assert_eq!(events[1].0, "response.in_progress");
+        assert!(
+            events
+                .iter()
+                .any(|(event, _)| event == "response.output_text.delta")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(event, _)| event == "response.function_call_arguments.delta")
+        );
+        let completed = events.last().unwrap();
+        assert_eq!(completed.0, "response.completed");
+        assert_eq!(completed.1["response"]["id"], "resp_42");
+        assert_eq!(completed.1["response"]["model"], "public-model");
+        assert_eq!(
+            completed.1["response"]["output"][0]["content"][0]["text"],
+            "hello"
+        );
+        assert_eq!(completed.1["response"]["output"][1]["call_id"], "call_1");
+        assert_eq!(
+            completed.1["response"]["output"][1]["arguments"],
+            "{\"city\":true}"
+        );
+        assert_eq!(completed.1["response"]["usage"]["total_tokens"], 8);
+        let sequence_numbers = events
+            .iter()
+            .map(|(_, value)| value["sequence_number"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert!(sequence_numbers.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(!output.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn responses_stream_reports_incomplete_function_calls_as_errors() {
+        let mut translator = SseTranslator::new(StreamMode::OpenAiToResponses {
+            model: "public-model".to_owned(),
+        });
+        let input = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_missing_name","function":{"arguments":"{}"}}]},"finish_reason":null}]})
+        );
+        let output = drain(&mut translator, &[input.as_bytes()]);
+        let events = events(&output);
+        assert_eq!(events.last().unwrap().0, "error");
+        assert!(
+            events
+                .iter()
+                .all(|(event, _)| event != "response.completed")
+        );
+        assert!(
+            events.last().unwrap().1["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("without a name")
+        );
     }
 
     #[test]
