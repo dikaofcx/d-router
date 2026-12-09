@@ -31,6 +31,23 @@ pub async fn prepare_client(
     raw_url: &str,
     timeout: Duration,
 ) -> Result<(Client, Url), EndpointError> {
+    prepare_client_with_policy(raw_url, timeout, true).await
+}
+
+/// Prepare a client for fetching caller-supplied remote resources.
+/// Unlike provider endpoints, loopback is never allowed in this mode.
+pub async fn prepare_public_client(
+    raw_url: &str,
+    timeout: Duration,
+) -> Result<(Client, Url), EndpointError> {
+    prepare_client_with_policy(raw_url, timeout, false).await
+}
+
+async fn prepare_client_with_policy(
+    raw_url: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<(Client, Url), EndpointError> {
     if raw_url.trim().is_empty() || raw_url.len() > MAX_URL_LENGTH {
         return Err(EndpointError::InvalidUrl);
     }
@@ -40,6 +57,9 @@ pub async fn prepare_client(
     }
     let host = url.host().ok_or(EndpointError::InvalidUrl)?;
     let local_host = is_loopback_host(&host);
+    if !allow_loopback && local_host {
+        return Err(EndpointError::BlockedAddress);
+    }
     if !matches!(url.scheme(), "https") && !(url.scheme() == "http" && local_host) {
         return Err(EndpointError::BlockedAddress);
     }
@@ -69,7 +89,12 @@ pub async fn prepare_client(
     if addresses.is_empty() {
         return Err(EndpointError::Unreachable);
     }
-    if !addresses_are_allowed(&host, &addresses) {
+    let allowed = if allow_loopback {
+        addresses_are_allowed(&host, &addresses)
+    } else {
+        addresses.iter().all(|address| is_public_ip(address.ip()))
+    };
+    if !allowed {
         return Err(EndpointError::BlockedAddress);
     }
 

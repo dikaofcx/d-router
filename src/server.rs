@@ -1904,6 +1904,9 @@ async fn chat_completions(
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
     }
+    if let Err(message) = images::normalize_openai_request(&mut body).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     execute_chat(state, body, false, None).await
 }
 
@@ -2071,6 +2074,9 @@ async fn responses(
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
     }
+    if let Err(message) = images::normalize_openai_request(&mut body).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     if streaming {
         body["stream_options"] = json!({"include_usage":true});
     }
@@ -2215,7 +2221,7 @@ fn validate_responses_output(
 async fn anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<Value>,
+    Json(mut input): Json<Value>,
 ) -> Response {
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
@@ -2228,13 +2234,17 @@ async fn anthropic_messages(
     if let Err(message) = images::validate_openai_request(&body) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    if let Err(message) = normalize_request(&mut body, &state, &headers).await {
-        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
-    }
     let requested_model = body
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if requested_model.trim().is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "A model name is required",
+            "invalid_request_error",
+        );
+    }
     if !access.allows_model(requested_model) {
         return error(
             StatusCode::FORBIDDEN,
@@ -2244,6 +2254,19 @@ async fn anthropic_messages(
     }
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
+    }
+    if let Err(message) = images::normalize_anthropic_request(&mut input).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    body = match anthropic_to_openai(&input) {
+        Ok(body) => body,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    if let Err(message) = images::validate_openai_request(&body) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    if let Err(message) = normalize_request(&mut body, &state, &headers).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     execute_chat(state, body, true, None).await
 }
@@ -8493,7 +8516,7 @@ mod tests {
             enabled: true,
             created_at: now_iso(),
             allowed_models: vec!["primary".to_owned(), "backup".to_owned()],
-            requests_per_minute: Some(6),
+            requests_per_minute: Some(8),
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -8522,12 +8545,55 @@ mod tests {
             .oneshot(bearer_json_request(
                 "POST",
                 "/v1/responses",
-                &json!({"model":"primary","input":[{"type":"input_image","image_url":"https://example.com/image.png"}]}),
+                &json!({"model":"primary","input":[{"type":"input_image","image_url":"http://example.com/image.png"}]}),
                 client_secret,
             ))
             .await
             .unwrap();
         assert_eq!(unsupported_input.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream_requests.lock().unwrap().is_empty());
+
+        let private_chat_image = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"primary",
+                    "messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://127.0.0.1/private.png"}}]}]
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(private_chat_image.status(), StatusCode::BAD_REQUEST);
+
+        let private_responses_image = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({
+                    "model":"primary",
+                    "input":[{"type":"input_image","image_url":"https://127.0.0.1/private.png"}]
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(private_responses_image.status(), StatusCode::BAD_REQUEST);
+
+        let private_anthropic_image = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages",
+                &json!({
+                    "model":"backup",
+                    "messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://127.0.0.1/private.png"}}]}]
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(private_anthropic_image.status(), StatusCode::BAD_REQUEST);
         assert!(upstream_requests.lock().unwrap().is_empty());
 
         let too_many_images = app(state.clone())

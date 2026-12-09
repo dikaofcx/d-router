@@ -809,10 +809,19 @@ fn responses_text_content(value: &Value) -> Result<Value, String> {
                             part.get("image_url")
                                 .and_then(Value::as_str)
                                 .ok_or_else(|| {
-                                    "input_image requires an inline image_url data URI".to_owned()
+                                    "input_image requires an image_url data URI or HTTPS URL"
+                                        .to_owned()
                                 })?;
-                        let image = images::parse_data_url(url).map_err(str::to_owned)?;
-                        converted.push(image.openai_part());
+                        if url.starts_with("data:") {
+                            let image = images::parse_data_url(url).map_err(str::to_owned)?;
+                            converted.push(image.openai_part());
+                        } else {
+                            images::validate_remote_image_url(url).map_err(str::to_owned)?;
+                            converted.push(json!({
+                                "type":"image_url",
+                                "image_url":{"url":url}
+                            }));
+                        }
                         has_image = true;
                     }
                     other => {
@@ -1065,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_adapter_accepts_only_validated_inline_input_images() {
+    fn responses_adapter_preserves_validated_https_input_image_urls() {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let converted = responses_request_to_chat(&json!({
             "model":"vision",
@@ -1080,10 +1089,20 @@ mod tests {
             json!({"type":"text","text":"Describe"})
         );
         assert_eq!(converted["messages"][0]["content"][1]["type"], "image_url");
-        assert!(responses_request_to_chat(&json!({
+        let remote = responses_request_to_chat(&json!({
             "model":"vision",
             "input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/image.png"}]}]
-        })).is_err());
+        }))
+        .unwrap();
+        assert_eq!(
+            remote["messages"][0]["content"][0]["image_url"]["url"],
+            "https://example.test/image.png"
+        );
+        assert!(responses_request_to_chat(&json!({
+            "model":"vision",
+            "input":[{"role":"user","content":[{"type":"input_image","image_url":"ftp://example.test/image.png"}]}]
+        }))
+        .is_err());
     }
 
     #[test]
@@ -1231,7 +1250,7 @@ mod tests {
         for body in [
             json!({"model":"m","input":"x","previous_response_id":"resp_old"}),
             json!({"model":"m","input":"x","store":true}),
-            json!({"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"https://example.test/image.png"}]}]}),
+            json!({"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"http://example.test/image.png"}]}]}),
             json!({"model":"m","input":[{"type":"message","role":"user","content":[{"text":"x"}]}]}),
             json!({"model":"m","input":"x","tools":[{"type":"web_search_preview"}]}),
             json!({"model":"m","input":"x","stream":"true"}),
