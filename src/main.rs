@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod db_backup;
+mod diagnostics;
 mod images;
 mod json_schema;
 mod network;
@@ -84,6 +85,21 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(20128);
     let ip: IpAddr = host.parse()?;
     let state = AppState::load()?;
+    let config = state.config_snapshot().await;
+    let diagnostics = diagnostics::diagnose_config(&config);
+    for diagnostic in &diagnostics {
+        tracing::warn!(
+            code = diagnostic.code,
+            "Configuration diagnostic: {}",
+            diagnostic.message
+        );
+    }
+    if !diagnostics.is_empty() {
+        tracing::info!(
+            count = diagnostics.len(),
+            "Configuration checks found warning(s); continuing without modifying config"
+        );
+    }
 
     if !ip.is_loopback() && (!state.api_auth_configured().await || state.0.admin_token.is_none()) {
         anyhow::bail!(

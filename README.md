@@ -8,6 +8,8 @@
 
 Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.0 tetap tersedia; perintah instalasi di bawah mengambil paket v0.1.1 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK, tetapi CI belum menjalankan binary itu di perangkat Termux sungguhan.
 
+Saat startup, konfigurasi yang dimuat diperiksa untuk konflik ID, alias model, capability duplikat, dan target combo yang bermasalah. Temuan dicatat sebagai warning berurutan; D-router tidak mengubah file config atau menghentikan startup, dan pemeriksaan ini tidak menghubungi provider.
+
 Nama arsip berikut sama persis dengan generator rilis. Setiap perintah mengunduh binary prebuilt dan checksum `.sha256`, memverifikasi checksum, mengekstrak arsip, lalu menjalankan launcher—tanpa Cargo atau build lokal.
 
 ### Perbarui lewat CLI
