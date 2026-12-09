@@ -5,6 +5,7 @@ const MIN_TOOL_RESULT_BYTES_FOR_COMPACTION: usize = 1024;
 const MAX_GREP_MATCHES_PER_FILE: usize = 10;
 const MAX_FIND_FILES_PER_DIRECTORY: usize = 10;
 const MAX_FIND_DIRECTORIES: usize = 20;
+const MAX_LS_ENTRIES: usize = 20_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -22,6 +23,7 @@ enum CommandAwareFilter {
     Grep,
     Find,
     Tree,
+    Ls,
 }
 
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
@@ -59,6 +61,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 CommandAwareFilter::Grep => compact_grep_output(&compacted),
                 CommandAwareFilter::Find => compact_find_output(&compacted),
                 CommandAwareFilter::Tree => compact_tree_output(&compacted),
+                CommandAwareFilter::Ls => compact_ls_long_output(&compacted),
             };
             if let Some(filtered) = filtered {
                 compacted = filtered;
@@ -68,6 +71,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                     | CommandAwareFilter::Grep
                     | CommandAwareFilter::Find
                     | CommandAwareFilter::Tree
+                    | CommandAwareFilter::Ls
             ) {
                 preserve_raw = true;
             }
@@ -181,6 +185,9 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
     }
     if program == "tree" {
         return Some(CommandAwareFilter::Tree);
+    }
+    if program == "ls" {
+        return classify_ls_options(parts).then_some(CommandAwareFilter::Ls);
     }
     match (Some(program), parts.next()) {
         (Some("cargo"), Some("test")) if is_plain_cargo_test_command(command) => {
@@ -759,6 +766,206 @@ fn compact_find_output(text: &str) -> Option<String> {
     (output.len() < text.len()).then_some(output)
 }
 
+fn classify_ls_options<'a>(options: impl Iterator<Item = &'a str>) -> bool {
+    let mut long_format = false;
+    for option in options {
+        match option {
+            "--long" => long_format = true,
+            "--all" | "--almost-all" | "--color=never" => {}
+            option if option.starts_with("--") => return false,
+            option if option.starts_with('-') => {
+                let flags = &option[1..];
+                if flags.is_empty()
+                    || !flags
+                        .chars()
+                        .all(|flag| matches!(flag, 'l' | 'a' | 'A' | '1'))
+                {
+                    return false;
+                }
+                long_format |= flags.contains('l');
+            }
+            _ => return false,
+        }
+    }
+    long_format
+}
+
+fn compact_ls_long_output(text: &str) -> Option<String> {
+    let has_crlf = text.contains("\r\n");
+    if has_crlf {
+        let without_crlf = text.replace("\r\n", "");
+        if without_crlf.contains(['\r', '\n']) {
+            return None;
+        }
+    } else if text.contains('\r') {
+        return None;
+    }
+    let newline = if has_crlf { "\r\n" } else { "\n" };
+    let mut lines: Vec<_> = text.split(newline).collect();
+    let trailing_newline = lines.last() == Some(&"");
+    if trailing_newline {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut entries = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index == 0
+            && let Some(total) = line.strip_prefix("total ")
+        {
+            if total.is_empty() || !total.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            continue;
+        }
+        let (kind, name, size) = parse_ls_long_line(line)?;
+        if name == "." || name == ".." {
+            continue;
+        }
+        if entries.len() >= MAX_LS_ENTRIES {
+            return None;
+        }
+        entries.push((kind, name, size));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut output = String::with_capacity(text.len());
+    let mut files = 0;
+    let mut directories = 0;
+    for (kind, name, size) in entries {
+        match kind {
+            'd' => {
+                directories += 1;
+                output.push_str("dir ");
+                output.push_str(name);
+                output.push('/');
+            }
+            '-' => {
+                files += 1;
+                output.push_str("file ");
+                output.push_str(name);
+                output.push_str("  ");
+                output.push_str(&format_ls_size(size));
+            }
+            'l' => {
+                files += 1;
+                output.push_str("link ");
+                output.push_str(name);
+                output.push_str("  ");
+                output.push_str(&format_ls_size(size));
+            }
+            _ => return None,
+        }
+        output.push_str(newline);
+    }
+    output.push_str(&format!("Summary: {files} files, {directories} dirs"));
+    if trailing_newline {
+        output.push_str(newline);
+    }
+    (output.len() < text.len()).then_some(output)
+}
+
+fn parse_ls_long_line(line: &str) -> Option<(char, &str, u64)> {
+    let mut fields = line.split_whitespace();
+    let kind = valid_ls_permission_mode(fields.next()?)?;
+    let _link_count = fields.next()?.parse::<u64>().ok()?;
+    let _owner = fields.next()?;
+    let _group = fields.next()?;
+    let size = fields.next()?.parse::<u64>().ok()?;
+    let month = fields.next()?;
+    let day = fields.next()?.parse::<u8>().ok()?;
+    let date = fields.next()?;
+    if !matches!(
+        month,
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    ) || !(1..=31).contains(&day)
+    {
+        return None;
+    }
+    let valid_year = date
+        .parse::<u16>()
+        .is_ok_and(|year| (1900..=9999).contains(&year));
+    let date_bytes = date.as_bytes();
+    let valid_time = date_bytes.len() == 5
+        && date_bytes[2] == b':'
+        && date_bytes[..2].iter().all(u8::is_ascii_digit)
+        && date_bytes[3..].iter().all(u8::is_ascii_digit)
+        && date
+            .get(..2)
+            .and_then(|hour| hour.parse::<u8>().ok())
+            .is_some_and(|hour| hour < 24)
+        && date
+            .get(3..)
+            .and_then(|minute| minute.parse::<u8>().ok())
+            .is_some_and(|minute| minute < 60);
+    if !valid_year && !valid_time {
+        return None;
+    }
+
+    let mut offset = 0;
+    for field in line.split_whitespace().take(8) {
+        let relative = line.get(offset..)?.find(field)?;
+        offset += relative + field.len();
+    }
+    let name = line.get(offset..)?.strip_prefix(' ')?;
+    if name.is_empty()
+        || name.chars().next().is_some_and(char::is_whitespace)
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some((kind, name, size))
+}
+
+fn valid_ls_permission_mode(mode: &str) -> Option<char> {
+    let bytes = mode.as_bytes();
+    if !(bytes.len() == 10 || bytes.len() == 11 && matches!(bytes[10], b'+' | b'@' | b'.')) {
+        return None;
+    }
+    let kind = *bytes.first()? as char;
+    if !matches!(kind, 'd' | '-' | 'l')
+        || !matches!(bytes[1], b'r' | b'-')
+        || !matches!(bytes[2], b'w' | b'-')
+        || !matches!(bytes[3], b'x' | b's' | b'S' | b'-')
+        || !matches!(bytes[4], b'r' | b'-')
+        || !matches!(bytes[5], b'w' | b'-')
+        || !matches!(bytes[6], b'x' | b's' | b'S' | b'-')
+        || !matches!(bytes[7], b'r' | b'-')
+        || !matches!(bytes[8], b'w' | b'-')
+        || !matches!(bytes[9], b'x' | b't' | b'T' | b'-')
+    {
+        return None;
+    }
+    Some(kind)
+}
+
+fn format_ls_size(size: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if size >= 1024 * 1024 {
+        format!("{:.1}M", size as f64 / MIB)
+    } else if size >= 1024 {
+        format!("{:.1}K", size as f64 / KIB)
+    } else {
+        format!("{size}B")
+    }
+}
+
 fn compact_tree_output(text: &str) -> Option<String> {
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     if lines.is_empty() {
@@ -1310,6 +1517,88 @@ mod tests {
             let mut body = git_request("find . -type f", malformed.clone());
             let stats = compact_tool_results(&mut body, true);
             assert_eq!(body["messages"][1]["content"], malformed);
+            assert_eq!(stats.compacted_results, 0);
+        }
+    }
+
+    #[test]
+    fn ls_compacts_validated_long_listings_and_keeps_names_types_and_sizes() {
+        assert!(matches!(
+            classify_command("ls -la"),
+            Some(CommandAwareFilter::Ls)
+        ));
+        assert!(matches!(
+            classify_command("ls --all --long --color=never"),
+            Some(CommandAwareFilter::Ls)
+        ));
+        assert!(classify_command("ls").is_none());
+        assert!(classify_command("ls -la src").is_none());
+        assert!(classify_command("ls -lR").is_none());
+        assert!(classify_command("ls -la | head").is_none());
+
+        let mut output = String::from("total 256\n");
+        output.push_str("drwxr-xr-x 2 dika staff 4096 Dec 10 01:00 src\n");
+        output.push_str("drwxr-xr-x 2 dika staff 4096 Dec 10 2026 .\n");
+        output.push_str("drwxr-xr-x 2 dika staff 4096 Dec 10 2026 ..\n");
+        output.push_str("-rw-r--r-- 1 dika staff 935 Dec 10 2026 Cargo.toml\n");
+        output.push_str("lrwxrwxrwx 1 dika staff 7 Dec 10 01:00 latest -> release\n");
+        for index in 0..32 {
+            output.push_str(&format!(
+                "-rw-r--r-- 1 dika staff 2048 Dec 10 2026 file_{index:02}_with spaces_{}.rs\n",
+                "large".repeat(4)
+            ));
+        }
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+
+        let mut body = git_request("ls -la", output.clone());
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            compacted.starts_with("dir src/\nfile Cargo.toml  935B\nlink latest -> release  7B\n")
+        );
+        assert!(compacted.contains("file file_00_with spaces_largelargelargelarge.rs  2.0K\n"));
+        assert!(compacted.ends_with("Summary: 34 files, 1 dirs\n"));
+        assert!(!compacted.contains("dika staff"));
+        assert!(!compacted.contains("Dec 10"));
+        assert!(compacted.len() < output.len());
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.input_bytes, output.len());
+
+        let mut body = git_request("ls -la", output.clone());
+        let stats = compact_tool_results(&mut body, false);
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn ls_supports_crlf_and_keeps_unknown_or_malformed_output_raw() {
+        let mut crlf = String::from("total 32\r\n");
+        for index in 0..24 {
+            crlf.push_str(&format!(
+                "-rw-r--r-- 1 dika staff 1024 Dec 10 2026 long_file_name_{index:02}_{}.rs\r\n",
+                "large".repeat(4)
+            ));
+        }
+        let mut body = git_request("ls -l", crlf.clone());
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+        assert!(compacted.starts_with("file long_file_name_00_largelargelargelarge.rs  1.0K\r\n"));
+        assert!(compacted.ends_with("Summary: 24 files, 0 dirs\r\n"));
+        assert_eq!(stats.compacted_results, 1);
+
+        let mixed_endings = format!("{}\n\n", crlf.trim_end_matches("\r\n"));
+        let error = format!(
+            "ls: cannot open directory: Permission denied\n{}",
+            "diagnostic ".repeat(100)
+        );
+        let unsupported_type = format!(
+            "crw-rw---- 1 root tty 5, 1 Dec 10 2026 device\n{}",
+            "x".repeat(1100)
+        );
+        for output in [mixed_endings, error, unsupported_type] {
+            let mut body = git_request("ls -la", output.clone());
+            let stats = compact_tool_results(&mut body, true);
+            assert_eq!(body["messages"][1]["content"], output);
             assert_eq!(stats.compacted_results, 0);
         }
     }
