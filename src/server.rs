@@ -1884,7 +1884,7 @@ async fn chat_completions(
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
-    if let Err(message) = normalize_request(&mut body, &state).await {
+    if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     let requested_model = body
@@ -1917,7 +1917,7 @@ async fn completions(
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
-    if let Err(message) = normalize_request(&mut body, &state).await {
+    if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     let requested_model = body
@@ -2047,7 +2047,7 @@ async fn responses(
         },
         None => None,
     };
-    if let Err(message) = normalize_request(&mut body, &state).await {
+    if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     let requested_model = body
@@ -2216,7 +2216,7 @@ async fn anthropic_messages(
         return unauthorized("Provide a valid D-router API key");
     }
     let mut body = anthropic_to_openai(&input);
-    if let Err(message) = normalize_request(&mut body, &state).await {
+    if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     let requested_model = body
@@ -2682,7 +2682,20 @@ async fn execute_embeddings_inner(
     response
 }
 
-async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), String> {
+const TOOL_CLEANUP_OVERRIDE_HEADER: &str = "x-d-router-tool-cleanup";
+
+fn request_disables_tool_cleanup(headers: &HeaderMap) -> bool {
+    headers
+        .get(TOOL_CLEANUP_OVERRIDE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("off"))
+}
+
+async fn normalize_request(
+    body: &mut Value,
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), String> {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -2691,7 +2704,7 @@ async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), Str
         return Err("A model name is required".to_owned());
     }
     let cfg = state.config_snapshot().await;
-    if cfg.compact_tool_output {
+    if cfg.compact_tool_output && !request_disables_tool_cleanup(headers) {
         let stats = compact_tool_results(body, cfg.command_aware_tool_output);
         if stats.compacted_results > 0 {
             tracing::info!(
@@ -4552,6 +4565,60 @@ mod tests {
     };
     use tower::ServiceExt;
     use url::Url;
+
+    #[tokio::test]
+    async fn request_header_can_bypass_tool_cleanup_without_enabling_it_globally() {
+        let state = AppState::test_with_config(
+            AppConfig {
+                compact_tool_output: true,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let content = "\n".repeat(1_200);
+        let mut bypassed = json!({
+            "model":"test-model",
+            "messages":[{"role":"tool","content":content.clone()}]
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            TOOL_CLEANUP_OVERRIDE_HEADER,
+            HeaderValue::from_static("OFF"),
+        );
+
+        normalize_request(&mut bypassed, &state, &headers)
+            .await
+            .unwrap();
+        assert_eq!(
+            bypassed["messages"][0]["content"].as_str(),
+            Some(content.as_str())
+        );
+
+        let mut compacted = json!({
+            "model":"test-model",
+            "messages":[{"role":"tool","content":content.clone()}]
+        });
+        normalize_request(&mut compacted, &state, &HeaderMap::new())
+            .await
+            .unwrap();
+        assert!(compacted["messages"][0]["content"].as_str().unwrap().len() < content.len());
+
+        let disabled_state =
+            AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        let mut globally_disabled = json!({
+            "model":"test-model",
+            "messages":[{"role":"tool","content":content.clone()}]
+        });
+        let mut enable_header = HeaderMap::new();
+        enable_header.insert(TOOL_CLEANUP_OVERRIDE_HEADER, HeaderValue::from_static("on"));
+        normalize_request(&mut globally_disabled, &disabled_state, &enable_header)
+            .await
+            .unwrap();
+        assert_eq!(
+            globally_disabled["messages"][0]["content"].as_str(),
+            Some(content.as_str())
+        );
+    }
 
     #[test]
     fn chat_request_classifies_only_supported_declared_capability_signals() {
