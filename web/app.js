@@ -617,7 +617,8 @@
     const strategyLabel = combo.strategy === 'round_robin'
       ? 'round-robin start rotation'
       : combo.strategy === 'smart' ? 'smart · recent performance'
-        : combo.strategy === 'strict' ? 'strict · first target only' : 'sequential fallback';
+        : combo.strategy === 'strict' ? 'strict · first target only'
+          : combo.strategy === 'fusion' ? 'fusion · parallel panel + judge' : 'sequential fallback';
     return `<article class="combo-row" data-id="${escapeHtml(combo.id)}">
       <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${combo.targets.length} targets · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
       <ol class="combo-sequence">${targets}</ol>
@@ -667,8 +668,12 @@
     }).filter(Boolean).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
     const strategy = $('#combo-strategy').value;
     const attempts = Math.max(1, Number($('#attempts-setting').value) || 4);
-    const previewTargets = strategy === 'strict' ? targets.slice(0, 1) : targets.slice(0, attempts);
-    const attemptLabel = strategy === 'strict' ? 'strict · first target only' : `max ${attempts} attempts`;
+    const previewTargets = strategy === 'strict'
+      ? targets.slice(0, 1)
+      : strategy === 'fusion' && targets.length > attempts
+        ? targets.slice(0, Math.max(0, attempts - 1)).concat(targets.slice(-1))
+        : targets.slice(0, attempts);
+    const attemptLabel = strategy === 'strict' ? 'strict · first target only' : strategy === 'fusion' ? `max ${attempts} slots · panel + judge` : `max ${attempts} attempts`;
     $('#combo-preview-cap').textContent = `${previewTargets.length} of ${targets.length} selected target${targets.length === 1 ? '' : 's'} · ${attemptLabel}`;
     $('#combo-preview-steps').innerHTML = previewTargets.length
       ? previewTargets.map((target, index) => {
@@ -676,7 +681,9 @@
         const unavailable = !provider || !provider.enabled;
         const cooldown = Number(provider?.cooldown_remaining_seconds || 0);
         const label = `${provider?.name || 'Missing provider'} · ${target.model_alias}${unavailable ? ' · disabled / missing' : (cooldown > 0 ? ` · cooling ${cooldown}s` : '')}`;
-        return `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span class="${unavailable || cooldown > 0 ? 'preview-warning' : ''}">${escapeHtml(label)}</span></li>`;
+        const role = strategy === 'fusion' && index === previewTargets.length - 1 ? 'judge' : strategy === 'fusion' ? 'panel' : '';
+        const roleLabel = role ? ` · ${role}` : '';
+        return `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span class="${unavailable || cooldown > 0 ? 'preview-warning' : ''}">${escapeHtml(label)}${roleLabel ? `<small>${escapeHtml(roleLabel)}</small>` : ''}</span></li>`;
       }).join('')
       : '<li>Choose provider/model targets to preview the route.</li>';
     const strategyNote = strategy === 'round_robin'
@@ -685,8 +692,12 @@
         ? 'This preview shows configured candidates. At runtime, smart routing ranks targets by seven-day success history, then successful-response p95 latency; without recent data it keeps this order.'
         : strategy === 'strict'
           ? 'Strict uses only target 1 and never switches to another provider/model. Eligible accounts belonging to that provider may still be tried.'
+          : strategy === 'fusion'
+            ? 'Fusion runs the targets before the last in parallel as the panel, then sends their results to the last target as judge. Majority quorum uses a 150 ms grace window; if the judge fails, the first successful panel answer is used.'
           : 'Each request starts at target 1 and follows the listed order.';
-    const runtimeNote = 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
+    const runtimeNote = strategy === 'fusion'
+      ? `Fusion accepts only non-streaming text chat without tools, images, structured output, Anthropic Messages, or embeddings. One request can make several provider calls and increase cost. Runtime may skip disabled or cooling providers; this preview does not test upstream availability.${attempts < 3 ? ' Maximum provider attempts must be at least 3 for two panel calls plus the judge.' : ''}`
+      : 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
     $('#combo-preview-note').textContent = `${strategyNote} ${runtimeNote}`;
   }
 
@@ -727,8 +738,17 @@
     event.preventDefault();
     $('#combo-form-error').textContent = '';
     const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
-    if (rows.length < 2 || rows.length > 12) {
-      $('#combo-form-error').textContent = 'A combo needs 2–12 ordered targets.';
+    const strategy = $('#combo-strategy').value;
+    const minimumTargets = strategy === 'fusion' ? 3 : 2;
+    const maxAttempts = Math.max(1, Number($('#attempts-setting').value) || 4);
+    if (strategy === 'fusion' && maxAttempts < 3) {
+      $('#combo-form-error').textContent = 'Fusion needs Maximum provider attempts set to at least 3: two panel calls and one judge call.';
+      return;
+    }
+    if (rows.length < minimumTargets || rows.length > 12) {
+      $('#combo-form-error').textContent = strategy === 'fusion'
+        ? 'Fusion needs 3–12 ordered targets: at least two panel targets and one final judge target.'
+        : 'A combo needs 2–12 ordered targets.';
       return;
     }
     let targets;
@@ -742,7 +762,7 @@
       $('#combo-form-error').textContent = 'The same provider/model cannot appear twice.';
       return;
     }
-    const payload = { name: $('#combo-name').value, strategy: $('#combo-strategy').value, targets };
+    const payload = { name: $('#combo-name').value, strategy, targets };
     const path = editingComboId ? `/api/combos/${encodeURIComponent(editingComboId)}` : '/api/combos';
     try {
       await api(path, { method: editingComboId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });

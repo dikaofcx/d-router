@@ -855,10 +855,10 @@ impl AppState {
             .map(|combo| combo.strategy)
             .unwrap_or_default();
         let mut all: Vec<(Provider, ModelMapping)> = if let Some(combo) = combo {
-            let target_limit = if combo.strategy == ComboStrategy::Strict {
-                1
-            } else {
-                combo.targets.len()
+            let target_limit = match combo.strategy {
+                ComboStrategy::Strict => 1,
+                ComboStrategy::Fusion => combo.targets.len().saturating_sub(1),
+                _ => combo.targets.len(),
             };
             combo
                 .targets
