@@ -34,8 +34,11 @@
   const expandedTraceIds = new Set();
   const clientKeyDialog = $('#client-key-dialog');
   const clientKeyForm = $('#client-key-form');
+  const clientKeyModelsDialog = $('#client-key-models-dialog');
+  const clientKeyModelsForm = $('#client-key-models-form');
   let clientKeysCache = [];
   let createdClientKeyId = null;
+  let editingClientKeyId = null;
   let playgroundRequestInFlight = false;
   const alertPreferencesKey = 'd-router-alert-preferences-v1';
   const alertAcknowledgementsKey = 'd-router-alert-acknowledgements-v1';
@@ -1176,7 +1179,9 @@
     const created = new Date(key.created_at);
     const createdLabel = Number.isNaN(created.getTime()) ? '—' : created.toLocaleString();
     const action = key.enabled ? 'Disable' : 'Enable';
-    return `<tr><td>${escapeHtml(key.name)}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
+    const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
+    const scope = allowedModels.length ? `${allowedModels.length} model${allowedModels.length === 1 ? '' : 's'}` : 'All models';
+    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit model access for ${escapeHtml(key.name)}">Models</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
   }
 
   async function loadClientKeys() {
@@ -1191,8 +1196,9 @@
     const rows = $('#client-key-rows');
     rows.innerHTML = clientKeysCache.length
       ? clientKeysCache.map(clientKeyMarkup).join('')
-      : '<tr><td colspan="5" class="table-empty">No client keys created.</td></tr>';
+      : '<tr><td colspan="6" class="table-empty">No client keys created.</td></tr>';
     $('#client-key-empty').hidden = clientKeysCache.length !== 0;
+    rows.querySelectorAll('.edit-client-key-models').forEach((button) => button.addEventListener('click', () => openClientKeyModelsDialog(button.dataset.id)));
     rows.querySelectorAll('.toggle-client-key').forEach((button) => button.addEventListener('click', () => toggleClientKey(button.dataset.id)));
     rows.querySelectorAll('.revoke-client-key').forEach((button) => button.addEventListener('click', () => revokeClientKey(button.dataset.id)));
   }
@@ -1208,8 +1214,9 @@
     $('#client-key-form-error').textContent = '';
     const name = String(new FormData(clientKeyForm).get('name') || '').trim();
     if (!name) { $('#client-key-form-error').textContent = 'Enter a name for this key.'; return; }
+    const allowed_models = parseAllowedModels($('#new-client-key-models').value);
     try {
-      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models }) });
       createdClientKeyId = result.id;
       $('#created-client-key-value').textContent = result.key;
       $('#client-key-created').hidden = false;
@@ -1217,6 +1224,36 @@
       toast('Key created. Copy it now; it will not be shown again.');
       await refresh();
     } catch (error) { $('#client-key-form-error').textContent = error.message; }
+  }
+
+  function parseAllowedModels(value) {
+    return [...new Set(String(value || '').split(/\r?\n/).map((model) => model.trim()).filter(Boolean))];
+  }
+
+  function openClientKeyModelsDialog(id) {
+    const key = clientKeysCache.find((item) => item.id === id);
+    if (!key) return;
+    editingClientKeyId = id;
+    $('#client-key-models-title').textContent = `Model access · ${key.name}`;
+    $('#client-key-models-editor').value = (key.allowed_models || []).join('\n');
+    $('#client-key-models-error').textContent = '';
+    clientKeyModelsDialog.showModal();
+  }
+
+  async function saveClientKeyModels(event) {
+    event.preventDefault();
+    if (!editingClientKeyId) return;
+    $('#client-key-models-error').textContent = '';
+    const allowed_models = parseAllowedModels($('#client-key-models-editor').value);
+    try {
+      await api(`/api/client-keys/${encodeURIComponent(editingClientKeyId)}/models`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models }),
+      });
+      clientKeyModelsDialog.close();
+      editingClientKeyId = null;
+      toast(allowed_models.length ? 'Model access updated.' : 'This key now allows all models.');
+      await loadClientKeys();
+    } catch (error) { $('#client-key-models-error').textContent = error.message; }
   }
 
   async function toggleClientKey(id) {
@@ -1641,7 +1678,12 @@
   $('#attempts-setting').addEventListener('change', () => { renderComboPreview(); saveSettings(); });
   ['#add-client-key','#add-client-key-empty'].forEach((selector) => $(selector).addEventListener('click', openClientKeyDialog));
   document.querySelectorAll('.close-client-key-dialog').forEach((button) => button.addEventListener('click', () => clientKeyDialog.close()));
+  document.querySelectorAll('.close-client-key-models-dialog').forEach((button) => button.addEventListener('click', () => {
+    clientKeyModelsDialog.close();
+    editingClientKeyId = null;
+  }));
   clientKeyForm.addEventListener('submit', createClientKey);
+  clientKeyModelsForm.addEventListener('submit', saveClientKeyModels);
   $('#require-client-key').addEventListener('change', saveClientKeyRequirement);
   $('#copy-client-key').addEventListener('click', async () => {
     const key = $('#created-client-key-value').textContent;

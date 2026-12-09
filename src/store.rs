@@ -88,6 +88,23 @@ struct ProviderCooldown {
 #[derive(Clone)]
 pub struct AppState(pub Arc<InnerState>);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiRequestAccess {
+    Unauthorized,
+    Unrestricted,
+    Restricted(Vec<String>),
+}
+
+impl ApiRequestAccess {
+    pub fn allows_model(&self, model: &str) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Restricted(models) => models.iter().any(|allowed| allowed == model),
+            Self::Unauthorized => false,
+        }
+    }
+}
+
 pub struct InnerState {
     config: RwLock<AppConfig>,
     pub config_path: PathBuf,
@@ -213,6 +230,20 @@ impl AppState {
         Ok(true)
     }
 
+    pub async fn set_client_api_key_models(
+        &self,
+        id: &str,
+        allowed_models: Vec<String>,
+    ) -> anyhow::Result<bool> {
+        let mut config = self.config_snapshot().await;
+        let Some(key) = config.client_api_keys.iter_mut().find(|key| key.id == id) else {
+            return Ok(false);
+        };
+        key.allowed_models = allowed_models;
+        self.save_config(config).await?;
+        Ok(true)
+    }
+
     pub async fn delete_client_api_key(&self, id: &str) -> anyhow::Result<bool> {
         let mut config = self.config_snapshot().await;
         let old_len = config.client_api_keys.len();
@@ -230,27 +261,35 @@ impl AppState {
         self.save_config(config).await
     }
 
-    pub async fn api_request_allowed(&self, presented: Option<&str>) -> bool {
+    pub async fn api_request_access(&self, presented: Option<&str>) -> ApiRequestAccess {
         let config = self.0.config.read().await;
+        if let Some(presented) = presented {
+            if self
+                .0
+                .api_key
+                .as_deref()
+                .is_some_and(|expected| constant_time_equal(expected, presented))
+            {
+                return ApiRequestAccess::Unrestricted;
+            }
+            let presented_hash = hash_client_api_key(presented);
+            if let Some(key) = config
+                .client_api_keys
+                .iter()
+                .find(|key| key.enabled && constant_time_equal(&key.key_hash, &presented_hash))
+            {
+                return if key.allowed_models.is_empty() {
+                    ApiRequestAccess::Unrestricted
+                } else {
+                    ApiRequestAccess::Restricted(key.allowed_models.clone())
+                };
+            }
+        }
         if self.0.api_key.is_none() && !config.require_api_key {
-            return true;
+            ApiRequestAccess::Unrestricted
+        } else {
+            ApiRequestAccess::Unauthorized
         }
-        let Some(presented) = presented else {
-            return false;
-        };
-        if self
-            .0
-            .api_key
-            .as_deref()
-            .is_some_and(|expected| constant_time_equal(expected, presented))
-        {
-            return true;
-        }
-        let presented_hash = hash_client_api_key(presented);
-        config
-            .client_api_keys
-            .iter()
-            .any(|key| key.enabled && constant_time_equal(&key.key_hash, &presented_hash))
     }
 
     pub async fn api_auth_configured(&self) -> bool {

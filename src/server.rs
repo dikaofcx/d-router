@@ -11,7 +11,7 @@ use crate::{
         pkce_challenge, validate_callback_host, validate_endpoint, validate_redirect_uri,
     },
     quota::retry_after_delay,
-    store::{AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
+    store::{ApiRequestAccess, AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
     streaming::{StreamMode, relay, track_usage},
     tool_compaction::compact_tool_results,
     translate::{
@@ -79,6 +79,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/client-keys/{id}",
             axum::routing::put(update_client_api_key).delete(delete_client_api_key),
+        )
+        .route(
+            "/api/client-keys/{id}/models",
+            axum::routing::put(update_client_api_key_models),
         )
         .route("/api/providers", get(list_providers).post(create_provider))
         .route(
@@ -250,19 +254,19 @@ fn error(status: StatusCode, message: impl Into<String>, kind: &str) -> Response
     )
         .into_response()
 }
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+}
+
 fn has_bearer(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .is_some_and(|token| token == expected)
-}
-async fn api_allowed(state: &AppState, headers: &HeaderMap) -> bool {
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    state.api_request_allowed(presented).await
 }
 fn admin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
     state
@@ -275,6 +279,8 @@ fn admin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
 #[derive(Deserialize)]
 struct ClientApiKeyInput {
     name: String,
+    #[serde(default)]
+    allowed_models: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +291,35 @@ struct ClientApiKeyEnabledInput {
 #[derive(Deserialize)]
 struct ClientApiKeySettingsInput {
     require_api_key: bool,
+}
+
+#[derive(Deserialize)]
+struct ClientApiKeyModelsInput {
+    allowed_models: Vec<String>,
+}
+
+fn validate_allowed_models(models: Vec<String>) -> Result<Vec<String>, String> {
+    if models.len() > 100 {
+        return Err("A maximum of 100 allowed models can be set per API key".to_owned());
+    }
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(models.len());
+    for model in models {
+        let model = model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        if model.chars().count() > 200 || model.chars().any(char::is_control) {
+            return Err(
+                "Each model name must be at most 200 characters and contain no control characters"
+                    .to_owned(),
+            );
+        }
+        if seen.insert(model.to_owned()) {
+            normalized.push(model.to_owned());
+        }
+    }
+    Ok(normalized)
 }
 
 async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -302,6 +337,7 @@ async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap)
                 "prefix": key.prefix,
                 "enabled": key.enabled,
                 "created_at": key.created_at,
+                "allowed_models": key.allowed_models,
             })
         })
         .collect::<Vec<_>>();
@@ -316,6 +352,10 @@ async fn create_client_api_key(
     if !admin_allowed(&state, &headers) {
         return unauthorized("Admin token required");
     }
+    let allowed_models = match validate_allowed_models(input.allowed_models) {
+        Ok(models) => models,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     let name = input.name.trim();
     if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
         return error(
@@ -352,6 +392,7 @@ async fn create_client_api_key(
         key_hash: hash_client_api_key(&secret),
         enabled: true,
         created_at: now_iso(),
+        allowed_models,
     };
     match state.add_client_api_key(key).await {
         Ok(()) => (
@@ -438,6 +479,37 @@ async fn delete_client_api_key(
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not delete client API key",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn update_client_api_key_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ClientApiKeyModelsInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let allowed_models = match validate_allowed_models(input.allowed_models) {
+        Ok(models) => models,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    match state.set_client_api_key_models(&id, allowed_models).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Client API key not found",
+            "not_found_error",
+        ),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not update client API key model access");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update client API key model access",
                 "server_error",
             )
         }
@@ -1600,7 +1672,8 @@ async fn logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !api_allowed(&state, &headers).await {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
     let cfg = state.config_snapshot().await;
@@ -1626,6 +1699,7 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     }
     let list = found
         .into_iter()
+        .filter(|id| access.allows_model(id))
         .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"d-router"}))
         .collect::<Vec<_>>();
     Json(json!({"object":"list","data":list})).into_response()
@@ -1636,11 +1710,23 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(mut body): Json<Value>,
 ) -> Response {
-    if !api_allowed(&state, &headers).await {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
     if let Err(message) = normalize_request(&mut body, &state).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !access.allows_model(requested_model) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        );
     }
     execute_chat(state, body, false).await
 }
@@ -1650,12 +1736,24 @@ async fn anthropic_messages(
     headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> Response {
-    if !api_allowed(&state, &headers).await {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
     let mut body = anthropic_to_openai(&input);
     if let Err(message) = normalize_request(&mut body, &state).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !access.allows_model(requested_model) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        );
     }
     execute_chat(state, body, true).await
 }
@@ -1665,7 +1763,8 @@ async fn embeddings(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !api_allowed(&state, &headers).await {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
     let Some(requested_model) = body
@@ -1680,6 +1779,13 @@ async fn embeddings(
             "invalid_request_error",
         );
     };
+    if !access.allows_model(&requested_model) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        );
+    }
     if !body.get("input").is_some_and(valid_embedding_input) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -3480,6 +3586,22 @@ mod tests {
     }
 
     #[test]
+    fn model_scope_validation_counts_unicode_characters_and_deduplicates() {
+        let two_hundred_characters = "é".repeat(200);
+        assert_eq!(
+            validate_allowed_models(vec![
+                " 模型 ".to_owned(),
+                "模型".to_owned(),
+                two_hundred_characters.clone(),
+            ])
+            .unwrap(),
+            vec!["模型".to_owned(), two_hundred_characters]
+        );
+        assert!(validate_allowed_models(vec!["é".repeat(201)]).is_err());
+        assert!(validate_allowed_models(vec!["bad\u{0007}name".to_owned()]).is_err());
+    }
+
+    #[test]
     fn embedded_account_validation_requires_unique_ids_and_credentials() {
         let account = CredentialAccount {
             id: "acct-1".to_owned(),
@@ -4691,7 +4813,7 @@ mod tests {
             .oneshot(bearer_json_request(
                 "POST",
                 "/api/client-keys",
-                &json!({"name":"Mobile app"}),
+                &json!({"name":"Mobile app","allowed_models":["mobile-model"]}),
                 "admin-test-token",
             ))
             .await
@@ -4715,6 +4837,7 @@ mod tests {
         assert_eq!(listed["require_api_key"], true);
         assert_eq!(listed["keys"][0]["id"], key_id);
         assert_eq!(listed["keys"][0]["name"], "Mobile app");
+        assert_eq!(listed["keys"][0]["allowed_models"], json!(["mobile-model"]));
         let listed_text = listed.to_string();
         assert!(!listed_text.contains(&secret));
         assert!(!listed_text.contains("key_hash"));
@@ -4846,6 +4969,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(legacy_accepted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn client_key_model_allowlist_filters_catalog_and_blocks_unlisted_inference() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_calls = Arc::new(Mutex::new(Vec::new()));
+        let upstream_state = AccountMockState {
+            calls: upstream_calls.clone(),
+            reject_all: false,
+        };
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_account_chat))
+                    .with_state(upstream_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let secret = "scoped-client-secret";
+        let key_id = "scoped-client-id";
+        let mut config = combo_config(&format!("http://{upstream_address}/v1"), Vec::new());
+        config.require_api_key = true;
+        config.client_api_keys.push(ClientApiKey {
+            id: key_id.to_owned(),
+            name: "Scoped client".to_owned(),
+            prefix: "drk_scoped".to_owned(),
+            key_hash: hash_client_api_key(secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: Vec::new(),
+        });
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-client-model-scope-{}.json",
+            Uuid::new_v4()
+        ));
+        let mut state = AppState::test_with_config(config, config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-model-scope".to_owned());
+
+        let scope_update = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/models"),
+                &json!({"allowed_models":[" primary ","primary"]}),
+                "admin-model-scope",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(scope_update.status(), StatusCode::OK);
+
+        let listed = app(state.clone())
+            .oneshot(bearer_json_request("GET", "/v1/models", &json!({}), secret))
+            .await
+            .unwrap();
+        let listed = response_json(listed).await;
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["data"][0]["id"], "primary");
+
+        let restricted_chat = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"backup","messages":[{"role":"user","content":"hello"}]}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(restricted_chat.status(), StatusCode::FORBIDDEN);
+        let restricted_anthropic = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages",
+                &json!({"model":"backup","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(restricted_anthropic.status(), StatusCode::FORBIDDEN);
+        let restricted_embeddings = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"backup","input":"hello"}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(restricted_embeddings.status(), StatusCode::FORBIDDEN);
+        assert!(upstream_calls.lock().unwrap().is_empty());
+
+        let allowed_chat = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","messages":[{"role":"user","content":"hello"}]}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(allowed_chat.status(), StatusCode::OK);
+        assert_eq!(upstream_calls.lock().unwrap().len(), 1);
+
+        let admin_listing = app(state)
+            .oneshot(bearer_json_request(
+                "GET",
+                "/api/client-keys",
+                &json!({}),
+                "admin-model-scope",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(admin_listing).await["keys"][0]["allowed_models"],
+            json!(["primary"])
+        );
+        upstream.abort();
+        let _ = std::fs::remove_file(config_path);
     }
 
     #[tokio::test]

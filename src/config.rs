@@ -456,6 +456,8 @@ pub struct ClientApiKey {
     pub key_hash: String,
     pub enabled: bool,
     pub created_at: String,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
 }
 
 #[cfg(test)]
@@ -483,6 +485,16 @@ mod tests {
             config.providers[0].account_selection,
             AccountSelection::RoundRobin
         );
+    }
+
+    #[test]
+    fn legacy_client_api_key_without_model_scope_remains_unrestricted() {
+        let config: AppConfig = serde_json::from_str(
+            r#"{"client_api_keys":[{"id":"legacy","name":"Legacy","prefix":"drk_abc","key_hash":"hash","enabled":true,"created_at":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .unwrap();
+
+        assert!(config.client_api_keys[0].allowed_models.is_empty());
     }
 
     #[test]
