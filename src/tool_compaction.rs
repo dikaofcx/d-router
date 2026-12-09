@@ -43,6 +43,16 @@ enum CommandAwareFilter {
     SearchList,
 }
 
+fn is_lossy_autodetect_filter(filter: CommandAwareFilter) -> bool {
+    matches!(
+        filter,
+        CommandAwareFilter::GitLog
+            | CommandAwareFilter::GitDiff
+            | CommandAwareFilter::Grep
+            | CommandAwareFilter::NumberedRead
+    )
+}
+
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
     let mut stats = ToolCompactionStats::default();
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -68,18 +78,21 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
         }
 
         let mut compacted = content.to_owned();
-        let mut preserve_raw = false;
         let explicit_filter = call_id.and_then(|id| command_filters.get(id)).copied();
         let has_call_metadata = call_id.is_some_and(|id| tool_call_ids.contains(id));
         let detected_filter = command_aware
             .then(|| auto_detect_output_filter(content))
             .flatten();
-        let auto_detected_filter = explicit_filter.is_none()
+        let auto_detect_candidate = explicit_filter.is_none()
             && detected_filter.is_some()
             && (!has_call_metadata
                 || matches!(detected_filter, Some(CommandAwareFilter::SearchList)));
+        let blocked_lossy_autodetect =
+            auto_detect_candidate && detected_filter.is_some_and(is_lossy_autodetect_filter);
+        let auto_detected_filter = auto_detect_candidate && !blocked_lossy_autodetect;
         let filter =
             explicit_filter.or_else(|| auto_detected_filter.then_some(detected_filter).flatten());
+        let mut preserve_raw = blocked_lossy_autodetect;
         if let Some(filter) = filter {
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
@@ -2665,7 +2678,7 @@ mod tests {
     }
 
     #[test]
-    fn autodetects_validated_diff_only_when_command_metadata_is_missing() {
+    fn lossy_git_diff_shape_stays_raw_without_command_metadata() {
         let mut output = String::from(
             "diff --git a/src/lib.rs b/src/lib.rs\nindex 0123456789abcdef..abcdef0123456789 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,41 +1,41 @@\n",
         );
@@ -2685,13 +2698,17 @@ mod tests {
 
         let mut missing_metadata = tool_result_request(output.clone());
         let stats = compact_tool_results(&mut missing_metadata, true);
-        let compacted = missing_metadata["messages"][0]["content"].as_str().unwrap();
-        assert!(compacted.contains("diff --git a/src/lib.rs b/src/lib.rs\n"));
-        assert!(compacted.contains("-old\n+new\n"));
+        assert_eq!(missing_metadata["messages"][0]["content"], output);
+        assert_eq!(stats, ToolCompactionStats::default());
+
+        let mut explicit_supported = git_request("git diff", output.clone());
+        let stats = compact_tool_results(&mut explicit_supported, true);
+        let compacted = explicit_supported["messages"][1]["content"]
+            .as_str()
+            .unwrap();
         assert!(compacted.contains("unchanged context lines omitted"));
         assert!(compacted.len() < output.len());
         assert_eq!(stats.compacted_results, 1);
-        assert_eq!(stats.input_bytes, output.len());
 
         let mut explicit_unsupported = git_request("git diff --stat", output.clone());
         let stats = compact_tool_results(&mut explicit_unsupported, true);
@@ -2755,6 +2772,51 @@ mod tests {
         ));
         assert!(auto_detect_output_filter("src/a.rs\nsrc/b.rs\nsrc/c.rs\n").is_none());
         assert!(auto_detect_output_filter("repeated log line\n".repeat(20).as_str()).is_none());
+    }
+
+    #[test]
+    fn lossy_git_log_and_grep_shapes_stay_raw_but_explicit_commands_compact() {
+        let git_log = format!(
+            "commit abcdef0123456789abcdef0123456789abcdef01\nAuthor: Example <dev@example.com>\nDate: Tue Dec 10 00:00:00 2026 +0000\n\n{}",
+            "    a long commit message line retained for explicit filtering\n".repeat(80)
+        );
+        assert!(matches!(
+            auto_detect_output_filter(&git_log),
+            Some(CommandAwareFilter::GitLog)
+        ));
+        assert!(
+            compact_git_log_message_indentation(&git_log)
+                .is_some_and(|filtered| filtered.len() < git_log.len())
+        );
+
+        let mut detected = tool_result_request(git_log.clone());
+        let stats = compact_tool_results(&mut detected, true);
+        assert_eq!(detected["messages"][0]["content"], git_log);
+        assert_eq!(stats, ToolCompactionStats::default());
+
+        let mut explicit = git_request("git log", git_log.clone());
+        let stats = compact_tool_results(&mut explicit, true);
+        assert!(explicit["messages"][1]["content"].as_str().unwrap().len() < git_log.len());
+        assert_eq!(stats.compacted_results, 1);
+
+        let grep = (1..=30)
+            .map(|line| format!("src/results.rs:{line}:needle {}\n", "x".repeat(90)))
+            .collect::<String>();
+        assert!(matches!(
+            auto_detect_output_filter(&grep),
+            Some(CommandAwareFilter::Grep)
+        ));
+        assert!(compact_grep_output(&grep).is_some_and(|filtered| filtered.len() < grep.len()));
+
+        let mut detected = tool_result_request(grep.clone());
+        let stats = compact_tool_results(&mut detected, true);
+        assert_eq!(detected["messages"][0]["content"], grep);
+        assert_eq!(stats, ToolCompactionStats::default());
+
+        let mut explicit = git_request("grep -nH needle src", grep.clone());
+        let stats = compact_tool_results(&mut explicit, true);
+        assert!(explicit["messages"][1]["content"].as_str().unwrap().len() < grep.len());
+        assert_eq!(stats.compacted_results, 1);
     }
 
     #[test]
