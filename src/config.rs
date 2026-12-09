@@ -494,6 +494,17 @@ pub struct ClientApiAccountRef {
     pub account_id: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientApiEndpoint {
+    ModelsRead,
+    ChatCompletions,
+    LegacyCompletions,
+    Responses,
+    AnthropicMessages,
+    Embeddings,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ClientApiKey {
     pub id: String,
@@ -508,6 +519,8 @@ pub struct ClientApiKey {
     pub requests_per_minute: Option<u32>,
     #[serde(default)]
     pub allowed_accounts: Option<Vec<ClientApiAccountRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
 }
 
 #[cfg(test)]
@@ -548,6 +561,7 @@ mod tests {
         assert!(config.client_api_keys[0].allowed_models.is_empty());
         assert_eq!(config.client_api_keys[0].requests_per_minute, None);
         assert_eq!(config.client_api_keys[0].allowed_accounts, None);
+        assert_eq!(config.client_api_keys[0].allowed_endpoints, None);
     }
 
     #[test]

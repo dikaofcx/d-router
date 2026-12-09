@@ -1,6 +1,7 @@
 use crate::config::{
-    AccountSelection, AppConfig, ClientApiAccountRef, ClientApiKey, ComboStrategy,
-    CredentialAccount, ModelCapability, ModelCombo, ModelMapping, Provider, SettingsInput,
+    AccountSelection, AppConfig, ClientApiAccountRef, ClientApiEndpoint, ClientApiKey,
+    ComboStrategy, CredentialAccount, ModelCapability, ModelCombo, ModelMapping, Provider,
+    SettingsInput,
 };
 use crate::oauth::PendingOAuth;
 use crate::quota::{QuotaStatus, QuotaStatusView, StoredQuotaStatus};
@@ -239,6 +240,7 @@ pub enum ApiRequestAccess {
         allowed_models: Vec<String>,
         requests_per_minute: Option<u32>,
         allowed_accounts: Option<Vec<ClientApiAccountRef>>,
+        allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
     },
 }
 
@@ -249,6 +251,21 @@ impl ApiRequestAccess {
             Self::Managed { allowed_models, .. } => {
                 allowed_models.is_empty() || allowed_models.iter().any(|allowed| allowed == model)
             }
+            Self::Unauthorized => false,
+        }
+    }
+
+    pub fn allows_endpoint(&self, endpoint: ClientApiEndpoint) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Managed {
+                allowed_endpoints: None,
+                ..
+            } => true,
+            Self::Managed {
+                allowed_endpoints: Some(allowed),
+                ..
+            } => allowed.contains(&endpoint),
             Self::Unauthorized => false,
         }
     }
@@ -480,6 +497,23 @@ impl AppState {
         Ok(true)
     }
 
+    pub async fn rotate_client_api_key(
+        &self,
+        id: &str,
+        prefix: String,
+        key_hash: String,
+    ) -> anyhow::Result<bool> {
+        let mut config = self.config_snapshot().await;
+        let Some(key) = config.client_api_keys.iter_mut().find(|key| key.id == id) else {
+            return Ok(false);
+        };
+        key.prefix = prefix;
+        key.key_hash = key_hash;
+        self.save_config(config).await?;
+        self.clear_api_rate_limit(id).await;
+        Ok(true)
+    }
+
     pub async fn set_client_api_key_models(
         &self,
         id: &str,
@@ -501,6 +535,7 @@ impl AppState {
         allowed_models: Vec<String>,
         requests_per_minute: Option<u32>,
         allowed_accounts: Option<Vec<ClientApiAccountRef>>,
+        allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
     ) -> anyhow::Result<bool> {
         let mut config = self.config_snapshot().await;
         let Some(key) = config.client_api_keys.iter_mut().find(|key| key.id == id) else {
@@ -509,6 +544,7 @@ impl AppState {
         key.allowed_models = allowed_models;
         key.requests_per_minute = requests_per_minute;
         key.allowed_accounts = allowed_accounts;
+        key.allowed_endpoints = allowed_endpoints;
         self.save_config(config).await?;
         self.clear_api_rate_limit(id).await;
         Ok(true)
@@ -558,6 +594,7 @@ impl AppState {
                     allowed_models: key.allowed_models.clone(),
                     requests_per_minute: key.requests_per_minute,
                     allowed_accounts: key.allowed_accounts.clone(),
+                    allowed_endpoints: key.allowed_endpoints.clone(),
                 };
             }
         }

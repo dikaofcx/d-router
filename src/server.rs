@@ -1,9 +1,9 @@
 use crate::{
     config::{
         AccountInput, AccountSelectionInput, AccountSummary, ApiFormat, AppConfig, BudgetInput,
-        ClientApiAccountRef, ClientApiKey, ComboInput, ComboStrategy, ComboTarget,
-        CredentialAccount, ModelCapability, ModelCombo, ModelMapping, OAuthConfig, Provider,
-        ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput, Tier,
+        ClientApiAccountRef, ClientApiEndpoint, ClientApiKey, ComboInput, ComboStrategy,
+        ComboTarget, CredentialAccount, ModelCapability, ModelCombo, ModelMapping, OAuthConfig,
+        Provider, ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput, Tier,
     },
     images, json_schema, network,
     oauth::{
@@ -93,6 +93,7 @@ pub fn app(state: AppState) -> Router {
             "/api/client-keys/{id}/access",
             axum::routing::put(update_client_api_key_access),
         )
+        .route("/api/client-keys/{id}/rotate", post(rotate_client_api_key))
         .route("/api/providers", get(list_providers).post(create_provider))
         .route(
             "/api/providers/{id}/accounts",
@@ -315,6 +316,8 @@ struct ClientApiKeyInput {
     requests_per_minute: Option<u32>,
     #[serde(default)]
     allowed_accounts: Option<Vec<ClientApiAccountRef>>,
+    #[serde(default)]
+    allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
 }
 
 #[derive(Deserialize)]
@@ -340,6 +343,8 @@ struct ClientApiKeyAccessInput {
     requests_per_minute: Option<u32>,
     #[serde(default)]
     allowed_accounts: Option<Vec<ClientApiAccountRef>>,
+    #[serde(default)]
+    allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
 }
 
 const MAX_CLIENT_REQUESTS_PER_MINUTE: u32 = 100_000;
@@ -433,6 +438,22 @@ fn validate_allowed_accounts(
     Ok(Some(normalized))
 }
 
+fn validate_allowed_endpoints(
+    endpoints: Option<Vec<ClientApiEndpoint>>,
+) -> Result<Option<Vec<ClientApiEndpoint>>, String> {
+    let Some(endpoints) = endpoints else {
+        return Ok(None);
+    };
+    if endpoints.len() > 6 {
+        return Err("At most 6 API endpoint scopes can be selected".to_owned());
+    }
+    let mut seen = HashSet::new();
+    if endpoints.iter().any(|endpoint| !seen.insert(*endpoint)) {
+        return Err("API endpoint scopes must be unique".to_owned());
+    }
+    Ok(Some(endpoints))
+}
+
 async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !admin_allowed(&state, &headers) {
         return unauthorized("Admin token required");
@@ -451,6 +472,7 @@ async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap)
                 "allowed_models": key.allowed_models,
                 "requests_per_minute": key.requests_per_minute,
                 "allowed_accounts": key.allowed_accounts,
+                "allowed_endpoints": key.allowed_endpoints,
             })
         })
         .collect::<Vec<_>>();
@@ -476,6 +498,10 @@ async fn create_client_api_key(
     let config = state.config_snapshot().await;
     let allowed_accounts = match validate_allowed_accounts(input.allowed_accounts, &config) {
         Ok(accounts) => accounts,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    let allowed_endpoints = match validate_allowed_endpoints(input.allowed_endpoints) {
+        Ok(endpoints) => endpoints,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
     let name = input.name.trim();
@@ -516,6 +542,7 @@ async fn create_client_api_key(
         allowed_models,
         requests_per_minute,
         allowed_accounts,
+        allowed_endpoints,
     };
     match state.add_client_api_key(key).await {
         Ok(()) => (
@@ -668,8 +695,18 @@ async fn update_client_api_key_access(
         Ok(accounts) => accounts,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    let allowed_endpoints = match validate_allowed_endpoints(input.allowed_endpoints) {
+        Ok(endpoints) => endpoints,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     match state
-        .set_client_api_key_access(&id, allowed_models, requests_per_minute, allowed_accounts)
+        .set_client_api_key_access(
+            &id,
+            allowed_models,
+            requests_per_minute,
+            allowed_accounts,
+            allowed_endpoints,
+        )
         .await
     {
         Ok(true) => Json(json!({"ok":true})).into_response(),
@@ -683,6 +720,37 @@ async fn update_client_api_key_access(
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not update client API key access policy",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn rotate_client_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let secret = format!("drk_{}", Uuid::new_v4().simple());
+    let prefix = secret.chars().take(12).collect();
+    match state
+        .rotate_client_api_key(&id, prefix, hash_client_api_key(&secret))
+        .await
+    {
+        Ok(true) => Json(json!({"ok":true,"key":secret})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Client API key not found",
+            "not_found_error",
+        ),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not rotate client API key");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not rotate client API key",
                 "server_error",
             )
         }
@@ -1922,6 +1990,9 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::ModelsRead) {
+        return response;
+    }
     let cfg = state.config_snapshot().await;
     let list = active_model_ids_for_access(&cfg, &access)
         .into_iter()
@@ -1938,6 +2009,9 @@ async fn model_details(
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::ModelsRead) {
+        return response;
     }
     let cfg = state.config_snapshot().await;
     if !active_model_ids_for_access(&cfg, &access).contains(&model_id) {
@@ -2018,6 +2092,19 @@ fn model_info(id: String) -> Value {
     json!({"id":id,"object":"model","created":0,"owned_by":"d-router"})
 }
 
+fn denied_client_endpoint(
+    access: &ApiRequestAccess,
+    endpoint: ClientApiEndpoint,
+) -> Option<Response> {
+    (!access.allows_endpoint(endpoint)).then(|| {
+        error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to access this endpoint",
+            "permission_error",
+        )
+    })
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2026,6 +2113,9 @@ async fn chat_completions(
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::ChatCompletions) {
+        return response;
     }
     if let Err(message) = images::validate_openai_request(&body) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
@@ -2061,6 +2151,9 @@ async fn completions(
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::LegacyCompletions) {
+        return response;
     }
     let mut body = match legacy_completion_to_chat(&input) {
         Ok(body) => body,
@@ -2184,6 +2277,9 @@ async fn responses(
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::Responses) {
+        return response;
     }
     let mut body = match responses_request_to_chat(&input) {
         Ok(body) => body,
@@ -2397,6 +2493,9 @@ async fn anthropic_messages(
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::AnthropicMessages) {
+        return response;
+    }
     let mut body = match anthropic_to_openai(&input) {
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
@@ -2449,6 +2548,9 @@ async fn embeddings(
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::Embeddings) {
+        return response;
     }
     let Some(requested_model) = body
         .get("model")
@@ -8065,7 +8167,10 @@ mod tests {
             allowed_models: Vec::new(),
             requests_per_minute: None,
             allowed_accounts: Some(vec![bad]),
+            allowed_endpoints: Some(vec![ClientApiEndpoint::ChatCompletions]),
         };
+        assert!(scoped.allows_endpoint(ClientApiEndpoint::ChatCompletions));
+        assert!(!scoped.allows_endpoint(ClientApiEndpoint::Embeddings));
         assert_eq!(
             active_model_ids_for_access(&config, &scoped),
             std::collections::BTreeSet::from(["account-model".to_owned()])
@@ -8075,6 +8180,7 @@ mod tests {
             allowed_models: Vec::new(),
             requests_per_minute: None,
             allowed_accounts: Some(Vec::new()),
+            allowed_endpoints: None,
         };
         assert!(active_model_ids_for_access(&config, &empty_scope).is_empty());
         let legacy = ApiRequestAccess::Managed {
@@ -8082,7 +8188,10 @@ mod tests {
             allowed_models: Vec::new(),
             requests_per_minute: None,
             allowed_accounts: None,
+            allowed_endpoints: None,
         };
+        assert!(legacy.allows_endpoint(ClientApiEndpoint::Responses));
+        assert!(ApiRequestAccess::Unrestricted.allows_endpoint(ClientApiEndpoint::Embeddings));
         assert_eq!(
             active_model_ids_for_access(&config, &legacy),
             active_model_ids(&config)
@@ -8125,6 +8234,7 @@ mod tests {
                 provider_id: "account-provider".to_owned(),
                 account_id: "bad".to_owned(),
             }]),
+            allowed_endpoints: None,
         });
         let config_path =
             std::env::temp_dir().join(format!("d-router-account-scope-{}.json", Uuid::new_v4()));
@@ -8153,7 +8263,13 @@ mod tests {
 
         assert!(
             state
-                .set_client_api_key_access("isolated-key", Vec::new(), None, Some(Vec::new()))
+                .set_client_api_key_access(
+                    "isolated-key",
+                    Vec::new(),
+                    None,
+                    Some(Vec::new()),
+                    None,
+                )
                 .await
                 .unwrap()
         );
@@ -8219,7 +8335,8 @@ mod tests {
                 "/api/client-keys",
                 &json!({
                     "name":"Scoped client",
-                    "allowed_accounts":[{"provider_id":"account-provider","account_id":"bad"}]
+                    "allowed_accounts":[{"provider_id":"account-provider","account_id":"bad"}],
+                    "allowed_endpoints":["models_read","chat_completions"]
                 }),
                 "admin-account-policy",
             ))
@@ -8236,7 +8353,8 @@ mod tests {
                 &json!({
                     "allowed_models":[],
                     "requests_per_minute":null,
-                    "allowed_accounts":[{"provider_id":"account-provider","account_id":"good"}]
+                    "allowed_accounts":[{"provider_id":"account-provider","account_id":"good"}],
+                    "allowed_endpoints":["embeddings"]
                 }),
                 "admin-account-policy",
             ))
@@ -8253,7 +8371,8 @@ mod tests {
                     "allowed_accounts":[
                         {"provider_id":"account-provider","account_id":"good"},
                         {"provider_id":"account-provider","account_id":"good"}
-                    ]
+                    ],
+                    "allowed_endpoints":["embeddings","embeddings"]
                 }),
                 "admin-account-policy",
             ))
@@ -8270,9 +8389,14 @@ mod tests {
             ))
             .await
             .unwrap();
+        let listed = response_json(listed).await;
         assert_eq!(
-            response_json(listed).await["keys"][0]["allowed_accounts"],
+            listed["keys"][0]["allowed_accounts"],
             json!([{"provider_id":"account-provider","account_id":"good"}])
+        );
+        assert_eq!(
+            listed["keys"][0]["allowed_endpoints"],
+            json!(["embeddings"])
         );
         let persisted: AppConfig =
             serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
@@ -8282,6 +8406,10 @@ mod tests {
                 provider_id: "account-provider".to_owned(),
                 account_id: "good".to_owned(),
             }])
+        );
+        assert_eq!(
+            persisted.client_api_keys[0].allowed_endpoints,
+            Some(vec![ClientApiEndpoint::Embeddings])
         );
 
         let _ = std::fs::remove_file(config_path);
@@ -8322,6 +8450,7 @@ mod tests {
                 provider_id: "account-provider".to_owned(),
                 account_id: "bad".to_owned(),
             }]),
+            allowed_endpoints: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -10537,6 +10666,7 @@ mod tests {
             ],
             requests_per_minute: None,
             allowed_accounts: None,
+            allowed_endpoints: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -10614,6 +10744,7 @@ mod tests {
             allowed_models: Vec::new(),
             requests_per_minute: Some(1),
             allowed_accounts: None,
+            allowed_endpoints: None,
         });
         let config_path = std::env::temp_dir().join(format!(
             "d-router-client-model-scope-{}.json",
@@ -10758,6 +10889,7 @@ mod tests {
                 allowed_models: Vec::new(),
                 requests_per_minute: None,
                 allowed_accounts: None,
+                allowed_endpoints: None,
             },
             ClientApiKey {
                 id: "other-key".to_owned(),
@@ -10769,6 +10901,7 @@ mod tests {
                 allowed_models: Vec::new(),
                 requests_per_minute: None,
                 allowed_accounts: None,
+                allowed_endpoints: None,
             },
         ];
         let config_path =
@@ -10950,6 +11083,7 @@ mod tests {
             allowed_models: vec!["primary".to_owned()],
             requests_per_minute: Some(2),
             allowed_accounts: None,
+            allowed_endpoints: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -11106,6 +11240,7 @@ mod tests {
             allowed_models: vec!["primary".to_owned(), "backup".to_owned()],
             requests_per_minute: Some(8),
             allowed_accounts: None,
+            allowed_endpoints: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -12895,6 +13030,173 @@ mod tests {
             .unwrap();
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
         mock_server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+    #[tokio::test]
+    async fn endpoint_scopes_deny_unlisted_routes_before_upstream_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let upstream_requests = requests.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_completion_chat))
+                    .with_state(upstream_requests),
+            )
+            .await
+            .unwrap();
+        });
+
+        let secret = "endpoint-scope-test-secret";
+        let mut config = combo_config(&format!("http://{address}/v1"), Vec::new());
+        config.require_api_key = true;
+        config.client_api_keys.push(ClientApiKey {
+            id: "chat-only-key".to_owned(),
+            name: "Chat only".to_owned(),
+            prefix: "drk_chat_only".to_owned(),
+            key_hash: hash_client_api_key(secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: None,
+            allowed_endpoints: Some(vec![ClientApiEndpoint::ChatCompletions]),
+        });
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-client-endpoint-scope-{}.json",
+            Uuid::new_v4()
+        ));
+        let state = AppState::test_with_config(config, config_path.clone());
+
+        for (method, path, body) in [
+            ("GET", "/v1/models", json!({})),
+            ("GET", "/v1/models/primary", json!({})),
+            (
+                "POST",
+                "/v1/completions",
+                json!({"model":"primary","prompt":"hello"}),
+            ),
+            (
+                "POST",
+                "/v1/responses",
+                json!({"model":"primary","input":"hello"}),
+            ),
+            (
+                "POST",
+                "/v1/messages",
+                json!({"model":"primary","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}),
+            ),
+            (
+                "POST",
+                "/v1/embeddings",
+                json!({"model":"primary","input":"hello"}),
+            ),
+        ] {
+            let response = app(state.clone())
+                .oneshot(bearer_json_request(method, path, &body, secret))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            assert_eq!(
+                response_json(response).await["error"]["type"],
+                "permission_error",
+                "{method} {path}"
+            );
+        }
+        assert!(requests.lock().unwrap().is_empty());
+
+        let allowed = app(state)
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","messages":[{"role":"user","content":"hello"}]}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        upstream.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn rotating_a_client_key_invalidates_old_secret_and_preserves_policy() {
+        let old_secret = "old-rotation-secret";
+        let mut config = AppConfig {
+            require_api_key: true,
+            ..AppConfig::default()
+        };
+        config.client_api_keys.push(ClientApiKey {
+            id: "rotating-key".to_owned(),
+            name: "Rotating client".to_owned(),
+            prefix: "drk_old_rotation".to_owned(),
+            key_hash: hash_client_api_key(old_secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: vec!["primary".to_owned()],
+            requests_per_minute: Some(7),
+            allowed_accounts: None,
+            allowed_endpoints: Some(vec![ClientApiEndpoint::Responses]),
+        });
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-client-key-rotation-{}.json",
+            Uuid::new_v4()
+        ));
+        let mut state = AppState::test_with_config(config, config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-rotation-token".to_owned());
+
+        let unauthorized_rotation = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/client-keys/rotating-key/rotate",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_rotation.status(), StatusCode::UNAUTHORIZED);
+
+        let rotated = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/client-keys/rotating-key/rotate",
+                &json!({}),
+                "admin-rotation-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rotated.status(), StatusCode::OK);
+        let rotated = response_json(rotated).await;
+        let new_secret = rotated["key"].as_str().unwrap();
+        assert!(new_secret.starts_with("drk_"));
+        assert_ne!(new_secret, old_secret);
+        assert_eq!(
+            state.api_request_access(Some(old_secret)).await,
+            ApiRequestAccess::Unauthorized
+        );
+        let new_access = state.api_request_access(Some(new_secret)).await;
+        assert!(new_access.allows_endpoint(ClientApiEndpoint::Responses));
+        assert!(!new_access.allows_endpoint(ClientApiEndpoint::ChatCompletions));
+
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.client_api_keys[0].key_hash,
+            hash_client_api_key(new_secret)
+        );
+        assert_eq!(
+            persisted.client_api_keys[0].allowed_models,
+            vec!["primary".to_owned()]
+        );
+        assert_eq!(persisted.client_api_keys[0].requests_per_minute, Some(7));
+        assert_eq!(
+            persisted.client_api_keys[0].allowed_endpoints,
+            Some(vec![ClientApiEndpoint::Responses])
+        );
+
         let _ = std::fs::remove_file(config_path);
     }
 }

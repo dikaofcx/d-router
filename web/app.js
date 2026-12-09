@@ -43,6 +43,14 @@
   const alertPreferencesKey = 'd-router-alert-preferences-v1';
   const alertAcknowledgementsKey = 'd-router-alert-acknowledgements-v1';
   const defaultAlertPreferences = { quotaRemainingPercent: 20, budgetWarningPercent: 80, costSpikeMultiplier: 2 };
+  const clientApiEndpoints = [
+    { value: 'models_read', label: 'Model catalog · GET /v1/models' },
+    { value: 'chat_completions', label: 'Chat Completions · POST /v1/chat/completions' },
+    { value: 'legacy_completions', label: 'Legacy Completions · POST /v1/completions' },
+    { value: 'responses', label: 'Responses · POST /v1/responses' },
+    { value: 'anthropic_messages', label: 'Anthropic Messages · POST /v1/messages' },
+    { value: 'embeddings', label: 'Embeddings · POST /v1/embeddings' },
+  ];
 
   function readAlertPreferences() {
     try {
@@ -1210,11 +1218,13 @@
     const action = key.enabled ? 'Disable' : 'Enable';
     const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
     const allowedAccounts = key.allowed_accounts === null || key.allowed_accounts === undefined ? null : (Array.isArray(key.allowed_accounts) ? key.allowed_accounts : []);
+    const allowedEndpoints = key.allowed_endpoints === null || key.allowed_endpoints === undefined ? null : (Array.isArray(key.allowed_endpoints) ? key.allowed_endpoints : []);
     const modelScope = allowedModels.length ? `${allowedModels.length} model${allowedModels.length === 1 ? '' : 's'}` : 'All models';
     const accountScope = allowedAccounts === null ? 'all accounts' : `${allowedAccounts.length} account${allowedAccounts.length === 1 ? '' : 's'}`;
-    const scope = `${modelScope} · ${accountScope}`;
+    const endpointScope = allowedEndpoints === null ? 'all endpoints' : `${allowedEndpoints.length} endpoint${allowedEndpoints.length === 1 ? '' : 's'}`;
+    const scope = `${modelScope} · ${accountScope} · ${endpointScope}`;
     const rateLimit = key.requests_per_minute == null ? 'Unlimited' : `${escapeHtml(key.requests_per_minute)}`;
-    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td>${rateLimit}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit access controls for ${escapeHtml(key.name)}">Access</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
+    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td>${rateLimit}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit access controls for ${escapeHtml(key.name)}">Access</button><button class="mini-button rotate-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Rotate secret for ${escapeHtml(key.name)}">Rotate</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
   }
 
   async function loadClientKeys() {
@@ -1233,6 +1243,7 @@
     $('#client-key-empty').hidden = clientKeysCache.length !== 0;
     rows.querySelectorAll('.edit-client-key-models').forEach((button) => button.addEventListener('click', () => openClientKeyModelsDialog(button.dataset.id)));
     rows.querySelectorAll('.toggle-client-key').forEach((button) => button.addEventListener('click', () => toggleClientKey(button.dataset.id)));
+    rows.querySelectorAll('.rotate-client-key').forEach((button) => button.addEventListener('click', () => rotateClientKey(button.dataset.id)));
     rows.querySelectorAll('.revoke-client-key').forEach((button) => button.addEventListener('click', () => revokeClientKey(button.dataset.id)));
   }
 
@@ -1240,6 +1251,7 @@
     $('#client-key-form-error').textContent = '';
     clientKeyForm.reset();
     renderClientKeyAccountChoices('#new-client-key-accounts', null);
+    renderClientKeyEndpointChoices('#new-client-key-endpoints', null);
     clientKeyDialog.showModal();
   }
 
@@ -1253,7 +1265,8 @@
     const requests_per_minute = rpmInput ? Number(rpmInput) : null;
     try {
       const allowed_accounts = readAllowedAccounts('#new-client-key-accounts-enabled', '#new-client-key-accounts');
-      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, allowed_accounts, requests_per_minute }) });
+      const allowed_endpoints = readAllowedEndpoints('#new-client-key-endpoints-enabled', '#new-client-key-endpoints');
+      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute }) });
       createdClientKeyId = result.id;
       $('#created-client-key-value').textContent = result.key;
       $('#client-key-created').hidden = false;
@@ -1325,6 +1338,24 @@
     }).filter(Boolean);
   }
 
+  function renderClientKeyEndpointChoices(listSelector, allowedEndpoints) {
+    const list = $(listSelector);
+    if (!list) return;
+    const selected = new Set(Array.isArray(allowedEndpoints)
+      ? allowedEndpoints
+      : clientApiEndpoints.map((endpoint) => endpoint.value));
+    list.innerHTML = clientApiEndpoints.map((endpoint) => {
+      const checked = selected.has(endpoint.value) ? ' checked' : '';
+      return `<label class="client-key-account-option"><input type="checkbox" value="${endpoint.value}"${checked}><span>${escapeHtml(endpoint.label)}</span></label>`;
+    }).join('');
+  }
+
+  function readAllowedEndpoints(toggleSelector, listSelector) {
+    if (!$(toggleSelector).checked) return null;
+    const list = $(listSelector);
+    return [...list.querySelectorAll('input[type="checkbox"]:checked')].map((input) => input.value);
+  }
+
   function openClientKeyModelsDialog(id) {
     const key = clientKeysCache.find((item) => item.id === id);
     if (!key) return;
@@ -1334,6 +1365,9 @@
     const accountRestricted = Array.isArray(key.allowed_accounts);
     $('#client-key-accounts-enabled').checked = accountRestricted;
     renderClientKeyAccountChoices('#client-key-accounts', accountRestricted ? key.allowed_accounts : null);
+    const endpointRestricted = Array.isArray(key.allowed_endpoints);
+    $('#client-key-endpoints-enabled').checked = endpointRestricted;
+    renderClientKeyEndpointChoices('#client-key-endpoints', endpointRestricted ? key.allowed_endpoints : null);
     $('#client-key-rpm-editor').value = key.requests_per_minute ?? '';
     $('#client-key-models-error').textContent = '';
     clientKeyModelsDialog.showModal();
@@ -1348,8 +1382,9 @@
     const requests_per_minute = rpmInput ? Number(rpmInput) : null;
     try {
       const allowed_accounts = readAllowedAccounts('#client-key-accounts-enabled', '#client-key-accounts');
+      const allowed_endpoints = readAllowedEndpoints('#client-key-endpoints-enabled', '#client-key-endpoints');
       await api(`/api/client-keys/${encodeURIComponent(editingClientKeyId)}/access`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, allowed_accounts, requests_per_minute }),
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute }),
       });
       clientKeyModelsDialog.close();
       editingClientKeyId = null;
@@ -1375,6 +1410,20 @@
       await api(`/api/client-keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (createdClientKeyId === id) dismissCreatedClientKey();
       toast('Client key revoked.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function rotateClientKey(id) {
+    const key = clientKeysCache.find((item) => item.id === id);
+    if (!key) return;
+    if (!window.confirm(`Rotate the secret for “${key.name}”? The current secret will stop working immediately. The new secret is shown once, so update the app or tool using this key.`)) return;
+    try {
+      const result = await api(`/api/client-keys/${encodeURIComponent(id)}/rotate`, { method: 'POST' });
+      createdClientKeyId = id;
+      $('#created-client-key-value').textContent = result.key;
+      $('#client-key-created').hidden = false;
+      toast('Key rotated. The old secret is invalid; copy the new key now.');
       await refresh();
     } catch (error) { toast(error.message); }
   }

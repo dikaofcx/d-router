@@ -1,8 +1,8 @@
-# Roadmap backlog dan ledger implementasi: 109 fitur D-router
+# Roadmap backlog dan ledger implementasi: 110 fitur D-router
 
 **Status dokumen:** backlog sintesis riset dan catatan implementasi. Entri **implemented in D-router** hanya ditandai setelah implementasi native Rust, tes, dan dokumentasi diverifikasi. Entri berstatus **implemented (upstream 9Router)** adalah perilaku/kontrak yang teramati atau terdokumentasi di upstream dan belum boleh dianggap tersedia di D-router. Entri **documented contract (upstream unwired)** hanya didefinisikan dalam skema upstream, belum terhubung ke runtime. Entri **proposal** adalah usulan/derived untuk D-router dan belum terverifikasi sebagai fitur upstream.
 
-**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 109 ID unik (`f001`–`f109`), P1 8, P2 52, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
+**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 110 ID unik (`f001`–`f110`), P1 9, P2 52, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
 
 | ID | Fitur / inti | Fase | Status | Sumber primer |
 |---|---|---:|---|---|
@@ -115,6 +115,7 @@
 | f107 | **Scoped quota telemetry** — Preserve OpenAI project-token limits and Anthropic input/output, priority-tier, and workspace dimensions as separate, observable snapshot fields without inferring a common routing scope. | P3 | implemented in D-router (Rust, observation-only) | [OpenAI rate limits](https://developers.openai.com/api/docs/guides/rate-limits); [Anthropic rate limits](https://platform.claude.com/docs/en/api/rate-limits) |
 | f108 | **Quota-aware smart-combo provider routing** — Skip smart-combo providers whose fresh generic quota is exhausted, then use remaining headroom and reset timing after existing reliability/latency scores. | P3 | implemented in D-router (provider-scope subset) | [9Router Smart Routing guide](https://raw.githubusercontent.com/decolua/9router/master/gitbook/content/en/features/smart-routing.md) |
 | f109 | **Quota-text model-scoped backoff** — Recognize provider quota/rate-limit wording, including nonstandard client errors, and cool only the affected account/model alias with bounded exponential backoff. | P3 | implemented in D-router (Rust, bounded account+alias scope) | [9Router changelog](https://raw.githubusercontent.com/decolua/9router/master/CHANGELOG.md); [9Router error rules](https://raw.githubusercontent.com/decolua/9router/master/open-sse/config/errorConfig.js) |
+| f110 | **Managed client endpoint groups and immediate key rotation** — Add typed per-key scopes for model discovery, Chat/legacy Completions, Responses, Anthropic Messages, and embeddings; add admin-authenticated one-time secret rotation with immediate revocation. | P1 | implemented in D-router (Rust, bounded client-scope subset; offline/mock-tested, no live provider) | [9Router API-key helper](https://raw.githubusercontent.com/decolua/9router/master/src/shared/utils/apiKey.js); [9Router skill](https://raw.githubusercontent.com/decolua/9router/master/skills/9router/SKILL.md) |
 
 ## Catatan penggunaan
 
@@ -127,6 +128,10 @@
 ## Implementasi native di D-router
 
 Status `implemented in D-router` menandai implementasi lokal yang sudah diverifikasi dan dijelaskan kembali pada ledger ini. Status `implemented (upstream 9Router)`, `documented contract (upstream unwired)`, dan `proposal` menjelaskan bukti upstream atau asal usul rancangan; label upstream bukan status implementasi D-router.
+
+- **f110 — implemented in D-router (Rust, endpoint-scope subset + immediate rotation):** `ClientApiEndpoint` menyediakan enam grup tertutup: model catalog, Chat Completions, legacy Completions, Responses, Anthropic Messages, dan embeddings. `allowed_endpoints: null` mempertahankan akses legacy; daftar eksplisit yang kosong menolak semua grup; scope duplikat ditolak. Enforcement berlaku pada GET katalog/detail model serta lima route inference sebelum normalisasi atau panggilan upstream. Endpoint rotasi admin mengeluarkan `drk_<UUID>` sekali, menyimpan hash/prefix saja, segera menginvalidasi secret lama setelah config tersimpan, membersihkan rate-limit state, dan mempertahankan status aktif serta scope model/account/RPM/endpoint. Tes offline mencakup create/update, validasi duplikat, listing/persistence, enam request terlarang tanpa upstream, Chat yang diizinkan mencapai mock, dan invalidasi secret lama dengan kebijakan tetap utuh. Verifikasi: `cargo test` 269 lulus; `cargo clippy --all-targets --all-features -- -D warnings`, `node --check web/app.js`, validasi 207 ID HTML unik, dan `git diff --check` lulus. Tidak ada provider-live test. Diadaptasi dari ide API-key dan capability-scope 9Router, bukan klaim parity.
+
+  **Batasan f110:** scope hanya untuk endpoint client `/v1`, bukan scope admin-read/diagnostic. Rotasi memakai immediate revocation; proposal `dc005` tentang bounded grace belum diimplementasikan.
 
 - **f100 — implemented in D-router (Rust):** SQLite online backup otomatis sebelum migrasi skema pada database lama; sidecar SHA-256; pemeriksaan `integrity_check`; retensi tiga generasi; dan `d-router restore <backup-path> [database-path]` yang memverifikasi backup sebelum mengganti database. Restore bersifat eksplisit, bukan rollback otomatis.
 
