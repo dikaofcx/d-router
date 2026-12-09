@@ -616,7 +616,8 @@
     const targets = combo.targets.map((target, index) => `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
     const strategyLabel = combo.strategy === 'round_robin'
       ? 'round-robin start rotation'
-      : combo.strategy === 'smart' ? 'smart · recent performance' : 'sequential fallback';
+      : combo.strategy === 'smart' ? 'smart · recent performance'
+        : combo.strategy === 'strict' ? 'strict · first target only' : 'sequential fallback';
     return `<article class="combo-row" data-id="${escapeHtml(combo.id)}">
       <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${combo.targets.length} targets · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
       <ol class="combo-sequence">${targets}</ol>
@@ -666,8 +667,9 @@
     }).filter(Boolean).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
     const strategy = $('#combo-strategy').value;
     const attempts = Math.max(1, Number($('#attempts-setting').value) || 4);
-    const previewTargets = targets.slice(0, attempts);
-    $('#combo-preview-cap').textContent = `${previewTargets.length} of ${targets.length} selected target${targets.length === 1 ? '' : 's'} · max ${attempts} attempts`;
+    const previewTargets = strategy === 'strict' ? targets.slice(0, 1) : targets.slice(0, attempts);
+    const attemptLabel = strategy === 'strict' ? 'strict · first target only' : `max ${attempts} attempts`;
+    $('#combo-preview-cap').textContent = `${previewTargets.length} of ${targets.length} selected target${targets.length === 1 ? '' : 's'} · ${attemptLabel}`;
     $('#combo-preview-steps').innerHTML = previewTargets.length
       ? previewTargets.map((target, index) => {
         const provider = providersCache.find((item) => item.id === target.provider_id);
@@ -681,7 +683,9 @@
       ? 'This preview starts at target 1; later requests rotate the starting target before falling through.'
       : strategy === 'smart'
         ? 'This preview shows configured candidates. At runtime, smart routing ranks targets by seven-day success history, then successful-response p95 latency; without recent data it keeps this order.'
-        : 'Each request starts at target 1 and follows the listed order.';
+        : strategy === 'strict'
+          ? 'Strict uses only target 1 and never switches to another provider/model. Eligible accounts belonging to that provider may still be tried.'
+          : 'Each request starts at target 1 and follows the listed order.';
     const runtimeNote = 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
     $('#combo-preview-note').textContent = `${strategyNote} ${runtimeNote}`;
   }

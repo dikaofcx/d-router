@@ -7437,6 +7437,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_combo_does_not_fall_through_after_primary_upstream_failure() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS)),
+            openai_delay: Duration::ZERO,
+            anthropic_delay: Duration::ZERO,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .route("/v1/messages", post(mock_combo_anthropic))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let state = AppState::test_with_config(
+            combo_config(
+                &base_url,
+                vec![ModelCombo {
+                    id: "strict-combo-id".to_owned(),
+                    name: "strict-combo".to_owned(),
+                    strategy: ComboStrategy::Strict,
+                    targets: combo_targets(),
+                }],
+            ),
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"strict-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+
+        assert_ne!(response.status(), StatusCode::OK);
+        assert_eq!(*calls.lock().unwrap(), ["openai:first-upstream"]);
+        upstream.abort();
+    }
+
+    #[tokio::test]
     async fn round_robin_combo_falls_through_errors_and_skips_cooling_accounts() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let first_status = Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS));
@@ -9329,6 +9379,31 @@ mod tests {
         assert_eq!(
             response_json(dashboard_combos).await[0]["strategy"],
             "smart"
+        );
+        let strict_update = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                &format!("/api/combos/{id}"),
+                &json!({"name":"renamed-combo","strategy":"strict","targets":combo_targets()}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(strict_update.status(), StatusCode::OK);
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted.combos[0].strategy, ComboStrategy::Strict);
+        let dashboard_combos = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/combos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(dashboard_combos).await[0]["strategy"],
+            "strict"
         );
         let listed = app(state.clone())
             .oneshot(

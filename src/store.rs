@@ -707,9 +707,15 @@ impl AppState {
             .map(|combo| combo.strategy)
             .unwrap_or_default();
         let mut all: Vec<(Provider, ModelMapping)> = if let Some(combo) = combo {
+            let target_limit = if combo.strategy == ComboStrategy::Strict {
+                1
+            } else {
+                combo.targets.len()
+            };
             combo
                 .targets
                 .into_iter()
+                .take(target_limit)
                 .filter_map(|target| {
                     let provider = cfg
                         .providers
@@ -2575,6 +2581,93 @@ mod tests {
         let after_cooldown = state.candidates_for_model("ordered-combo").await;
         assert_eq!(after_cooldown.candidates.len(), 1);
         assert_eq!(after_cooldown.candidates[0].0.id, "provider-a");
+    }
+
+    #[tokio::test]
+    async fn strict_combo_never_promotes_later_targets_when_primary_is_unavailable_or_incompatible()
+    {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "strict-combo-id".to_owned(),
+            name: "strict-combo".to_owned(),
+            strategy: ComboStrategy::Strict,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+
+        let primary_only = state.candidates_for_model("strict-combo").await;
+        assert_eq!(primary_only.candidates.len(), 1);
+        assert_eq!(primary_only.candidates[0].0.id, "provider-a");
+
+        {
+            let mut config = state.0.config.write().await;
+            config
+                .providers
+                .iter_mut()
+                .find(|provider| provider.id == "provider-a")
+                .unwrap()
+                .enabled = false;
+        }
+        let disabled = state.candidates_for_model("strict-combo").await;
+        assert!(disabled.candidates.is_empty());
+        {
+            let mut config = state.0.config.write().await;
+            config
+                .providers
+                .iter_mut()
+                .find(|provider| provider.id == "provider-a")
+                .unwrap()
+                .enabled = true;
+        }
+
+        state.mark_provider_failure("provider-a", None).await;
+        let cooling = state.candidates_for_model("strict-combo").await;
+        assert!(cooling.candidates.is_empty());
+        assert!(cooling.retry_after_seconds.is_some());
+        state.mark_provider_success("provider-a").await;
+
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].models[0].capabilities = Some(vec![ModelCapability::Images]);
+            config.providers[1].models[0].capabilities = Some(vec![ModelCapability::Tools]);
+        }
+        let incompatible = state
+            .candidates_for_request("strict-combo", &[ModelCapability::Tools])
+            .await;
+        assert!(incompatible.candidates.is_empty());
+        assert_eq!(incompatible.capability_excluded, 1);
+
+        state
+            .save_model_price(ModelPrice {
+                model: "shared-model".to_owned(),
+                input_usd_per_million: 2.0,
+                output_usd_per_million: 4.0,
+            })
+            .await
+            .unwrap();
+        state
+            .record(usage_event(
+                "strict-cap-request",
+                "provider-a",
+                "shared-model",
+                500_000,
+                0,
+                true,
+                true,
+            ))
+            .await;
+        state.0.config.write().await.providers[0].monthly_budget_usd = Some(1.0);
+        let capped = state.candidates_for_model("strict-combo").await;
+        assert!(capped.candidates.is_empty());
+        assert_eq!(capped.budget_limited, 1);
     }
 
     #[tokio::test]

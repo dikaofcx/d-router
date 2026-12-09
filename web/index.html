@@ -201,7 +201,7 @@
         </section>
 
         <section class="section-block combo-section" id="combos" data-page="combos" hidden>
-          <div class="section-heading"><div><h1>Model combos</h1><p>One public model name can use sequential fallback, round-robin starts, or smart ranking from recent route history.</p></div><button class="button button-quiet" id="add-combo" type="button">＋ New combo</button></div>
+          <div class="section-heading"><div><h1>Model combos</h1><p>One public model name can use sequential fallback, round-robin starts, smart ranking, or strict first-target routing.</p></div><button class="button button-quiet" id="add-combo" type="button">＋ New combo</button></div>
           <div id="combo-list" class="combo-list" aria-live="polite"></div>
           <div id="combo-empty" class="empty-state"><div class="combo-mark" aria-hidden="true">↘</div><div><h3>No model combos yet</h3><p>Create a named model with at least two existing provider/model targets. The target order is the fallback order.</p></div><button class="button button-primary" id="add-combo-empty" type="button">Create a combo</button></div>
         </section>
@@ -339,12 +339,12 @@
       <div class="dialog-head"><div><h2 id="combo-dialog-title">Create a model combo</h2><p>The public combo name is sent as the client's <code>model</code> value.</p></div><button class="icon-button close-combo-dialog" type="button" aria-label="Close dialog">×</button></div>
       <div class="form-grid">
         <label class="span-two">Public model name<input id="combo-name" name="name" required maxlength="80" placeholder="e.g. reliable-chat"><small>Must be unique and cannot match an existing provider model alias.</small></label>
-        <label class="span-two">Execution strategy<select id="combo-strategy" name="strategy"><option value="sequential">Sequential fallback</option><option value="round_robin">Round-robin start</option><option value="smart">Smart · recent performance</option></select><small>Smart ranks targets using the last seven days of outcomes, then successful-response p95 latency. With no recent history, it keeps your configured order.</small></label>
+        <label class="span-two">Execution strategy<select id="combo-strategy" name="strategy"><option value="sequential">Sequential fallback</option><option value="round_robin">Round-robin start</option><option value="smart">Smart · recent performance</option><option value="strict">Strict · first target only</option></select><small>Smart ranks targets using the last seven days of outcomes, then successful-response p95 latency. Strict never switches provider/model; eligible accounts on the first provider may still be tried.</small></label>
       </div>
       <div class="target-editor-head"><div><strong>Target order</strong><small>At least 2, at most 12 existing targets</small></div><button class="mini-button" id="add-combo-target" type="button">＋ Add target</button></div>
       <ol id="combo-target-editor" class="combo-target-editor"></ol>
       <aside id="combo-preview" class="combo-preview" aria-labelledby="combo-preview-title" aria-live="polite"><div class="combo-preview-head"><strong id="combo-preview-title">Route preview</strong><span id="combo-preview-cap"></span></div><ol id="combo-preview-steps"></ol><p id="combo-preview-note"></p></aside>
-      <p class="helper-note">Sequential starts at the first target; round-robin rotates the starting target; smart ranks targets from recent history. Each strategy falls through after upstream errors, and the global maximum-attempts setting caps attempts per request.</p>
+      <p class="helper-note">Sequential starts at the first target; round-robin rotates the starting target; smart ranks targets from recent history. Those three strategies fall through after upstream errors. Strict uses only target 1 without provider/model fallback, while eligible accounts on that provider may still be tried.</p>
       <div id="combo-form-error" class="form-error" role="alert"></div>
       <div class="dialog-actions"><button class="button button-quiet close-combo-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Save combo</button></div>
     </form>
