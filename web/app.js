@@ -1423,7 +1423,7 @@
     const old = button.textContent;
     button.textContent = 'Loading…'; button.disabled = true;
     try {
-      const result = await api(`/api/providers/${encodeURIComponent(id)}/models/discover`, { method: 'POST' });
+      const result = await api(`/api/providers/${encodeURIComponent(id)}/models/discover?refresh=true`, { method: 'POST' });
       showDiscoveredModels(id, Array.isArray(result.models) ? result.models : []);
     } catch (error) { toast(error.message); }
     finally { button.textContent = old; button.disabled = false; }

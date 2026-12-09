@@ -219,7 +219,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `DELETE /api/providers/{id}/accounts/{account_id}` | Menghapus akun credential; admin token diperlukan |
 | `PUT /api/providers/{id}/accounts/selection` | Memilih `round_robin` atau `priority`; admin token diperlukan |
 | `POST /api/providers/{id}/oauth/start` | Memulai Authorization Code + PKCE untuk akun OAuth yang dikonfigurasi; admin token diperlukan |
-| `POST /api/providers/{id}/models/discover` | Mengambil ID dari `/models` provider OpenAI-compatible dengan auth tersimpan; admin token diperlukan |
+| `POST /api/providers/{id}/models/discover` | Mengambil ID dari `/models` provider OpenAI-compatible; respons sukses di-cache lokal 60 detik per provider/akun/credential. Tambahkan `?refresh=true` untuk melewati cache; admin token diperlukan |
 | `POST /api/providers/{id}/models/import` | Menambah atau memperbarui alias model provider; admin token diperlukan |
 | `GET /oauth/callback` | Callback terdaftar; memvalidasi state/host, menukar code, lalu menyimpan token |
 | `/api/*` | Dashboard, konfigurasi provider, status cooldown, setting, dan log metadata |

@@ -23,6 +23,13 @@ use std::{
 use tokio::sync::{Mutex, RwLock};
 
 type OAuthRefreshLockMap = HashMap<(String, String), Weak<Mutex<()>>>;
+const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+const MODEL_DISCOVERY_CACHE_LIMIT: usize = 256;
+
+struct ModelDiscoveryCacheEntry {
+    models: Vec<String>,
+    expires_at: Instant,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct UsageEvent {
@@ -181,6 +188,7 @@ pub struct InnerState {
     quota_status: Mutex<HashMap<String, QuotaStatus>>,
     account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
     api_rate_limiter: Mutex<ApiRateLimiter>,
+    model_discovery_cache: Mutex<HashMap<String, ModelDiscoveryCacheEntry>>,
     oauth_refresh_locks: Mutex<OAuthRefreshLockMap>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
     metrics: Mutex<UsageMetrics>,
@@ -235,6 +243,7 @@ impl AppState {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
@@ -258,6 +267,7 @@ impl AppState {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
@@ -269,6 +279,40 @@ impl AppState {
 
     pub async fn config_snapshot(&self) -> AppConfig {
         self.0.config.read().await.clone()
+    }
+
+    pub async fn cached_discovered_models(&self, key: &str) -> Option<(Vec<String>, u64)> {
+        let now = Instant::now();
+        let mut cache = self.0.model_discovery_cache.lock().await;
+        cache.retain(|_, entry| entry.expires_at > now);
+        let entry = cache.get(key)?;
+        Some((
+            entry.models.clone(),
+            ceil_seconds(entry.expires_at.saturating_duration_since(now)),
+        ))
+    }
+
+    pub async fn cache_discovered_models(&self, key: String, models: Vec<String>) -> u64 {
+        let now = Instant::now();
+        let mut cache = self.0.model_discovery_cache.lock().await;
+        cache.retain(|_, entry| entry.expires_at > now);
+        if !cache.contains_key(&key)
+            && cache.len() >= MODEL_DISCOVERY_CACHE_LIMIT
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            key,
+            ModelDiscoveryCacheEntry {
+                models,
+                expires_at: now + MODEL_DISCOVERY_CACHE_TTL,
+            },
+        );
+        MODEL_DISCOVERY_CACHE_TTL.as_secs()
     }
 
     pub async fn oauth_refresh_lock(&self, provider_id: &str, account_id: &str) -> Arc<Mutex<()>> {
@@ -2016,6 +2060,7 @@ mod tests {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
@@ -2023,6 +2068,49 @@ mod tests {
             admin_token: None,
             started: Instant::now(),
         }))
+    }
+
+    #[tokio::test]
+    async fn model_discovery_cache_expires_and_stays_bounded() {
+        let state = test_state();
+        let ttl = state
+            .cache_discovered_models(
+                "provider-a/account-a/token-hash".to_owned(),
+                vec!["model-a".to_owned()],
+            )
+            .await;
+        assert_eq!(ttl, MODEL_DISCOVERY_CACHE_TTL.as_secs());
+        let cached = state
+            .cached_discovered_models("provider-a/account-a/token-hash")
+            .await
+            .unwrap();
+        assert_eq!(cached.0, vec!["model-a"]);
+        assert!(cached.1 > 0 && cached.1 <= ttl);
+
+        state
+            .0
+            .model_discovery_cache
+            .lock()
+            .await
+            .get_mut("provider-a/account-a/token-hash")
+            .unwrap()
+            .expires_at = Instant::now() - Duration::from_secs(1);
+        assert!(
+            state
+                .cached_discovered_models("provider-a/account-a/token-hash")
+                .await
+                .is_none()
+        );
+
+        for index in 0..=MODEL_DISCOVERY_CACHE_LIMIT {
+            state
+                .cache_discovered_models(format!("key-{index}"), Vec::new())
+                .await;
+        }
+        assert_eq!(
+            state.0.model_discovery_cache.lock().await.len(),
+            MODEL_DISCOVERY_CACHE_LIMIT
+        );
     }
 
     fn account(id: &str, priority: i32) -> CredentialAccount {

@@ -33,6 +33,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     time::{Duration, Instant},
@@ -3995,10 +3996,35 @@ struct ImportModelsInput {
     models: Vec<crate::config::ModelMapping>,
 }
 
+#[derive(Deserialize, Default)]
+struct ModelDiscoveryQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+fn model_discovery_cache_key(
+    provider: &Provider,
+    account: &CredentialAccount,
+    token: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    for value in [
+        provider.id.as_str(),
+        provider.base_url.as_str(),
+        account.id.as_str(),
+        token,
+    ] {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
 async fn discover_provider_models(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<ModelDiscoveryQuery>,
 ) -> Response {
     if !admin_allowed(&state, &headers) {
         return unauthorized("Admin token required");
@@ -4059,6 +4085,17 @@ async fn discover_provider_models(
             );
         }
     };
+    let cache_key = model_discovery_cache_key(&provider, &account, &token);
+    if !query.refresh
+        && let Some((models, cache_ttl_seconds)) = state.cached_discovered_models(&cache_key).await
+    {
+        return Json(json!({
+            "models": models,
+            "cached": true,
+            "cache_ttl_seconds": cache_ttl_seconds
+        }))
+        .into_response();
+    }
     let (client, url) = match network::prepare_client(
         &endpoint(&provider.base_url, ApiFormat::OpenAi, true),
         Duration::from_secs(15),
@@ -4129,7 +4166,15 @@ async fn discover_provider_models(
             );
         }
     };
-    Json(json!({"models":models})).into_response()
+    let cache_ttl_seconds = state
+        .cache_discovered_models(cache_key, models.clone())
+        .await;
+    Json(json!({
+        "models": models,
+        "cached": false,
+        "cache_ttl_seconds": cache_ttl_seconds
+    }))
+    .into_response()
 }
 
 async fn import_provider_models(
@@ -5661,6 +5706,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_discovery_cache_hits_refreshes_and_isolated_by_credential() {
+        let mock = ModelsMockState {
+            authorization: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new(StatusCode::OK)),
+            body: Arc::new(Mutex::new(json!({"data":[{"id":"model-v1"}]}).to_string())),
+            chunked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_mock = mock.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/models", get(mock_models_endpoint))
+                    .with_state(server_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let mut provider = combo_provider(
+            "discovery-cache",
+            "Discovery cache",
+            &format!("http://{address}/v1"),
+            ApiFormat::OpenAi,
+            "alias",
+            "upstream",
+        );
+        provider.api_key = Some("discovery-cache-secret".to_owned());
+        let config = AppConfig {
+            providers: vec![provider],
+            ..AppConfig::default()
+        };
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-discovery-cache-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(config, config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-test-token".to_owned());
+        let discovery_request = |uri: &str| {
+            let mut request = json_request("POST", uri, &json!({}));
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer admin-test-token"),
+            );
+            request
+        };
+        let path = "/api/providers/discovery-cache/models/discover";
+
+        let first = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = response_json(first).await;
+        assert_eq!(first["models"], json!(["model-v1"]));
+        assert_eq!(first["cached"], false);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        *mock.body.lock().unwrap() = json!({"data":[{"id":"model-v2"}]}).to_string();
+        let cached = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        let cached = response_json(cached).await;
+        assert_eq!(cached["models"], json!(["model-v1"]));
+        assert_eq!(cached["cached"], true);
+        assert!(
+            cached["cache_ttl_seconds"]
+                .as_u64()
+                .is_some_and(|ttl| ttl > 0)
+        );
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let refreshed = app(state.clone())
+            .oneshot(discovery_request(&format!("{path}?refresh=true")))
+            .await
+            .unwrap();
+        let refreshed = response_json(refreshed).await;
+        assert_eq!(refreshed["models"], json!(["model-v2"]));
+        assert_eq!(refreshed["cached"], false);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        *mock.body.lock().unwrap() = json!({"data":[{"id":"model-v3"}]}).to_string();
+        let mut rotated = state.find_provider("discovery-cache").await.unwrap();
+        rotated.api_key = Some("rotated-discovery-cache-secret".to_owned());
+        state.replace_provider(rotated).await.unwrap();
+        let rotated_result = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        let rotated_result = response_json(rotated_result).await;
+        assert_eq!(rotated_result["models"], json!(["model-v3"]));
+        assert_eq!(rotated_result["cached"], false);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            mock.authorization.lock().unwrap().as_deref(),
+            Some("Bearer rotated-discovery-cache-secret")
+        );
+        server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
     async fn model_discovery_follows_opaque_next_cursor() {
         let (state, mock, server, config_path) =
             paginated_models_setup(ModelPaginationMode::Cursor).await;
@@ -5840,7 +5988,11 @@ mod tests {
 
         *mock.status.lock().unwrap() = StatusCode::UNAUTHORIZED;
         *mock.body.lock().unwrap() = r#"{"error":"provider-secret-in-error-body"}"#.to_owned();
-        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        let mut request = json_request(
+            "POST",
+            "/api/providers/gemini/models/discover?refresh=true",
+            &json!({}),
+        );
         request.headers_mut().insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer admin-test-token"),
@@ -5854,7 +6006,11 @@ mod tests {
         *mock.status.lock().unwrap() = StatusCode::OK;
         *mock.body.lock().unwrap() =
             format!("{{\"data\":[]}}{}", " ".repeat(MODEL_LIST_RESPONSE_LIMIT));
-        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        let mut request = json_request(
+            "POST",
+            "/api/providers/gemini/models/discover?refresh=true",
+            &json!({}),
+        );
         request.headers_mut().insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer admin-test-token"),
@@ -5869,7 +6025,11 @@ mod tests {
         );
         mock.chunked
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        let mut request = json_request(
+            "POST",
+            "/api/providers/gemini/models/discover?refresh=true",
+            &json!({}),
+        );
         request.headers_mut().insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer admin-test-token"),
@@ -5887,7 +6047,11 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         *mock.status.lock().unwrap() = StatusCode::FOUND;
         let calls_before = mock.calls.load(std::sync::atomic::Ordering::SeqCst);
-        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        let mut request = json_request(
+            "POST",
+            "/api/providers/gemini/models/discover?refresh=true",
+            &json!({}),
+        );
         request.headers_mut().insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer admin-test-token"),
@@ -5901,7 +6065,11 @@ mod tests {
 
         *mock.status.lock().unwrap() = StatusCode::OK;
         *mock.body.lock().unwrap() = "not valid JSON provider-secret-for-test".to_owned();
-        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        let mut request = json_request(
+            "POST",
+            "/api/providers/gemini/models/discover?refresh=true",
+            &json!({}),
+        );
         request.headers_mut().insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer admin-test-token"),
@@ -5916,7 +6084,11 @@ mod tests {
         );
 
         *mock.body.lock().unwrap() = json!({"data":[{"id":"provider-secret-for-test"},{"id":"oauth-secret-for-test"},{"id":"safe-id"}]}).to_string();
-        let mut request = json_request("POST", "/api/providers/gemini/models/discover", &json!({}));
+        let mut request = json_request(
+            "POST",
+            "/api/providers/gemini/models/discover?refresh=true",
+            &json!({}),
+        );
         request.headers_mut().insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer admin-test-token"),
