@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::time::Duration;
 
 const MAX_RESET_SECONDS: u64 = 365 * 24 * 60 * 60;
+const MAX_EXHAUSTION_SECONDS: u64 = 300;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct QuotaStatus {
@@ -12,6 +13,8 @@ pub struct QuotaStatus {
     pub reset_at: Option<DateTime<Utc>>,
     pub retry_after_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing)]
+    exhausted_until: Option<DateTime<Utc>>,
 }
 
 impl QuotaStatus {
@@ -33,6 +36,19 @@ impl QuotaStatus {
         }
         if let Some(remaining) = remaining {
             self.remaining = Some(remaining);
+            let delay = if remaining == 0 {
+                if reset.is_some() || retry_after.is_some() {
+                    reset
+                        .unwrap_or_default()
+                        .max(retry_after.map_or(0, |delay| delay.as_secs()))
+                        .min(MAX_EXHAUSTION_SECONDS)
+                } else {
+                    MAX_EXHAUSTION_SECONDS
+                }
+            } else {
+                0
+            };
+            self.exhausted_until = add_seconds(now, delay);
         }
         if let Some(seconds) = reset {
             self.reset_at = add_seconds(now, seconds);
@@ -49,6 +65,16 @@ impl QuotaStatus {
             && self.remaining.is_none()
             && self.reset_at.is_none()
             && self.retry_after_at.is_none()
+    }
+
+    pub fn exhaustion_retry_after(&self, now: DateTime<Utc>) -> Option<Duration> {
+        if self.remaining != Some(0) {
+            return None;
+        }
+        let remaining = self.exhausted_until.as_ref()?.signed_duration_since(now);
+        (remaining > ChronoDuration::zero())
+            .then(|| remaining.to_std().ok())
+            .flatten()
     }
 }
 
@@ -164,5 +190,66 @@ mod tests {
             HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
         );
         assert_eq!(retry_after_delay(&headers), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn exhausted_quota_uses_reset_and_expires_at_its_deadline() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut headers = HeaderMap::new();
+        headers.insert("ratelimit-remaining", HeaderValue::from_static("0"));
+        headers.insert("ratelimit-reset", HeaderValue::from_static("45"));
+
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&headers, now));
+        assert_eq!(
+            status.exhaustion_retry_after(now),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            status.exhaustion_retry_after(now + ChronoDuration::seconds(45)),
+            None
+        );
+    }
+
+    #[test]
+    fn exhausted_quota_without_reset_expires_after_five_minutes_and_positive_remaining_clears_it() {
+        let now = Utc::now();
+        let mut headers = HeaderMap::new();
+        headers.insert("ratelimit-remaining", HeaderValue::from_static("0"));
+
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&headers, now));
+        assert_eq!(
+            status.exhaustion_retry_after(now),
+            Some(Duration::from_secs(MAX_EXHAUSTION_SECONDS))
+        );
+        assert_eq!(
+            status.exhaustion_retry_after(now + ChronoDuration::seconds(301)),
+            None
+        );
+
+        headers.insert("ratelimit-remaining", HeaderValue::from_static("3"));
+        assert!(status.observe_headers(&headers, now + ChronoDuration::seconds(1)));
+        assert_eq!(
+            status.exhaustion_retry_after(now + ChronoDuration::seconds(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn exhausted_quota_wait_is_capped_even_when_reset_is_long() {
+        let now = Utc::now();
+        let mut headers = HeaderMap::new();
+        headers.insert("ratelimit-remaining", HeaderValue::from_static("0"));
+        headers.insert("ratelimit-reset", HeaderValue::from_static("3600"));
+
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&headers, now));
+        assert_eq!(
+            status.exhaustion_retry_after(now),
+            Some(Duration::from_secs(MAX_EXHAUSTION_SECONDS))
+        );
     }
 }

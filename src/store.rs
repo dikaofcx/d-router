@@ -818,19 +818,31 @@ impl AppState {
         provider: &Provider,
     ) -> (Vec<CredentialAccount>, Option<u64>) {
         let now = Instant::now();
+        let quota_now = Utc::now();
         let mut eligible = Vec::new();
         let mut earliest_retry = None;
+        let quotas = self.0.account_quota_status.lock().await.clone();
         let cooldowns = self.0.account_cooldowns.lock().await;
         for account in provider
             .credential_accounts()
             .into_iter()
             .filter(|a| a.enabled)
         {
-            if let Some(cooldown) = cooldowns
-                .get(&(provider.id.clone(), account.id.clone()))
+            let key = (provider.id.clone(), account.id.clone());
+            let quota_retry = quotas
+                .get(&key)
+                .and_then(|quota| quota.exhaustion_retry_after(quota_now))
+                .map(ceil_seconds);
+            let cooldown_retry = cooldowns
+                .get(&key)
                 .filter(|cooldown| cooldown.until > now)
-            {
-                let seconds = ceil_seconds(cooldown.until.saturating_duration_since(now));
+                .map(|cooldown| ceil_seconds(cooldown.until.saturating_duration_since(now)));
+            let retry = match (quota_retry, cooldown_retry) {
+                (Some(quota), Some(cooldown)) => Some(quota.max(cooldown)),
+                (Some(quota), None) | (None, Some(quota)) => Some(quota),
+                (None, None) => None,
+            };
+            if let Some(seconds) = retry {
                 earliest_retry =
                     Some(earliest_retry.map_or(seconds, |current: u64| current.min(seconds)));
             } else {
@@ -2181,6 +2193,101 @@ mod tests {
             ["c", "a"]
         );
         assert_eq!(retry, Some(30));
+    }
+
+    #[tokio::test]
+    async fn account_routing_skips_only_exhausted_credentials_and_keeps_unknown_or_positive() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].accounts = vec![
+                account("exhausted", 0),
+                account("positive", 1),
+                account("unknown", 2),
+            ];
+            config.providers[0].account_selection = AccountSelection::Priority;
+        }
+        let mut exhausted_headers = reqwest::header::HeaderMap::new();
+        exhausted_headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("0"),
+        );
+        exhausted_headers.insert(
+            "ratelimit-reset",
+            reqwest::header::HeaderValue::from_static("60"),
+        );
+        state
+            .observe_account_quota("provider-a", "exhausted", &exhausted_headers)
+            .await;
+        let mut positive_headers = reqwest::header::HeaderMap::new();
+        positive_headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("8"),
+        );
+        state
+            .observe_account_quota("provider-a", "positive", &positive_headers)
+            .await;
+
+        let provider = state.find_provider("provider-a").await.unwrap();
+        let (eligible, retry) = state.account_candidates(&provider).await;
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["positive", "unknown"]
+        );
+        assert_eq!(retry, Some(60));
+    }
+
+    #[tokio::test]
+    async fn all_exhausted_accounts_report_the_earliest_quota_retry() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].accounts = vec![account("later", 0), account("sooner", 1)];
+            config.providers[0].account_selection = AccountSelection::Priority;
+        }
+        for (account_id, reset) in [("later", "40"), ("sooner", "15")] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                "ratelimit-remaining",
+                reqwest::header::HeaderValue::from_static("0"),
+            );
+            headers.insert(
+                "ratelimit-reset",
+                reqwest::header::HeaderValue::from_str(reset).unwrap(),
+            );
+            state
+                .observe_account_quota("provider-a", account_id, &headers)
+                .await;
+        }
+
+        let provider = state.find_provider("provider-a").await.unwrap();
+        let (eligible, retry) = state.account_candidates(&provider).await;
+        assert!(eligible.is_empty());
+        assert_eq!(retry, Some(15));
+    }
+
+    #[tokio::test]
+    async fn provider_quota_snapshot_does_not_suppress_other_credential_accounts() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].accounts = vec![account("one", 0), account("two", 1)];
+            config.providers[0].account_selection = AccountSelection::Priority;
+        }
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("0"),
+        );
+        state.observe_provider_quota("provider-a", &headers).await;
+
+        let provider = state.find_provider("provider-a").await.unwrap();
+        let (eligible, retry) = state.account_candidates(&provider).await;
+        assert_eq!(eligible.len(), 2);
+        assert!(retry.is_none());
     }
 
     #[tokio::test]

@@ -4624,6 +4624,13 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct QuotaRouteMockState {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        content: &'static str,
+        exhausted: bool,
+    }
+
+    #[derive(Clone)]
     struct OAuthRefreshMockState {
         access_tokens: Arc<Mutex<Vec<String>>>,
         refresh_tokens: Arc<Mutex<Vec<String>>>,
@@ -4858,6 +4865,31 @@ mod tests {
             "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
         }))
         .into_response()
+    }
+
+    async fn mock_quota_route_chat(
+        State(mock): State<QuotaRouteMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        mock.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut response = Json(json!({
+            "id":"quota-route-test",
+            "object":"chat.completion",
+            "created":1,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":mock.content},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response();
+        if mock.exhausted {
+            response
+                .headers_mut()
+                .insert("ratelimit-remaining", HeaderValue::from_static("0"));
+            response
+                .headers_mut()
+                .insert("ratelimit-reset", HeaderValue::from_static("120"));
+        }
+        response
     }
 
     async fn mock_combo_openai(
@@ -6252,6 +6284,112 @@ mod tests {
             ["openai:first-upstream", "anthropic:backup-upstream"]
         );
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn quota_exhaustion_skips_only_the_affected_account_on_the_next_request() {
+        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_address = first_listener.local_addr().unwrap();
+        let first_server = tokio::spawn({
+            let calls = first_calls.clone();
+            async move {
+                axum::serve(
+                    first_listener,
+                    Router::new()
+                        .route("/v1/chat/completions", post(mock_quota_route_chat))
+                        .with_state(QuotaRouteMockState {
+                            calls,
+                            content: "first provider",
+                            exhausted: true,
+                        }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_address = second_listener.local_addr().unwrap();
+        let second_server = tokio::spawn({
+            let calls = second_calls.clone();
+            async move {
+                axum::serve(
+                    second_listener,
+                    Router::new()
+                        .route("/v1/chat/completions", post(mock_quota_route_chat))
+                        .with_state(QuotaRouteMockState {
+                            calls,
+                            content: "fallback provider",
+                            exhausted: false,
+                        }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut first_provider = combo_provider(
+            "quota-first",
+            "Quota first",
+            &format!("http://{first_address}/v1"),
+            ApiFormat::OpenAi,
+            "quota-model",
+            "upstream-first",
+        );
+        first_provider.priority = 0;
+        let mut second_provider = combo_provider(
+            "quota-second",
+            "Quota second",
+            &format!("http://{second_address}/v1"),
+            ApiFormat::OpenAi,
+            "quota-model",
+            "upstream-second",
+        );
+        second_provider.priority = 1;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![first_provider, second_provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let request = || {
+            json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"quota-model","messages":[{"role":"user","content":"hello"}]}),
+            )
+        };
+
+        let first_response = app(state.clone()).oneshot(request()).await.unwrap();
+        assert_eq!(first_response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(first_response).await["choices"][0]["message"]["content"],
+            "first provider"
+        );
+        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            state
+                .account_quota_status("quota-first", "default")
+                .await
+                .and_then(|status| status.remaining),
+            Some(0)
+        );
+
+        let second_response = app(state.clone()).oneshot(request()).await.unwrap();
+        assert_eq!(second_response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(second_response).await["choices"][0]["message"]["content"],
+            "fallback provider"
+        );
+        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        first_server.abort();
+        second_server.abort();
     }
 
     #[tokio::test]
