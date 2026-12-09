@@ -7,57 +7,141 @@ const MAX_RESET_SECONDS: u64 = 365 * 24 * 60 * 60;
 const MAX_EXHAUSTION_SECONDS: u64 = 300;
 
 #[derive(Clone, Debug, Default, Serialize)]
+pub struct QuotaMetric {
+    pub limit: Option<u64>,
+    pub remaining: Option<u64>,
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+impl QuotaMetric {
+    fn is_empty(&self) -> bool {
+        self.limit.is_none() && self.remaining.is_none() && self.reset_at.is_none()
+    }
+
+    fn merge(&mut self, newer: Self) {
+        if newer.limit.is_some() {
+            self.limit = newer.limit;
+        }
+        if newer.remaining.is_some() {
+            self.remaining = newer.remaining;
+        }
+        if newer.reset_at.is_some() {
+            self.reset_at = newer.reset_at;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct QuotaStatus {
+    /// Generic RateLimit metadata retained for compatibility and conservative routing checks.
     pub limit: Option<u64>,
     pub remaining: Option<u64>,
     pub reset_at: Option<DateTime<Utc>>,
     pub retry_after_at: Option<DateTime<Utc>>,
+    /// Typed dimensions observed from documented provider response headers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests: Option<QuotaMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<QuotaMetric>,
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing)]
     exhausted_until: Option<DateTime<Utc>>,
 }
 
 impl QuotaStatus {
-    /// Merge valid generic rate-limit fields into this provider's latest snapshot.
-    /// Missing or malformed fields do not erase previously observed values.
+    /// Merge valid generic, OpenAI, or Anthropic rate-limit fields into the latest snapshot.
+    /// Missing or malformed fields do not erase previously observed values. Vendor-specific
+    /// metrics are telemetry only; routing exhaustion checks still require generic headers.
     pub fn observe_headers(&mut self, headers: &HeaderMap, now: DateTime<Utc>) -> bool {
         let limit = parse_numeric_field(headers, "ratelimit-limit");
         let remaining = parse_numeric_field(headers, "ratelimit-remaining");
         let reset = parse_numeric_field(headers, "ratelimit-reset")
             .filter(|seconds| *seconds <= MAX_RESET_SECONDS);
         let retry_after = retry_after_delay(headers);
+        let mut updated = false;
 
-        if limit.is_none() && remaining.is_none() && reset.is_none() && retry_after.is_none() {
-            return false;
-        }
-
-        if let Some(limit) = limit {
-            self.limit = Some(limit);
-        }
-        if let Some(remaining) = remaining {
-            self.remaining = Some(remaining);
-            let delay = if remaining == 0 {
-                if reset.is_some() || retry_after.is_some() {
-                    reset
-                        .unwrap_or_default()
-                        .max(retry_after.map_or(0, |delay| delay.as_secs()))
-                        .min(MAX_EXHAUSTION_SECONDS)
+        if limit.is_some() || remaining.is_some() || reset.is_some() || retry_after.is_some() {
+            if let Some(limit) = limit {
+                self.limit = Some(limit);
+            }
+            if let Some(remaining) = remaining {
+                self.remaining = Some(remaining);
+                let delay = if remaining == 0 {
+                    if reset.is_some() || retry_after.is_some() {
+                        reset
+                            .unwrap_or_default()
+                            .max(retry_after.map_or(0, |delay| delay.as_secs()))
+                            .min(MAX_EXHAUSTION_SECONDS)
+                    } else {
+                        MAX_EXHAUSTION_SECONDS
+                    }
                 } else {
-                    MAX_EXHAUSTION_SECONDS
-                }
-            } else {
-                0
-            };
-            self.exhausted_until = add_seconds(now, delay);
+                    0
+                };
+                self.exhausted_until = add_seconds(now, delay);
+            }
+            if let Some(seconds) = reset {
+                self.reset_at = add_seconds(now, seconds);
+            }
+            if let Some(delay) = retry_after {
+                self.retry_after_at = add_seconds(now, delay.as_secs());
+            }
+            updated = true;
         }
-        if let Some(seconds) = reset {
-            self.reset_at = add_seconds(now, seconds);
+
+        let requests = parse_vendor_metric(
+            headers,
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-reset-requests",
+            ResetFormat::Duration,
+            now,
+        )
+        .or_else(|| {
+            parse_vendor_metric(
+                headers,
+                "anthropic-ratelimit-requests-limit",
+                "anthropic-ratelimit-requests-remaining",
+                "anthropic-ratelimit-requests-reset",
+                ResetFormat::Rfc3339,
+                now,
+            )
+        });
+        let tokens = parse_vendor_metric(
+            headers,
+            "x-ratelimit-limit-tokens",
+            "x-ratelimit-remaining-tokens",
+            "x-ratelimit-reset-tokens",
+            ResetFormat::Duration,
+            now,
+        )
+        .or_else(|| {
+            parse_vendor_metric(
+                headers,
+                "anthropic-ratelimit-tokens-limit",
+                "anthropic-ratelimit-tokens-remaining",
+                "anthropic-ratelimit-tokens-reset",
+                ResetFormat::Rfc3339,
+                now,
+            )
+        });
+
+        if let Some(metric) = requests {
+            self.requests
+                .get_or_insert_with(QuotaMetric::default)
+                .merge(metric);
+            updated = true;
         }
-        if let Some(delay) = retry_after {
-            self.retry_after_at = add_seconds(now, delay.as_secs());
+        if let Some(metric) = tokens {
+            self.tokens
+                .get_or_insert_with(QuotaMetric::default)
+                .merge(metric);
+            updated = true;
         }
-        self.updated_at = Some(now);
-        true
+        if updated {
+            self.updated_at = Some(now);
+        }
+        updated
     }
 
     pub fn is_empty(&self) -> bool {
@@ -65,8 +149,12 @@ impl QuotaStatus {
             && self.remaining.is_none()
             && self.reset_at.is_none()
             && self.retry_after_at.is_none()
+            && self.requests.as_ref().is_none_or(QuotaMetric::is_empty)
+            && self.tokens.as_ref().is_none_or(QuotaMetric::is_empty)
     }
 
+    /// Vendor-specific dimensions are intentionally excluded: their scope may be model- or
+    /// project-specific, so only generic RateLimit remaining values can gate account routing.
     pub fn exhaustion_retry_after(&self, now: DateTime<Utc>) -> Option<Duration> {
         if self.remaining != Some(0) {
             return None;
@@ -76,6 +164,96 @@ impl QuotaStatus {
             .then(|| remaining.to_std().ok())
             .flatten()
     }
+}
+
+#[derive(Clone, Copy)]
+enum ResetFormat {
+    Duration,
+    Rfc3339,
+}
+
+fn parse_vendor_metric(
+    headers: &HeaderMap,
+    limit_name: &'static str,
+    remaining_name: &'static str,
+    reset_name: &'static str,
+    reset_format: ResetFormat,
+    now: DateTime<Utc>,
+) -> Option<QuotaMetric> {
+    let metric = QuotaMetric {
+        limit: parse_numeric_field(headers, limit_name),
+        remaining: parse_numeric_field(headers, remaining_name),
+        reset_at: headers
+            .get(reset_name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_reset_at(value.trim(), reset_format, now)),
+    };
+    (!metric.is_empty()).then_some(metric)
+}
+
+fn parse_reset_at(value: &str, format: ResetFormat, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    match format {
+        ResetFormat::Duration => {
+            let seconds = parse_vendor_duration(value)?;
+            (seconds <= MAX_RESET_SECONDS)
+                .then(|| add_seconds(now, seconds))
+                .flatten()
+        }
+        ResetFormat::Rfc3339 => {
+            let reset = DateTime::parse_from_rfc3339(value)
+                .ok()?
+                .with_timezone(&Utc);
+            let remaining = reset.signed_duration_since(now).num_seconds();
+            (remaining <= MAX_RESET_SECONDS as i64).then_some(reset)
+        }
+    }
+}
+
+/// Parse the compact Go-style durations used by OpenAI rate-limit reset headers.
+/// Values are rounded up to whole seconds so the dashboard never claims an early reset.
+fn parse_vendor_duration(value: &str) -> Option<u64> {
+    if value.is_empty() || value.len() > 96 || !value.is_ascii() {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    let mut total = 0.0_f64;
+    while index < bytes.len() {
+        let number_start = index;
+        let mut decimal_seen = false;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_digit() || (bytes[index] == b'.' && !decimal_seen))
+        {
+            decimal_seen |= bytes[index] == b'.';
+            index += 1;
+        }
+        if index == number_start {
+            return None;
+        }
+        let amount = value[number_start..index].parse::<f64>().ok()?;
+        if !amount.is_finite() || amount < 0.0 {
+            return None;
+        }
+
+        let unit_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        let multiplier = match &value[unit_start..index] {
+            "h" => 3_600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 0.001,
+            "us" => 0.000_001,
+            "ns" => 0.000_000_001,
+            _ => return None,
+        };
+        total += amount * multiplier;
+        if !total.is_finite() || total > MAX_RESET_SECONDS as f64 {
+            return None;
+        }
+    }
+    Some(total.ceil() as u64)
 }
 
 fn parse_numeric_field(headers: &HeaderMap, name: &'static str) -> Option<u64> {
@@ -138,7 +316,138 @@ mod tests {
     }
 
     #[test]
-    fn malformed_ambiguous_and_absent_headers_are_ignored() {
+    fn observes_openai_request_and_token_rate_limits() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-limit-requests", HeaderValue::from_static("60"));
+        headers.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("59"),
+        );
+        headers.insert("x-ratelimit-reset-requests", HeaderValue::from_static("1s"));
+        headers.insert(
+            "x-ratelimit-limit-tokens",
+            HeaderValue::from_static("150000"),
+        );
+        headers.insert(
+            "x-ratelimit-remaining-tokens",
+            HeaderValue::from_static("149984"),
+        );
+        headers.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("6m0s"));
+
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&headers, now));
+        let requests = status.requests.unwrap();
+        assert_eq!(requests.limit, Some(60));
+        assert_eq!(requests.remaining, Some(59));
+        assert_eq!(requests.reset_at, Some(now + ChronoDuration::seconds(1)));
+        let tokens = status.tokens.unwrap();
+        assert_eq!(tokens.limit, Some(150_000));
+        assert_eq!(tokens.remaining, Some(149_984));
+        assert_eq!(tokens.reset_at, Some(now + ChronoDuration::seconds(360)));
+        assert_eq!(status.updated_at, Some(now));
+    }
+
+    #[test]
+    fn observes_anthropic_request_and_token_limits_with_rfc3339_resets() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "anthropic-ratelimit-requests-limit",
+            HeaderValue::from_static("1000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-requests-remaining",
+            HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-requests-reset",
+            HeaderValue::from_static("2026-12-06T10:05:00Z"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-tokens-limit",
+            HeaderValue::from_static("40000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-tokens-remaining",
+            HeaderValue::from_static("12000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-tokens-reset",
+            HeaderValue::from_static("2026-12-06T10:02:00Z"),
+        );
+
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&headers, now));
+        assert_eq!(status.requests.as_ref().unwrap().limit, Some(1_000));
+        assert_eq!(status.requests.as_ref().unwrap().remaining, Some(0));
+        assert_eq!(
+            status.requests.as_ref().unwrap().reset_at,
+            Some(now + ChronoDuration::minutes(5))
+        );
+        assert_eq!(status.tokens.as_ref().unwrap().limit, Some(40_000));
+        assert_eq!(status.tokens.as_ref().unwrap().remaining, Some(12_000));
+        assert_eq!(
+            status.tokens.as_ref().unwrap().reset_at,
+            Some(now + ChronoDuration::minutes(2))
+        );
+        assert_eq!(status.exhaustion_retry_after(now), None);
+    }
+
+    #[test]
+    fn malformed_vendor_headers_do_not_erase_valid_metrics_or_create_snapshots() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut valid = HeaderMap::new();
+        valid.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("8"),
+        );
+        valid.insert("x-ratelimit-reset-requests", HeaderValue::from_static("2m"));
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&valid, now));
+        let prior_updated = status.updated_at;
+
+        let mut malformed = HeaderMap::new();
+        malformed.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("0, 1"),
+        );
+        malformed.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("999999999999h"),
+        );
+        assert!(!status.observe_headers(&malformed, now + ChronoDuration::seconds(5)));
+        assert_eq!(status.requests.as_ref().unwrap().remaining, Some(8));
+        assert_eq!(
+            status.requests.as_ref().unwrap().reset_at,
+            Some(now + ChronoDuration::minutes(2))
+        );
+        assert_eq!(status.updated_at, prior_updated);
+
+        let mut empty = QuotaStatus::default();
+        assert!(!empty.observe_headers(&malformed, now));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn vendor_duration_parser_rounds_up_and_rejects_ambiguous_values() {
+        assert_eq!(parse_vendor_duration("6m0s"), Some(360));
+        assert_eq!(parse_vendor_duration("1.2s"), Some(2));
+        assert_eq!(parse_vendor_duration("0.1s"), Some(1));
+        assert_eq!(parse_vendor_duration("0h0m0s"), Some(0));
+        assert_eq!(parse_vendor_duration("1s, 2s"), None);
+        assert_eq!(parse_vendor_duration("yesterday"), None);
+        assert_eq!(parse_vendor_duration("999999999h"), None);
+    }
+
+    #[test]
+    fn malformed_ambiguous_and_absent_generic_headers_are_ignored() {
         let now = Utc::now();
         let mut headers = HeaderMap::new();
         headers.insert(

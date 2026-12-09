@@ -32,6 +32,26 @@ test('summarizes reported quota, reset, retry, and active cooldown', () => {
   assert.match(result.rows[0], /Cooling · 1m 15s/);
 });
 
+test('shows generic, request, and token windows without conflating their reset clocks', () => {
+  const result = buildDashboard([{
+    name: 'Vendor quota lane', enabled: true,
+    quota_status: {
+      remaining: 3, limit: 10,
+      reset_at: new Date(now + 120_000).toISOString(),
+      requests: { remaining: 40, limit: 100, reset_at: new Date(now + 45_000).toISOString() },
+      tokens: { remaining: 1_250, limit: 5_000, reset_at: new Date(now + 90_000).toISOString() },
+      updated_at: new Date(now - 1_000).toISOString(),
+    },
+  }], now);
+
+  assert.match(result.rows[0], /Generic 3 \/ 10/);
+  assert.match(result.rows[0], /Requests 40 \/ 100/);
+  assert.match(result.rows[0], /Tokens 1,250 \/ 5,000/);
+  assert.match(result.rows[0], /reset 2m/);
+  assert.match(result.rows[0], /requests reset 45s/);
+  assert.match(result.rows[0], /tokens reset 1m 30s/);
+});
+
 test('keeps providers without standard quota headers visible as no snapshot', () => {
   const result = buildDashboard([{ name: 'No headers', enabled: false, tier: 'free' }], now);
 

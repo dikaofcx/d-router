@@ -46,6 +46,20 @@
     const statusOf = (source) => source.account
       ? (source.account.quota_status || {})
       : (source.provider.quota_status || {});
+    const metricValue = (metric) => `${metric.remaining == null ? '—' : formatCount(metric.remaining)} / ${metric.limit == null ? '—' : formatCount(metric.limit)}`;
+    const quotaSummary = (status) => {
+      const dimensions = [
+        status.remaining != null || status.limit != null
+          ? `Generic ${metricValue(status)}` : null,
+        status.requests && (status.requests.remaining != null || status.requests.limit != null)
+          ? `Requests ${metricValue(status.requests)}` : null,
+        status.tokens && (status.tokens.remaining != null || status.tokens.limit != null)
+          ? `Tokens ${metricValue(status.tokens)}` : null,
+      ].filter(Boolean);
+      return dimensions.length
+        ? dimensions.join(' · ')
+        : '— / —';
+    };
     const reported = (source) => {
       const updatedAt = statusOf(source).updated_at;
       return typeof updatedAt === 'string' && Number.isFinite(Date.parse(updatedAt));
@@ -58,17 +72,21 @@
       const status = statusOf(source);
       const subject = account || provider;
       const state = quotaState(subject);
-      const remaining = status.remaining == null ? '—' : formatCount(status.remaining);
-      const limit = status.limit == null ? '—' : formatCount(status.limit);
+      const deadlines = [];
       const reset = deadline(status.reset_at, now);
+      if (reset) deadlines.push(`reset ${reset}`);
+      for (const [label, metric] of [['requests', status.requests], ['tokens', status.tokens]]) {
+        const metricReset = metric && deadline(metric.reset_at, now);
+        if (metricReset) deadlines.push(`${label} reset ${metricReset}`);
+      }
       const retry = deadline(status.retry_after_at, now);
-      const deadlines = [reset && `reset ${reset}`, retry && `retry ${retry}`].filter(Boolean);
+      if (retry) deadlines.push(`retry ${retry}`);
       const tier = escapeHtml(provider.tier || 'unknown');
       const name = account?.name || provider.name || 'Unnamed provider';
       const kind = account ? `Account · ${provider.name || 'Unnamed provider'}` : `Provider lane · ${tier} · priority ${Number(provider.priority || 0)}`;
       const accountState = account ? { ...state, label: state.label === 'Enabled' ? 'Available' : state.label } : state;
       const observed = reported(source) ? new Date(status.updated_at).toLocaleString() : 'No snapshot';
-      return `<tr><td><strong>${escapeHtml(name)}</strong><small>${escapeHtml(kind)}</small></td><td><span class="quota-state ${state.className}">${escapeHtml(accountState.label)}</span></td><td class="quota-number">${remaining} / ${limit}</td><td>${deadlines.length ? escapeHtml(deadlines.join(' · ')) : 'Not reported'}</td><td>${escapeHtml(observed)}</td></tr>`;
+      return `<tr><td><strong>${escapeHtml(name)}</strong><small>${escapeHtml(kind)}</small></td><td><span class="quota-state ${state.className}">${escapeHtml(accountState.label)}</span></td><td class="quota-number">${escapeHtml(quotaSummary(status))}</td><td>${deadlines.length ? escapeHtml(deadlines.join(' · ')) : 'Not reported'}</td><td>${escapeHtml(observed)}</td></tr>`;
     });
     return { providerCount: lanes.length, reportedCount, cooldownCount, rows };
   }
