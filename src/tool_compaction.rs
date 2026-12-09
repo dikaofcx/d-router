@@ -17,6 +17,7 @@ pub struct ToolCompactionStats {
 #[derive(Clone, Copy)]
 enum CommandAwareFilter {
     CargoTest,
+    Pytest,
     GitStatus,
     GitLog,
     GitDiff,
@@ -55,6 +56,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
         if let Some(filter) = call_id.and_then(|id| command_filters.get(id)).copied() {
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
+                CommandAwareFilter::Pytest => compact_pytest_output(&compacted),
                 CommandAwareFilter::GitStatus => compact_git_status_hints(&compacted),
                 CommandAwareFilter::GitLog => compact_git_log_message_indentation(&compacted),
                 CommandAwareFilter::GitDiff => compact_git_diff_context(&compacted),
@@ -68,6 +70,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
             } else if matches!(
                 filter,
                 CommandAwareFilter::GitDiff
+                    | CommandAwareFilter::Pytest
                     | CommandAwareFilter::Grep
                     | CommandAwareFilter::Find
                     | CommandAwareFilter::Tree
@@ -151,6 +154,9 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
     }
     let mut parts = command.split_whitespace();
     let program = parts.next()?;
+    if program == "pytest" {
+        return Some(CommandAwareFilter::Pytest);
+    }
     if program == "grep" {
         let (mut line_numbers, mut filenames) = (false, false);
         for option in parts {
@@ -235,6 +241,69 @@ fn compact_successful_cargo_test_output(text: &str) -> Option<String> {
         }
     }
     (removed && output.len() < text.len()).then_some(output)
+}
+
+fn compact_pytest_output(text: &str) -> Option<String> {
+    let cleaned = strip_ansi_csi_sequences(text);
+    let lines: Vec<_> = cleaned.split('\n').collect();
+    let start = lines
+        .iter()
+        .position(|line| is_pytest_failure_header(line))?;
+    Some(lines[start..].join("\n").trim_end_matches('\n').to_owned())
+}
+
+fn is_pytest_failure_header(line: &str) -> bool {
+    let line = line.trim();
+    let equals = line.bytes().take_while(|byte| *byte == b'=').count();
+    if equals == 0 {
+        return false;
+    }
+    let Some(rest) = line.get(equals..).and_then(|rest| rest.strip_prefix(' ')) else {
+        return false;
+    };
+    let Some((section, trailing)) = rest.split_once(' ') else {
+        return false;
+    };
+    matches!(section, "FAILURES" | "ERRORS")
+        && !trailing.is_empty()
+        && trailing.bytes().all(|byte| byte == b'=')
+}
+
+fn strip_ansi_csi_sequences(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'[') {
+            let mut end = index + 2;
+            while bytes
+                .get(end)
+                .is_some_and(|byte| (b'0'..=b'?').contains(byte))
+            {
+                end += 1;
+            }
+            while bytes
+                .get(end)
+                .is_some_and(|byte| (b' '..=b'/').contains(byte))
+            {
+                end += 1;
+            }
+            if bytes
+                .get(end)
+                .is_some_and(|byte| (b'@'..=b'~').contains(byte))
+            {
+                index = end + 1;
+                continue;
+            }
+        }
+        let character = text[index..]
+            .chars()
+            .next()
+            .expect("index is always a UTF-8 boundary");
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
 }
 
 fn compact_git_status_hints(text: &str) -> Option<String> {
@@ -1070,6 +1139,17 @@ mod tests {
         ]})
     }
 
+    fn pytest_request(output: String) -> Value {
+        json!({"messages":[
+            {"role":"assistant","tool_calls":[{
+                "id":"call-pytest",
+                "type":"function",
+                "function":{"name":"run_command","arguments":{"command":"pytest"}}
+            }]},
+            {"role":"tool","tool_call_id":"call-pytest","content":output}
+        ]})
+    }
+
     fn git_request(command: &str, output: String) -> Value {
         json!({"messages":[
             {"role":"assistant","tool_calls":[{
@@ -1154,6 +1234,79 @@ mod tests {
 
         assert_eq!(body["messages"][1]["content"], output);
         assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn pytest_keeps_failure_section_and_drops_only_the_preceding_progress() {
+        let mut output = String::from("collected 80 items\n");
+        for index in 0..80 {
+            output.push_str(&format!(
+                "tests/test_suite.py::test_successful_case_{index:03} PASSED\n"
+            ));
+        }
+        let failure_start = output.len();
+        output.push_str("============================= FAILURES ==============================\n");
+        output.push_str("_____________________ test_broken _____________________\n");
+        output.push_str("E   AssertionError: complete diagnostic follows\n");
+        output.push_str(&"E   detailed response must stay visible\n".repeat(30));
+        output.push_str(
+            "=========================== short test summary info ============================\n",
+        );
+        output.push_str("FAILED tests/test_suite.py::test_broken - AssertionError\nexit code: 1\n");
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let expected = output[failure_start..].trim_end_matches('\n').to_owned();
+        let mut body = pytest_request(output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert_eq!(compacted, expected);
+        assert!(compacted.contains("FAILURES"));
+        assert!(compacted.contains("complete diagnostic follows"));
+        assert!(compacted.contains("exit code: 1"));
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.output_bytes, compacted.len());
+    }
+
+    #[test]
+    fn pytest_recognizes_error_headers_and_strips_ansi_csi_sequences() {
+        for section in ["FAILURES", "ERRORS"] {
+            let mut output = "test_passed PASSED\n".repeat(80);
+            output.push_str(&format!(
+                "\u{1b}[31m============================= {section} ==============================\u{1b}[0m\n"
+            ));
+            output.push_str("\u{1b}[31mE   full diagnostic remains\u{1b}[0m\n");
+            let mut body = pytest_request(output);
+
+            let stats = compact_tool_results(&mut body, true);
+            let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+            assert!(!compacted.contains('\u{1b}'));
+            assert!(compacted.contains(&format!("{section} ===")));
+            assert!(compacted.contains("E   full diagnostic remains"));
+            assert!(!compacted.contains("test_passed PASSED"));
+            assert_eq!(stats.compacted_results, 1);
+        }
+    }
+
+    #[test]
+    fn pytest_without_a_recognized_failure_header_remains_raw() {
+        let output = format!(
+            "{}pytest completed successfully\n",
+            "tests/test_suite.py::test_passed PASSED\n".repeat(80)
+        );
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let mut body = pytest_request(output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+        assert!(matches!(
+            classify_command("pytest -q"),
+            Some(CommandAwareFilter::Pytest)
+        ));
+        assert!(classify_command("pytest -q && echo done").is_none());
     }
 
     #[test]
