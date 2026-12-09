@@ -162,6 +162,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `GET /healthz` | Health check tanpa autentikasi |
 | `GET /v1/models` | Alias provider dan combo yang punya target aktif; memakai API key bila dikonfigurasi |
 | `POST /v1/chat/completions` | Chat Completions; streaming diteruskan ke provider OpenAI-compatible atau diterjemahkan dari Anthropic |
+| `POST /v1/embeddings` | Embeddings OpenAI-compatible; memakai alias model, akun/fallback, dan usage logging. Meneruskan `input`, `dimensions`, serta `encoding_format` (`float` atau `base64`); tidak mendukung streaming atau provider Anthropic |
 | `POST /v1/messages` | Anthropic Messages, termasuk streaming ke provider Anthropic atau diterjemahkan dari OpenAI-compatible |
 | `GET /api/logs` | 200 request terbaru beserta semua percobaan upstream per request, berurutan; hanya metadata, admin token diperlukan |
 | `GET /api/analytics?period=24h\|7d\|30d\|all` | Analytics lokal per model/provider/hari, termasuk estimasi biaya USD atau `null` bila tarif/usage tidak lengkap; admin token diperlukan |
@@ -231,8 +232,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 > Catatan penyimpanan: konfigurasi saat ini memakai JSON lokal berpermission `0600` di Unix, bukan enkripsi-at-rest. Lindungi akun OS dan backup file konfigurasi dengan semestinya.
 
 ## Fitur v0.1
-
-- OpenAI Chat Completions dan daftar model alias.
+- OpenAI Chat Completions, embeddings OpenAI-compatible, dan daftar model alias.
 - Adaptasi request/response dasar antara OpenAI Chat dan Anthropic Messages, termasuk tool calls non-streaming.
 - Provider custom dengan API key, generic OAuth 2.0 Authorization Code + PKCE, atau refresh-token.
 - Fallback Subscription → Cheap → Free, prioritas, dan round-robin di antara lane yang setara; akun per provider dapat dipilih round-robin atau prioritas, masing-masing dengan cooldown dan fallback; combo bernama mendukung sequential fallback (default) atau round-robin start atas target provider/model eksplisit.
@@ -255,7 +255,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 
 - Integrasi OAuth/device-login dan refresh-token khusus vendor, quota probe, interpretasi semantik/reset kuota khusus vendor, cooldown yang sadar kuota/vendor (cooldown transient generik sudah ada), combo fusion, smart routing dinamis, live price-list sync, dan cloud sync.
 - Event streaming media/non-teks, blok konten vendor khusus, dan ekstensi event provider belum dinormalisasi. Untuk streaming OpenAI ke Anthropic, usage chunk yang diteruskan ke client hanya disertakan bila `stream_options.include_usage=true`; bila upstream tidak mengirim usage, analytics tidak dapat menghitung token.
-- Dukungan RTK command-aware yang luas (saat ini hanya filter terbatas untuk `cargo test`, `git status`, `git log`, dan `git diff`), Headroom, Caveman/Ponytail, API Responses, embeddings, audio/image/video, web tools, dan executor vendor khusus.
+- Dukungan RTK command-aware yang luas (saat ini hanya filter terbatas untuk `cargo test`, `git status`, `git log`, dan `git diff`), Headroom, Caveman/Ponytail, API Responses, audio/image/video, web tools, dan executor vendor khusus.
 - Riwayat analytics tersimpan di SQLite lokal; konfigurasi provider tetap JSON. Enkripsi secret-at-rest belum tersedia.
 
 Desain internal v0.1 menjaga provider dan model mapping sebagai record terpisah supaya registry, executor khusus, quota plugin, dan penyimpanan konfigurasi terstruktur bisa ditambahkan tanpa mengubah endpoint client.

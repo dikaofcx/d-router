@@ -129,6 +129,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/alerts/webhook/send", post(send_alert_webhook))
         .route("/api/logs", get(logs))
         .route("/v1/models", get(models))
+        .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .with_state(state)
@@ -1659,6 +1660,402 @@ async fn anthropic_messages(
     execute_chat(state, body, true).await
 }
 
+async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !api_allowed(&state, &headers).await {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    let Some(requested_model) = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "A model name is required",
+            "invalid_request_error",
+        );
+    };
+    if !body.get("input").is_some_and(valid_embedding_input) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Input must be a non-empty string, an array of strings, or an array of token arrays",
+            "invalid_request_error",
+        );
+    }
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Streaming is not supported for embeddings",
+            "invalid_request_error",
+        );
+    }
+    if body
+        .get("encoding_format")
+        .is_some_and(|format| !matches!(format.as_str(), Some("float" | "base64")))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "encoding_format must be 'float' or 'base64'",
+            "invalid_request_error",
+        );
+    }
+    if body
+        .get("dimensions")
+        .is_some_and(|dimensions| !dimensions.as_u64().is_some_and(|value| value > 0))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "dimensions must be a positive integer",
+            "invalid_request_error",
+        );
+    }
+
+    execute_embeddings(state, body, requested_model).await
+}
+
+fn valid_embedding_input(input: &Value) -> bool {
+    match input {
+        Value::String(value) => !value.is_empty(),
+        Value::Array(items) if !items.is_empty() => {
+            items.iter().all(Value::is_string)
+                || items.iter().all(|item| {
+                    item.as_array().is_some_and(|tokens| {
+                        !tokens.is_empty() && tokens.iter().all(Value::is_u64)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+async fn execute_embeddings(state: AppState, body: Value, requested_model: String) -> Response {
+    let config = state.config_snapshot().await;
+    let route = state.candidates_for_model(&requested_model).await;
+    let route_configured = route.configured;
+    let route_had_candidates = !route.candidates.is_empty();
+    let mut retry_after_seconds = route.retry_after_seconds;
+    let budget_limited = route.budget_limited;
+    let budget_unknown = route.budget_unknown;
+    let is_combo = route.is_combo;
+    let mut candidates = Vec::new();
+    for (provider, mapping) in route.candidates {
+        if provider.format != ApiFormat::OpenAi {
+            continue;
+        }
+        let (accounts, account_retry) = state.account_candidates(&provider).await;
+        if accounts.is_empty() {
+            if let Some(seconds) = account_retry {
+                retry_after_seconds =
+                    Some(retry_after_seconds.map_or(seconds, |old| old.min(seconds)));
+            }
+            continue;
+        }
+        candidates.extend(
+            accounts
+                .into_iter()
+                .map(|account| (provider.clone(), mapping.clone(), account)),
+        );
+    }
+    if candidates.is_empty() {
+        if !route_had_candidates {
+            if budget_unknown > 0 && retry_after_seconds.is_none() {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "A configured provider cap cannot be checked because this month's estimated spend is unavailable",
+                    "provider_budget_unavailable",
+                );
+            }
+            if budget_limited > 0 && retry_after_seconds.is_none() {
+                return error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "All enabled providers for this model have reached their monthly spending caps",
+                    "provider_budget_exceeded",
+                );
+            }
+            if let Some(seconds) = retry_after_seconds {
+                return cooldown_error(seconds);
+            }
+        }
+        let message = if route_configured && route_had_candidates {
+            format!(
+                "No OpenAI-compatible provider is configured for embeddings model '{requested_model}'"
+            )
+        } else {
+            format!("No enabled provider is configured for embeddings model '{requested_model}'")
+        };
+        return error(StatusCode::NOT_FOUND, message, "model_not_found");
+    }
+
+    let request_id = Uuid::new_v4().to_string();
+    let attempts = config.max_attempts.clamp(1, 12);
+    let mut last_error = String::from("All configured providers failed");
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut last_retry_after_seconds = retry_after_seconds;
+    let mut tried = 0usize;
+    let mut blocked_providers = HashSet::new();
+    for (provider, mapping, account) in candidates {
+        if tried >= attempts {
+            break;
+        }
+        if blocked_providers.contains(&provider.id) {
+            continue;
+        }
+        tried += 1;
+        let attempt_started = Instant::now();
+        let original_provider_name = provider.name.clone();
+        let trace = AttemptTrace {
+            request_id: request_id.clone(),
+            model: requested_model.clone(),
+            attempt_index: tried as u32,
+            provider_id: provider.id.clone(),
+            account_name: account.name.clone(),
+            upstream_model: mapping.upstream.clone(),
+        };
+        let provider_id = trace.provider_id.clone();
+        let account_id = account.id.clone();
+        let (provider, account, token) =
+            match credential_for_account(&state, provider, account).await {
+                Ok(credentials) => credentials,
+                Err(message) => {
+                    state
+                        .mark_account_failure(&provider_id, &account_id, None)
+                        .await;
+                    last_retry_after_seconds = state
+                        .account_runtime_status(&provider_id, &account_id)
+                        .await
+                        .cooldown_remaining_seconds;
+                    last_error = message;
+                    state
+                        .record(event(
+                            &original_provider_name,
+                            "failure",
+                            None,
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("credential_error"),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+        let mut upstream_body = body.clone();
+        upstream_body["model"] = json!(mapping.upstream);
+        let url = embeddings_endpoint(&provider.base_url);
+        let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                let policy_rejection = failure.is_policy_rejection();
+                last_status = StatusCode::BAD_GATEWAY;
+                last_error = if policy_rejection {
+                    format!(
+                        "Provider '{}' endpoint is blocked by network policy",
+                        provider.name
+                    )
+                } else {
+                    format!("Provider '{}' could not be resolved", provider.name)
+                };
+                last_retry_after_seconds = None;
+                if !policy_rejection {
+                    state.mark_provider_failure(&provider.id, None).await;
+                    blocked_providers.insert(provider.id.clone());
+                    last_retry_after_seconds = state
+                        .provider_runtime_status(&provider.id)
+                        .await
+                        .cooldown_remaining_seconds;
+                }
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        None,
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some(if policy_rejection {
+                            "endpoint_policy"
+                        } else {
+                            "endpoint_resolution"
+                        }),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let request = auth_headers(
+            client.post(url).json(&upstream_body),
+            ApiFormat::OpenAi,
+            &token,
+        );
+        let upstream = match request.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                state.mark_provider_failure(&provider.id, None).await;
+                blocked_providers.insert(provider.id.clone());
+                last_retry_after_seconds = state
+                    .provider_runtime_status(&provider.id)
+                    .await
+                    .cooldown_remaining_seconds;
+                last_error = format!("Provider '{}' could not be reached", provider.name);
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        None,
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("transport_error"),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let status = upstream.status();
+        state
+            .observe_provider_quota(&provider.id, upstream.headers())
+            .await;
+        state
+            .observe_account_quota(&provider.id, &account_id, upstream.headers())
+            .await;
+        if !status.is_success() {
+            if account_cooldown_status(status) {
+                state
+                    .mark_account_failure(
+                        &provider.id,
+                        &account.id,
+                        retry_after_delay(upstream.headers()),
+                    )
+                    .await;
+                last_retry_after_seconds = state
+                    .account_runtime_status(&provider.id, &account.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            } else if cooldown_status(status) {
+                state
+                    .mark_provider_failure(&provider.id, retry_after_delay(upstream.headers()))
+                    .await;
+                blocked_providers.insert(provider.id.clone());
+                last_retry_after_seconds = state
+                    .provider_runtime_status(&provider.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            } else {
+                last_retry_after_seconds = None;
+            }
+            let message = upstream.text().await.unwrap_or_default();
+            last_error = format!(
+                "Provider '{}' returned HTTP {}: {}",
+                provider.name,
+                status.as_u16(),
+                safe_upstream_text(&message, 450, &provider)
+            );
+            last_status = status;
+            state
+                .record(event(
+                    &provider.name,
+                    "failure",
+                    Some(status.as_u16()),
+                    (None, None),
+                    attempt_started.elapsed().as_millis() as u64,
+                    &trace,
+                    Some("http_error"),
+                ))
+                .await;
+            if !retryable(status) && !is_combo {
+                break;
+            }
+            continue;
+        }
+
+        let bytes = match upstream.bytes().await {
+            Ok(bytes) => bytes,
+            Err(read_error) => {
+                state.mark_provider_failure(&provider.id, None).await;
+                last_retry_after_seconds = state
+                    .provider_runtime_status(&provider.id)
+                    .await
+                    .cooldown_remaining_seconds;
+                last_error = format!(
+                    "Provider '{}' returned an unreadable response: {}",
+                    provider.name,
+                    safe_text(&read_error.to_string(), 200)
+                );
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("response_read_error"),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let mut response_body: Value = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) if value.is_object() && value.get("data").is_some_and(Value::is_array) => {
+                value
+            }
+            _ => {
+                last_status = StatusCode::BAD_GATEWAY;
+                last_retry_after_seconds = None;
+                last_error = format!(
+                    "Provider '{}' returned an invalid embeddings response",
+                    provider.name
+                );
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("invalid_response"),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let input_tokens = response_body
+            .pointer("/usage/prompt_tokens")
+            .or_else(|| response_body.pointer("/usage/input_tokens"))
+            .or_else(|| response_body.pointer("/usage/total_tokens"))
+            .and_then(Value::as_u64);
+        response_body["model"] = json!(requested_model);
+        state.mark_account_success(&provider.id, &account.id).await;
+        state.mark_provider_success(&provider.id).await;
+        state
+            .record(event(
+                &provider.name,
+                "success",
+                Some(status.as_u16()),
+                (input_tokens, Some(0)),
+                attempt_started.elapsed().as_millis() as u64,
+                &trace,
+                None,
+            ))
+            .await;
+        return Json(response_body).into_response();
+    }
+    if tried == 0 {
+        last_error = "No provider attempts were made".to_owned();
+    }
+    let mut response = error(last_status, last_error, "upstream_error");
+    if let Some(seconds) = last_retry_after_seconds {
+        set_retry_after(&mut response, seconds);
+    }
+    response
+}
+
 async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), String> {
     let model = body
         .get("model")
@@ -2203,11 +2600,18 @@ fn endpoint(base: &str, format: ApiFormat, models: bool) -> String {
             }
         }
     };
+    endpoint_for_path(base, path)
+}
+fn embeddings_endpoint(base: &str) -> String {
+    endpoint_for_path(base, "embeddings")
+}
+fn endpoint_for_path(base: &str, path: &str) -> String {
     let trimmed = base.trim_end_matches('/');
     let trimmed = trimmed
         .strip_suffix("/chat/completions")
         .or_else(|| trimmed.strip_suffix("/messages"))
         .or_else(|| trimmed.strip_suffix("/models"))
+        .or_else(|| trimmed.strip_suffix("/embeddings"))
         .unwrap_or(trimmed);
     let path_is_root = url::Url::parse(trimmed)
         .ok()
@@ -3386,6 +3790,136 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    #[derive(Clone)]
+    struct EmbeddingsMockState {
+        status: StatusCode,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+    async fn mock_embeddings(
+        State(mock): State<EmbeddingsMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        mock.requests.lock().unwrap().push(body.clone());
+        if !mock.status.is_success() {
+            return (
+                mock.status,
+                Json(json!({"error":{"message":"temporary embedding failure"}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "object":"list",
+            "data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],
+            "model":body["model"],
+            "usage":{"prompt_tokens":3,"total_tokens":3}
+        }))
+        .into_response()
+    }
+    #[tokio::test]
+    async fn embeddings_use_model_aliases_retry_and_record_usage() {
+        let first_requests = Arc::new(Mutex::new(Vec::new()));
+        let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_address = first_listener.local_addr().unwrap();
+        let first_mock = EmbeddingsMockState {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            requests: first_requests.clone(),
+        };
+        let first_server = tokio::spawn(async move {
+            axum::serve(
+                first_listener,
+                Router::new()
+                    .route("/v1/embeddings", post(mock_embeddings))
+                    .with_state(first_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let second_requests = Arc::new(Mutex::new(Vec::new()));
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_address = second_listener.local_addr().unwrap();
+        let second_mock = EmbeddingsMockState {
+            status: StatusCode::OK,
+            requests: second_requests.clone(),
+        };
+        let second_server = tokio::spawn(async move {
+            axum::serve(
+                second_listener,
+                Router::new()
+                    .route("/v1/embeddings", post(mock_embeddings))
+                    .with_state(second_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let first_provider = combo_provider(
+            "p-embedding-first",
+            "First embeddings provider",
+            &format!("http://{first_address}/v1/chat/completions"),
+            ApiFormat::OpenAi,
+            "embedder",
+            "upstream-embedder-first",
+        );
+        let mut second_provider = combo_provider(
+            "p-embedding-second",
+            "Second embeddings provider",
+            &format!("http://{second_address}/v1"),
+            ApiFormat::OpenAi,
+            "embedder",
+            "upstream-embedder-second",
+        );
+        second_provider.priority = 1;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![first_provider, second_provider],
+                max_attempts: 4,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let invalid = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"embedder"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"embedder","input":"hello world","dimensions":2}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["model"], "embedder");
+        assert_eq!(body["data"][0]["embedding"], json!([0.1, 0.2]));
+        assert_eq!(
+            first_requests.lock().unwrap()[0]["model"],
+            "upstream-embedder-first"
+        );
+        assert_eq!(
+            second_requests.lock().unwrap()[0]["model"],
+            "upstream-embedder-second"
+        );
+        assert_eq!(second_requests.lock().unwrap()[0]["dimensions"], 2);
+        let events = state.recent_events().await;
+        assert_eq!(events.len(), 2);
+        let successful = events
+            .iter()
+            .find(|event| event.outcome == "success")
+            .unwrap();
+        assert_eq!(successful.model, "embedder");
+        assert_eq!(successful.input_tokens, 3);
+        assert_eq!(successful.output_tokens, 0);
+        first_server.abort();
+        second_server.abort();
+    }
+
     #[test]
     fn oauth_configuration_requires_secure_complete_code_flow_endpoints() {
         let mut oauth = OAuthConfig {
@@ -3459,6 +3993,14 @@ mod tests {
                 false
             ),
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            embeddings_endpoint("https://example.test/v1"),
+            "https://example.test/v1/embeddings"
+        );
+        assert_eq!(
+            embeddings_endpoint("https://example.test/v1/chat/completions"),
+            "https://example.test/v1/embeddings"
         );
     }
 
