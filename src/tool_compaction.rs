@@ -14,6 +14,9 @@ const MAX_NUMBERED_READ_BYTES: usize = 10 * 1024 * 1024;
 const NUMBERED_READ_HEAD_LINES: usize = 120;
 const NUMBERED_READ_TAIL_LINES: usize = 60;
 const NUMBERED_READ_MIN_LINES: usize = 250;
+const MAX_SEARCH_LIST_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+const SEARCH_LIST_FILES_PER_DIRECTORY: usize = 10;
+const SEARCH_LIST_MAX_DIRECTORIES: usize = 20;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -37,6 +40,7 @@ enum CommandAwareFilter {
     Tree,
     Ls,
     NumberedRead,
+    SearchList,
 }
 
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
@@ -67,13 +71,15 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
         let mut preserve_raw = false;
         let explicit_filter = call_id.and_then(|id| command_filters.get(id)).copied();
         let has_call_metadata = call_id.is_some_and(|id| tool_call_ids.contains(id));
-        let filter = explicit_filter.or_else(|| {
-            (command_aware && !has_call_metadata)
-                .then(|| auto_detect_output_filter(content))
-                .flatten()
-        });
-        let auto_detected_filter =
-            explicit_filter.is_none() && !has_call_metadata && filter.is_some();
+        let detected_filter = command_aware
+            .then(|| auto_detect_output_filter(content))
+            .flatten();
+        let auto_detected_filter = explicit_filter.is_none()
+            && detected_filter.is_some()
+            && (!has_call_metadata
+                || matches!(detected_filter, Some(CommandAwareFilter::SearchList)));
+        let filter =
+            explicit_filter.or_else(|| auto_detected_filter.then_some(detected_filter).flatten());
         if let Some(filter) = filter {
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
@@ -89,6 +95,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 CommandAwareFilter::Tree => compact_tree_output(&compacted),
                 CommandAwareFilter::Ls => compact_ls_long_output(&compacted),
                 CommandAwareFilter::NumberedRead => compact_numbered_read_output(&compacted),
+                CommandAwareFilter::SearchList => compact_search_list_output(&compacted),
             };
             if let Some(filtered) = filtered {
                 if auto_detected_filter && filtered.len() >= input_bytes {
@@ -206,6 +213,9 @@ fn auto_detect_output_filter(text: &str) -> Option<CommandAwareFilter> {
         .map(|line| line.trim_start_matches('\u{feff}'))
         .find(|line| !line.trim().is_empty())?;
 
+    if parse_search_list_header(first).is_some() {
+        return Some(CommandAwareFilter::SearchList);
+    }
     if first.starts_with("diff --git ") {
         return Some(CommandAwareFilter::GitDiff);
     }
@@ -296,6 +306,96 @@ fn auto_detect_output_filter(text: &str) -> Option<CommandAwareFilter> {
         })
         .count();
     (grep_like_lines >= 2).then_some(CommandAwareFilter::Grep)
+}
+
+fn parse_search_list_header(header: &str) -> Option<usize> {
+    let header = header.strip_prefix('\u{feff}').unwrap_or(header);
+    let rest = header.strip_prefix("Result of search in '")?;
+    let (_, suffix) = rest.split_once("' (total ")?;
+    let count_and_unit = suffix.strip_suffix("):")?;
+    let (count, unit) = count_and_unit.split_once(' ')?;
+    if !matches!(unit, "file" | "files") || count.is_empty() {
+        return None;
+    }
+    count.parse::<usize>().ok()
+}
+
+fn compact_search_list_output(text: &str) -> Option<String> {
+    if text.len() > MAX_SEARCH_LIST_OUTPUT_BYTES || text.contains('\r') {
+        return None;
+    }
+
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let mut lines = body.split('\n');
+    let header = lines.next()?;
+    let declared_count = parse_search_list_header(header)?;
+    let mut paths = Vec::new();
+    for line in lines {
+        let path = line.strip_prefix("- ")?;
+        if path.is_empty()
+            || path.trim() != path
+            || path.contains(['\\', '\t'])
+            || path.chars().any(char::is_control)
+            || path.contains("//")
+            || path.ends_with('/')
+        {
+            return None;
+        }
+        paths.push(path);
+    }
+    if paths.is_empty() || paths.len() != declared_count {
+        return None;
+    }
+
+    let mut directories = BTreeMap::<String, Vec<&str>>::new();
+    for path in &paths {
+        let (directory, name) = match path.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some((directory, name)) => (directory, name),
+            None => (".", *path),
+        };
+        if name.is_empty() {
+            return None;
+        }
+        directories
+            .entry(directory.to_owned())
+            .or_default()
+            .push(name);
+    }
+
+    let mut output = format!(
+        "{header}\n{} files in {} dirs:\n\n",
+        paths.len(),
+        directories.len()
+    );
+    for (directory, names) in directories.iter().take(SEARCH_LIST_MAX_DIRECTORIES) {
+        if directory == "/" {
+            output.push_str(&format!("/ ({}):\n", names.len()));
+        } else {
+            output.push_str(&format!("{directory}/ ({}):\n", names.len()));
+        }
+        for name in names.iter().take(SEARCH_LIST_FILES_PER_DIRECTORY) {
+            output.push_str(&format!("  {name}\n"));
+        }
+        if names.len() > SEARCH_LIST_FILES_PER_DIRECTORY {
+            output.push_str(&format!(
+                "  +{}\n",
+                names.len() - SEARCH_LIST_FILES_PER_DIRECTORY
+            ));
+        }
+        output.push('\n');
+    }
+    if directories.len() > SEARCH_LIST_MAX_DIRECTORIES {
+        output.push_str(&format!(
+            "+{} more dirs\n",
+            directories.len() - SEARCH_LIST_MAX_DIRECTORIES
+        ));
+    }
+    while output.ends_with('\n') {
+        output.pop();
+    }
+
+    (output.len() < text.len()).then_some(output)
 }
 
 fn classify_command(command: &str) -> Option<CommandAwareFilter> {
@@ -1908,6 +2008,30 @@ mod tests {
             .join("\n")
     }
 
+    fn cursor_search_list_request(output: String) -> Value {
+        json!({"messages":[
+            {"role":"assistant","tool_calls":[{
+                "id":"call-search-list",
+                "type":"function",
+                "function":{"name":"glob_file_search","arguments":{"pattern":"src/**/*.rs"}}
+            }]},
+            {"role":"tool","tool_call_id":"call-search-list","content":output}
+        ]})
+    }
+
+    fn cursor_search_list_output(directory_count: usize, files_per_directory: usize) -> String {
+        let file_count = directory_count * files_per_directory;
+        let mut output = format!("Result of search in 'src/**/*.rs' (total {file_count} files):\n");
+        for directory in 0..directory_count {
+            for file in 0..files_per_directory {
+                output.push_str(&format!(
+                    "- src/dir_{directory:02}/module_{file:02}_filename.rs\n"
+                ));
+            }
+        }
+        output
+    }
+
     #[test]
     fn duplicate_log_filter_is_opt_in_scoped_and_counts_removed_lines() {
         let line = "2026-12-10T00:00:00Z worker[42]: retrying transaction id=abc\n";
@@ -2623,8 +2747,55 @@ mod tests {
             ),
             Some(CommandAwareFilter::Ls)
         ));
+        assert!(matches!(
+            auto_detect_output_filter(
+                "Result of search in 'src/**/*.rs' (total 3 files):\n- src/a.rs\n"
+            ),
+            Some(CommandAwareFilter::SearchList)
+        ));
         assert!(auto_detect_output_filter("src/a.rs\nsrc/b.rs\nsrc/c.rs\n").is_none());
         assert!(auto_detect_output_filter("repeated log line\n".repeat(20).as_str()).is_none());
+    }
+
+    #[test]
+    fn cursor_search_list_compacts_only_complete_valid_lists_and_respects_bounds() {
+        let output = cursor_search_list_output(22, 11);
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let mut disabled = cursor_search_list_request(output.clone());
+        let stats = compact_tool_results(&mut disabled, false);
+        assert_eq!(disabled["messages"][1]["content"], output);
+        assert_eq!(stats, ToolCompactionStats::default());
+
+        let mut enabled = cursor_search_list_request(output.clone());
+        let stats = compact_tool_results(&mut enabled, true);
+        let compacted = enabled["messages"][1]["content"].as_str().unwrap();
+        assert!(compacted.starts_with(
+            "Result of search in 'src/**/*.rs' (total 242 files):\n242 files in 22 dirs:\n\n"
+        ));
+        assert!(compacted.contains("src/dir_00/ (11):\n"));
+        assert!(compacted.contains("  +1\n"));
+        assert!(compacted.ends_with("+2 more dirs"));
+        assert!(!compacted.contains("src/dir_21/"));
+        assert!(compacted.len() < output.len());
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.input_bytes, output.len());
+        assert_eq!(stats.output_bytes, compacted.len());
+
+        let malformed = output.replacen("- src/dir_00/module_00_filename.rs\n", "noise\n", 1);
+        assert!(compact_search_list_output(&malformed).is_none());
+        assert!(
+            compact_search_list_output(&output.replace("total 242 files", "total 241 files"))
+                .is_none()
+        );
+        assert!(compact_search_list_output(&output.replace('\n', "\r\n")).is_none());
+        assert!(
+            compact_search_list_output(&"x".repeat(MAX_SEARCH_LIST_OUTPUT_BYTES + 1)).is_none()
+        );
+
+        let mut malformed_body = cursor_search_list_request(malformed.clone());
+        let stats = compact_tool_results(&mut malformed_body, true);
+        assert_eq!(malformed_body["messages"][1]["content"], malformed);
+        assert_eq!(stats, ToolCompactionStats::default());
     }
 
     #[test]
