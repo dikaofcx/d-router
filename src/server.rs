@@ -2803,18 +2803,18 @@ async fn execute_embeddings_inner(
         if !status.is_success() {
             let response_retry_after = retry_after_delay(upstream.headers());
             let message = upstream.text().await.unwrap_or_default();
-            let model_cooldown = nvidia_model_degraded_cooldown(&provider.id, &message);
-            if let Some(cooldown) = model_cooldown {
-                state
-                    .mark_account_model_failure(&provider.id, &account.id, &mapping.alias, cooldown)
-                    .await;
-                last_retry_after_seconds = state
-                    .account_model_cooldown_remaining_seconds(
-                        &provider.id,
-                        &account.id,
-                        &mapping.alias,
-                    )
-                    .await;
+            let model_cooldown = mark_model_scoped_failure(
+                &state,
+                &provider.id,
+                &account.id,
+                &mapping.alias,
+                status,
+                &message,
+                response_retry_after,
+            )
+            .await;
+            if model_cooldown.is_some() {
+                last_retry_after_seconds = model_cooldown;
             } else if account_cooldown_status(status) {
                 state
                     .mark_account_failure(&provider.id, &account.id, response_retry_after)
@@ -3495,14 +3495,18 @@ async fn fusion_provider_call(
     if !status.is_success() {
         let retry_after = retry_after_delay(upstream.headers());
         let message = upstream.text().await.unwrap_or_default();
-        let model_cooldown = nvidia_model_degraded_cooldown(&provider.id, &message);
-        let retry_after_seconds = if let Some(cooldown) = model_cooldown {
-            state
-                .mark_account_model_failure(&provider.id, &account.id, &mapping.alias, cooldown)
-                .await;
-            state
-                .account_model_cooldown_remaining_seconds(&provider.id, &account.id, &mapping.alias)
-                .await
+        let model_cooldown = mark_model_scoped_failure(
+            &state,
+            &provider.id,
+            &account.id,
+            &mapping.alias,
+            status,
+            &message,
+            retry_after,
+        )
+        .await;
+        let retry_after_seconds = if model_cooldown.is_some() {
+            model_cooldown
         } else if account_cooldown_status(status) {
             state
                 .mark_account_failure(&provider.id, &account.id, retry_after)
@@ -3939,18 +3943,18 @@ async fn execute_chat_inner(
             let status_code = status.as_u16();
             let response_retry_after = retry_after_delay(upstream.headers());
             let message = upstream.text().await.unwrap_or_default();
-            let model_cooldown = nvidia_model_degraded_cooldown(&provider.id, &message);
-            if let Some(cooldown) = model_cooldown {
-                state
-                    .mark_account_model_failure(&provider.id, &account.id, &mapping.alias, cooldown)
-                    .await;
-                last_retry_after_seconds = state
-                    .account_model_cooldown_remaining_seconds(
-                        &provider.id,
-                        &account.id,
-                        &mapping.alias,
-                    )
-                    .await;
+            let model_cooldown = mark_model_scoped_failure(
+                &state,
+                &provider.id,
+                &account.id,
+                &mapping.alias,
+                status,
+                &message,
+                response_retry_after,
+            )
+            .await;
+            if model_cooldown.is_some() {
+                last_retry_after_seconds = model_cooldown;
             } else if account_cooldown_status(status) {
                 let retry_after = response_retry_after;
                 state
@@ -4306,10 +4310,35 @@ fn nvidia_model_degraded_cooldown(provider_id: &str, message: &str) -> Option<Du
         .then_some(Duration::from_secs(15 * 60))
 }
 
-fn quota_error_from_response(status: StatusCode, message: &str) -> bool {
-    if !status.is_client_error() || account_cooldown_status(status) || cooldown_status(status) {
-        return false;
+async fn mark_model_scoped_failure(
+    state: &AppState,
+    provider_id: &str,
+    account_id: &str,
+    model_alias: &str,
+    status: StatusCode,
+    message: &str,
+    retry_after: Option<Duration>,
+) -> Option<u64> {
+    if let Some(cooldown) = nvidia_model_degraded_cooldown(provider_id, message) {
+        state
+            .mark_account_model_failure(provider_id, account_id, model_alias, cooldown)
+            .await;
+    } else if quota_model_scoped_response(status, message) {
+        let _ = state
+            .mark_account_model_quota_failure(provider_id, account_id, model_alias, retry_after)
+            .await;
+    } else {
+        return None;
     }
+    Some(
+        state
+            .account_model_cooldown_remaining_seconds(provider_id, account_id, model_alias)
+            .await
+            .unwrap_or(1),
+    )
+}
+
+fn quota_error_text(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
         "rate limit",
@@ -4324,6 +4353,23 @@ fn quota_error_from_response(status: StatusCode, message: &str) -> bool {
     ]
     .iter()
     .any(|phrase| message.contains(phrase))
+}
+
+fn quota_model_scoped_response(status: StatusCode, message: &str) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN
+        )
+        && status != StatusCode::REQUEST_TIMEOUT
+        && quota_error_text(message)
+}
+
+fn quota_error_from_response(status: StatusCode, message: &str) -> bool {
+    if !status.is_client_error() || account_cooldown_status(status) || cooldown_status(status) {
+        return false;
+    }
+    quota_error_text(message)
 }
 
 fn retryable_response(status: StatusCode, message: &str) -> bool {
@@ -6865,7 +6911,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embeddings_quota_text_on_http_413_falls_back_and_cools_only_the_account() {
+    async fn embeddings_quota_text_on_http_413_falls_back_and_locks_only_model_alias() {
         let first_requests = Arc::new(Mutex::new(Vec::new()));
         let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first_address = first_listener.local_addr().unwrap();
@@ -6939,11 +6985,21 @@ mod tests {
         assert_eq!(response_json(response).await["model"], "embedder");
         assert_eq!(first_requests.lock().unwrap().len(), 1);
         assert_eq!(second_requests.lock().unwrap().len(), 1);
-        assert!(
+        assert_eq!(
             state
                 .account_runtime_status("p-embedding-quota-first", "default")
                 .await
-                .cooldown_remaining_seconds
+                .cooldown_remaining_seconds,
+            None
+        );
+        assert!(
+            state
+                .account_model_cooldown_remaining_seconds(
+                    "p-embedding-quota-first",
+                    "default",
+                    "embedder"
+                )
+                .await
                 .is_some()
         );
         assert!(
@@ -9447,7 +9503,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_text_on_http_413_falls_back_and_cools_only_the_account() {
+    async fn quota_text_on_http_413_falls_back_and_locks_only_model_alias() {
         let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let first_address = first_listener.local_addr().unwrap();
@@ -9538,8 +9594,18 @@ mod tests {
         let account_status = state
             .account_runtime_status("quota-text-first", "default")
             .await;
-        assert!(account_status.cooldown_remaining_seconds.is_some());
-        assert_eq!(account_status.consecutive_failures, 1);
+        assert_eq!(account_status.cooldown_remaining_seconds, None);
+        assert_eq!(account_status.consecutive_failures, 0);
+        assert!(
+            state
+                .account_model_cooldown_remaining_seconds(
+                    "quota-text-first",
+                    "default",
+                    "quota-model"
+                )
+                .await
+                .is_some()
+        );
         assert!(
             state
                 .provider_runtime_status("quota-text-first")
@@ -9580,6 +9646,22 @@ mod tests {
         ));
         assert!(!quota_error_from_response(
             StatusCode::TOO_MANY_REQUESTS,
+            "rate limit"
+        ));
+        assert!(quota_model_scoped_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded"
+        ));
+        assert!(!quota_model_scoped_response(
+            StatusCode::UNAUTHORIZED,
+            "rate_limit_exceeded"
+        ));
+        assert!(!quota_model_scoped_response(
+            StatusCode::PAYMENT_REQUIRED,
+            "quota exceeded"
+        ));
+        assert!(!quota_model_scoped_response(
+            StatusCode::REQUEST_TIMEOUT,
             "rate limit"
         ));
         assert!(!retryable_response(

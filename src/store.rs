@@ -27,6 +27,10 @@ const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MODEL_DISCOVERY_CACHE_LIMIT: usize = 256;
 const ACCOUNT_MODEL_COOLDOWN_LIMIT: usize = 4096;
 const ACCOUNT_MODEL_COOLDOWN_MAX: Duration = Duration::from_secs(900);
+const ACCOUNT_MODEL_BACKOFF_BASE: Duration = Duration::from_secs(2);
+const ACCOUNT_MODEL_BACKOFF_MAX: Duration = Duration::from_secs(300);
+const ACCOUNT_MODEL_BACKOFF_MAX_LEVEL: u32 = 15;
+const ACCOUNT_MODEL_BACKOFF_RETENTION: Duration = Duration::from_secs(1800);
 const QUOTA_PROVIDER_SCOPE: &str = "provider";
 const QUOTA_ACCOUNT_SCOPE: &str = "account";
 const LOCAL_ADMISSION_STATE_TTL: Duration = Duration::from_secs(600);
@@ -126,6 +130,12 @@ struct ComboRouteMetric {
 struct ProviderCooldown {
     failures: u32,
     until: Instant,
+}
+#[derive(Clone, Debug)]
+struct AccountModelCooldown {
+    failures: u32,
+    until: Instant,
+    last_failure: Instant,
 }
 #[derive(Default)]
 struct ApiRateLimiter {
@@ -289,7 +299,7 @@ pub struct InnerState {
     rotation: Mutex<HashMap<String, usize>>,
     cooldowns: Mutex<HashMap<String, ProviderCooldown>>,
     account_cooldowns: Mutex<HashMap<(String, String), ProviderCooldown>>,
-    account_model_cooldowns: Mutex<HashMap<(String, String, String), Instant>>,
+    account_model_cooldowns: Mutex<HashMap<(String, String, String), AccountModelCooldown>>,
     quota_status: Mutex<HashMap<String, QuotaStatus>>,
     account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
     api_rate_limiter: Mutex<ApiRateLimiter>,
@@ -1180,7 +1190,9 @@ impl AppState {
         let mut earliest_retry = None;
         let quotas = self.0.account_quota_status.lock().await.clone();
         let mut model_cooldowns = self.0.account_model_cooldowns.lock().await;
-        model_cooldowns.retain(|_, until| *until > now);
+        model_cooldowns.retain(|_, cooldown| {
+            now.saturating_duration_since(cooldown.last_failure) < ACCOUNT_MODEL_BACKOFF_RETENTION
+        });
         let cooldowns = self.0.account_cooldowns.lock().await;
         for account in provider
             .credential_accounts()
@@ -1203,7 +1215,10 @@ impl AppState {
             let model_retry = model_alias.and_then(|alias| {
                 model_cooldowns
                     .get(&(provider.id.clone(), account.id.clone(), alias.to_owned()))
-                    .map(|until| ceil_seconds(until.saturating_duration_since(now)).max(1))
+                    .filter(|cooldown| cooldown.until > now)
+                    .map(|cooldown| {
+                        ceil_seconds(cooldown.until.saturating_duration_since(now)).max(1)
+                    })
             });
             let retry = [quota_retry, cooldown_retry, model_retry]
                 .into_iter()
@@ -1526,17 +1541,77 @@ impl AppState {
             model_alias.to_owned(),
         );
         let mut locks = self.0.account_model_cooldowns.lock().await;
-        locks.retain(|_, until| *until > now);
+        locks.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_failure) < ACCOUNT_MODEL_BACKOFF_RETENTION
+        });
         if !locks.contains_key(&key)
             && locks.len() >= ACCOUNT_MODEL_COOLDOWN_LIMIT
             && let Some(earliest) = locks
                 .iter()
-                .min_by_key(|(_, until)| *until)
+                .min_by_key(|(_, entry)| entry.until)
                 .map(|(key, _)| key.clone())
         {
             locks.remove(&earliest);
         }
-        locks.insert(key, now + delay);
+        let entry = locks.entry(key).or_insert(AccountModelCooldown {
+            failures: 0,
+            until: now,
+            last_failure: now,
+        });
+        entry.until = now + delay;
+        entry.last_failure = now;
+    }
+    pub async fn mark_account_model_quota_failure(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        model_alias: &str,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        if model_alias.is_empty() {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let key = (
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            model_alias.to_owned(),
+        );
+        let mut locks = self.0.account_model_cooldowns.lock().await;
+        locks.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_failure) < ACCOUNT_MODEL_BACKOFF_RETENTION
+        });
+        if !locks.contains_key(&key)
+            && locks.len() >= ACCOUNT_MODEL_COOLDOWN_LIMIT
+            && let Some(earliest) = locks
+                .iter()
+                .min_by_key(|(_, entry)| entry.until)
+                .map(|(key, _)| key.clone())
+        {
+            locks.remove(&earliest);
+        }
+        let entry = locks.entry(key).or_insert(AccountModelCooldown {
+            failures: 0,
+            until: now,
+            last_failure: now,
+        });
+        entry.failures = entry
+            .failures
+            .saturating_add(1)
+            .min(ACCOUNT_MODEL_BACKOFF_MAX_LEVEL);
+        let exponent = entry
+            .failures
+            .saturating_sub(1)
+            .min(ACCOUNT_MODEL_BACKOFF_MAX_LEVEL - 1);
+        let requested = retry_after.unwrap_or_else(|| {
+            ACCOUNT_MODEL_BACKOFF_BASE
+                .checked_mul(1_u32 << exponent)
+                .unwrap_or(ACCOUNT_MODEL_BACKOFF_MAX)
+        });
+        let delay = requested.clamp(Duration::from_secs(1), ACCOUNT_MODEL_BACKOFF_MAX);
+        entry.until = now + delay;
+        entry.last_failure = now;
+        delay
     }
 
     pub async fn mark_account_model_success(
@@ -1560,14 +1635,17 @@ impl AppState {
     ) -> Option<u64> {
         let now = Instant::now();
         let mut locks = self.0.account_model_cooldowns.lock().await;
-        locks.retain(|_, until| *until > now);
+        locks.retain(|_, entry| {
+            now.saturating_duration_since(entry.last_failure) < ACCOUNT_MODEL_BACKOFF_RETENTION
+        });
         locks
             .get(&(
                 provider_id.to_owned(),
                 account_id.to_owned(),
                 model_alias.to_owned(),
             ))
-            .map(|until| ceil_seconds(until.saturating_duration_since(now)).max(1))
+            .filter(|entry| entry.until > now)
+            .map(|entry| ceil_seconds(entry.until.saturating_duration_since(now)).max(1))
     }
 
     pub async fn mark_account_success(&self, provider_id: &str, account_id: &str) {
@@ -3091,6 +3169,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_quota_backoff_is_exponential_scoped_and_bounded() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].accounts = vec![account("a", 0), account("b", 1)];
+            config.providers[0].account_selection = AccountSelection::Priority;
+        }
+        assert_eq!(
+            state
+                .mark_account_model_quota_failure("provider-a", "a", "quota-model", None)
+                .await,
+            Duration::from_secs(2)
+        );
+        {
+            let key = (
+                "provider-a".to_owned(),
+                "a".to_owned(),
+                "quota-model".to_owned(),
+            );
+            state
+                .0
+                .account_model_cooldowns
+                .lock()
+                .await
+                .get_mut(&key)
+                .unwrap()
+                .until = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            state
+                .mark_account_model_quota_failure("provider-a", "a", "quota-model", None)
+                .await,
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            state
+                .mark_account_model_quota_failure(
+                    "provider-a",
+                    "a",
+                    "other-model",
+                    Some(Duration::from_secs(900)),
+                )
+                .await,
+            ACCOUNT_MODEL_BACKOFF_MAX
+        );
+        let provider = state.find_provider("provider-a").await.unwrap();
+        let (quota_model, _) = state
+            .account_candidates_scoped(&provider, Some("quota-model"), None)
+            .await;
+        assert_eq!(
+            quota_model
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+        let (unaffected_model, _) = state
+            .account_candidates_scoped(&provider, Some("healthy-model"), None)
+            .await;
+        assert_eq!(
+            unaffected_model
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        state
+            .mark_account_model_success("provider-a", "a", "quota-model")
+            .await;
+        let (recovered_model, _) = state
+            .account_candidates_scoped(&provider, Some("quota-model"), None)
+            .await;
+        assert_eq!(recovered_model.len(), 2);
+    }
+
+    #[tokio::test]
     async fn model_cooldown_expiry_is_pruned_and_duration_is_capped() {
         let state = test_state();
         state
@@ -3108,7 +3262,10 @@ mod tests {
                 "long-model".to_owned(),
             );
             let mut locks = state.0.account_model_cooldowns.lock().await;
-            *locks.get_mut(&key).unwrap() = Instant::now() - Duration::from_secs(1);
+            let cooldown = locks.get_mut(&key).unwrap();
+            cooldown.until = Instant::now() - Duration::from_secs(1);
+            cooldown.last_failure =
+                Instant::now() - ACCOUNT_MODEL_BACKOFF_RETENTION - Duration::from_secs(1);
         }
         assert_eq!(
             state
@@ -3133,7 +3290,11 @@ mod tests {
                         "account-a".to_owned(),
                         format!("model-{index}"),
                     ),
-                    expiry,
+                    AccountModelCooldown {
+                        failures: 0,
+                        until: expiry,
+                        last_failure: now,
+                    },
                 );
             }
         }
