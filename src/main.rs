@@ -6,15 +6,44 @@ mod store;
 mod streaming;
 mod tool_compaction;
 mod translate;
+mod updater;
 mod webhook;
 
-use std::{env, net::IpAddr};
+use std::{env, ffi::OsStr, net::IpAddr};
 use store::AppState;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    match command.as_deref() {
+        Some(arg) if arg == OsStr::new("update") => {
+            if args.next().is_some() {
+                anyhow::bail!("Usage: d-router update");
+            }
+            updater::run().await?;
+            return Ok(());
+        }
+        Some(arg) if arg == OsStr::new("--version") || arg == OsStr::new("-V") => {
+            println!("d-router {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some(arg) if arg == OsStr::new("--help") || arg == OsStr::new("-h") => {
+            println!(
+                "D-router {}\n\nUsage: d-router [update]\n       d-router --version\n\nWithout a command, start the local gateway.",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        None => {}
+        Some(arg) => anyhow::bail!(
+            "Unknown argument '{}'; run d-router --help",
+            arg.to_string_lossy()
+        ),
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
