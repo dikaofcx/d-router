@@ -21,6 +21,7 @@ enum CommandAwareFilter {
     GitDiff,
     Grep,
     Find,
+    Tree,
 }
 
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
@@ -57,12 +58,16 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 CommandAwareFilter::GitDiff => compact_git_diff_context(&compacted),
                 CommandAwareFilter::Grep => compact_grep_output(&compacted),
                 CommandAwareFilter::Find => compact_find_output(&compacted),
+                CommandAwareFilter::Tree => compact_tree_output(&compacted),
             };
             if let Some(filtered) = filtered {
                 compacted = filtered;
             } else if matches!(
                 filter,
-                CommandAwareFilter::GitDiff | CommandAwareFilter::Grep | CommandAwareFilter::Find
+                CommandAwareFilter::GitDiff
+                    | CommandAwareFilter::Grep
+                    | CommandAwareFilter::Find
+                    | CommandAwareFilter::Tree
             ) {
                 preserve_raw = true;
             }
@@ -173,6 +178,9 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
     }
     if program == "find" {
         return Some(CommandAwareFilter::Find);
+    }
+    if program == "tree" {
+        return Some(CommandAwareFilter::Tree);
     }
     match (Some(program), parts.next()) {
         (Some("cargo"), Some("test")) if is_plain_cargo_test_command(command) => {
@@ -751,6 +759,81 @@ fn compact_find_output(text: &str) -> Option<String> {
     (output.len() < text.len()).then_some(output)
 }
 
+fn compact_tree_output(text: &str) -> Option<String> {
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut contents = Vec::with_capacity(lines.len());
+    let mut newline = None;
+    for line in &lines {
+        let (content, ending) = if let Some(content) = line.strip_suffix("\r\n") {
+            (content, "\r\n")
+        } else if let Some(content) = line.strip_suffix('\n') {
+            (content, "\n")
+        } else {
+            if line.contains('\r') {
+                return None;
+            }
+            (*line, "")
+        };
+        if !ending.is_empty() {
+            if newline.is_some_and(|observed| observed != ending) {
+                return None;
+            }
+            newline = Some(ending);
+        }
+        if content.trim_start().starts_with("tree:") {
+            return None;
+        }
+        contents.push(content);
+    }
+
+    let summary_index = contents.iter().rposition(|line| !line.trim().is_empty())?;
+    if !is_tree_summary(contents[summary_index].trim()) {
+        return None;
+    }
+    let start = contents[..summary_index]
+        .iter()
+        .position(|line| !line.trim().is_empty())?;
+    let mut end = summary_index;
+    while end > start && contents[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if end == start {
+        return None;
+    }
+
+    let mut output = String::with_capacity(text.len());
+    for line in &lines[start..end] {
+        output.push_str(line);
+    }
+    (output.len() < text.len()).then_some(output)
+}
+
+fn is_tree_summary(line: &str) -> bool {
+    let Some((directories, files)) = line.split_once(", ") else {
+        return false;
+    };
+    if files.contains(',') {
+        return false;
+    }
+
+    fn matches_counted_noun(value: &str, singular: &str, plural: &str) -> bool {
+        let Some((count, noun)) = value.split_once(' ') else {
+            return false;
+        };
+        let Ok(count) = count.parse::<usize>() else {
+            return false;
+        };
+        noun == if count == 1 { singular } else { plural }
+    }
+
+    matches_counted_noun(directories, "directory", "directories")
+        && matches_counted_noun(files, "file", "files")
+}
+
 fn collapse_repeated_blank_lines(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut previous_blank_line = false;
@@ -1229,6 +1312,83 @@ mod tests {
             assert_eq!(body["messages"][1]["content"], malformed);
             assert_eq!(stats.compacted_results, 0);
         }
+    }
+
+    #[test]
+    fn tree_removes_only_recognized_summary_and_edge_blank_lines() {
+        assert!(matches!(
+            classify_command("tree -a src"),
+            Some(CommandAwareFilter::Tree)
+        ));
+        assert!(classify_command("tree src && cat secret.txt").is_none());
+
+        let mut output = String::from("\nproject\n");
+        for index in 0..80 {
+            output.push_str(&format!("├── module_{index:03}_{}.rs\n", "large".repeat(2)));
+        }
+        output.push_str("└── final.rs\n\n3 directories, 81 files\n\n");
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let mut body = git_request("tree -a .", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("project\n"));
+        assert!(compacted.contains("├── module_000_largelarge.rs\n"));
+        assert!(compacted.ends_with("└── final.rs\n"));
+        assert!(!compacted.contains("3 directories, 81 files"));
+        assert!(compacted.len() < output.len());
+        assert_eq!(stats.compacted_results, 1);
+
+        let mut body = git_request("tree -a .", output.clone());
+        let stats = compact_tool_results(&mut body, false);
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn tree_supports_crlf_and_singular_count_labels() {
+        let mut output = String::from("root\r\n");
+        for index in 0..80 {
+            output.push_str(&format!("└── file_{index:03}_{}.txt\r\n", "long".repeat(2)));
+        }
+        output.push_str("\r\n1 directory, 1 file\r\n");
+        let mut body = git_request("tree .", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("root\r\n"));
+        assert!(compacted.ends_with("└── file_079_longlong.txt\r\n"));
+        assert!(!compacted.contains("1 directory, 1 file"));
+        assert_eq!(stats.compacted_results, 1);
+    }
+
+    #[test]
+    fn tree_unknown_mixed_or_error_output_remains_exactly_raw() {
+        let unknown = format!(
+            "\nroot\n{}\n82 dirs, 100 files\n\n",
+            "├── child\n".repeat(100)
+        );
+        let mut body = git_request("tree .", unknown.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], unknown);
+        assert_eq!(stats.compacted_results, 0);
+
+        let mixed = format!(
+            "root\n{}└── last\r\n2 directories, 2 files\r\n",
+            "├── child\n".repeat(80)
+        );
+        let mut body = git_request("tree .", mixed.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], mixed);
+        assert_eq!(stats.compacted_results, 0);
+
+        let error = format!("tree: .: Permission denied\n{}", "diagnostic ".repeat(100));
+        let mut body = git_request("tree .", error.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], error);
+        assert_eq!(stats.compacted_results, 0);
     }
 
     #[test]
