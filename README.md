@@ -180,6 +180,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | --- | --- |
 | `GET /healthz` | Health check tanpa autentikasi |
 | `GET /v1/models` | Alias provider dan combo yang punya target aktif; memakai API key bila dikonfigurasi |
+| `GET /v1/models/{model}` | Mengambil detail satu alias provider/combo yang terlihat; model yang tidak ada atau tidak diizinkan untuk key client mengembalikan HTTP 404 |
 | `POST /v1/chat/completions` | Chat Completions; streaming diteruskan ke provider OpenAI-compatible atau diterjemahkan dari Anthropic |
 | `POST /v1/responses` | OpenAI Responses API stateless untuk teks dan function tools; input `instructions`, message items, function calls/outputs, dan tool choice dipetakan ke chat. Mendukung JSON/text format dan validasi output `text.format.type=json_schema` non-streaming (schema maksimal 256 KiB, hanya `$ref` lokal, pola regex linear-time tanpa lookaround/backreference, output upstream maksimal 8 MiB). Streaming dengan JSON Schema ditolak; output provider yang tidak valid atau terlalu besar mengembalikan typed 502 tanpa retry/repair; output incomplete tetap berstatus incomplete dan respons function-call-only dilewati dari validasi teks. Stateful response chaining, stored responses, multimodal content, dan built-in tools ditolak |
 | `POST /v1/completions` | Legacy Text Completions; menerima satu prompt string (atau array berisi satu string) dan `max_tokens`, `temperature`, `top_p`, `stop`, dengan streaming teks melalui chunk `text_completion.chunk`. Banyak prompt/pilihan, tool call, `echo`, `logprobs`, `suffix`, serta parameter legacy yang tidak dipetakan ditolak, bukan diabaikan |
@@ -260,7 +261,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 
 ## Fitur v0.1
 - OpenAI Responses API stateless untuk teks dan function tools, termasuk adapter request/response dan SSE event stream; input stateful, multimodal, serta built-in tools ditolak.
-- OpenAI Chat Completions, legacy Text Completions untuk satu prompt dengan streaming teks, embeddings OpenAI-compatible, dan daftar model alias.
+- OpenAI Chat Completions, legacy Text Completions untuk satu prompt dengan streaming teks, embeddings OpenAI-compatible, serta daftar dan detail model alias.
 - Adaptasi request/response dasar antara OpenAI Chat dan Anthropic Messages, termasuk tool calls non-streaming.
 - Provider custom dengan API key, generic OAuth 2.0 Authorization Code + PKCE, atau refresh-token.
 - Fallback Subscription → Cheap → Free, prioritas, dan round-robin di antara lane yang setara; akun per provider dapat dipilih round-robin atau prioritas, masing-masing dengan cooldown dan fallback; combo bernama mendukung sequential fallback (default) atau round-robin start atas target provider/model eksplisit.

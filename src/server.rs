@@ -141,6 +141,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/alerts/webhook/send", post(send_alert_webhook))
         .route("/api/logs", get(logs))
         .route("/v1/models", get(models))
+        .route("/v1/models/{model}", get(model_details))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
@@ -1817,15 +1818,44 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
         return unauthorized("Provide a valid D-router API key");
     }
     let cfg = state.config_snapshot().await;
+    let list = active_model_ids(&cfg)
+        .into_iter()
+        .filter(|id| access.allows_model(id))
+        .map(model_info)
+        .collect::<Vec<_>>();
+    Json(json!({"object":"list","data":list})).into_response()
+}
+
+async fn model_details(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model_id): Path<String>,
+) -> Response {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    let cfg = state.config_snapshot().await;
+    if !access.allows_model(&model_id) || !active_model_ids(&cfg).contains(&model_id) {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("Model '{model_id}' not found"),
+            "model_not_found",
+        );
+    }
+    Json(model_info(model_id)).into_response()
+}
+
+fn active_model_ids(config: &AppConfig) -> std::collections::BTreeSet<String> {
     let mut found = std::collections::BTreeSet::new();
-    for provider in cfg.providers.iter().filter(|p| p.enabled) {
+    for provider in config.providers.iter().filter(|provider| provider.enabled) {
         for model in &provider.models {
             found.insert(model.alias.clone());
         }
     }
-    for combo in &cfg.combos {
+    for combo in &config.combos {
         if combo.targets.iter().any(|target| {
-            cfg.providers.iter().any(|provider| {
+            config.providers.iter().any(|provider| {
                 provider.id == target.provider_id
                     && provider.enabled
                     && provider
@@ -1837,12 +1867,11 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
             found.insert(combo.name.clone());
         }
     }
-    let list = found
-        .into_iter()
-        .filter(|id| access.allows_model(id))
-        .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"d-router"}))
-        .collect::<Vec<_>>();
-    Json(json!({"object":"list","data":list})).into_response()
+    found
+}
+
+fn model_info(id: String) -> Value {
+    json!({"id":id,"object":"model","created":0,"owned_by":"d-router"})
 }
 
 async fn chat_completions(
@@ -7305,6 +7334,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(legacy_accepted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn model_details_route_matches_catalog_and_client_key_visibility() {
+        let secret = "model-details-client-secret";
+        let mut config = combo_config(
+            "http://127.0.0.1:1/v1",
+            vec![ModelCombo {
+                id: "combo-1".to_owned(),
+                name: "named-combo".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: combo_targets(),
+            }],
+        );
+        config.providers[0].models.push(ModelMapping {
+            alias: "vendor/model".to_owned(),
+            upstream: "vendor/model".to_owned(),
+            capabilities: None,
+        });
+        config.require_api_key = true;
+        config.client_api_keys.push(ClientApiKey {
+            id: "model-details-key".to_owned(),
+            name: "Model details client".to_owned(),
+            prefix: "drk_model-details".to_owned(),
+            key_hash: hash_client_api_key(secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: vec![
+                "primary".to_owned(),
+                "named-combo".to_owned(),
+                "vendor/model".to_owned(),
+            ],
+            requests_per_minute: None,
+        });
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let unauthorized = app(state.clone())
+            .oneshot(json_request("GET", "/v1/models/primary", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        for (model_id, path) in [
+            ("primary", "/v1/models/primary"),
+            ("named-combo", "/v1/models/named-combo"),
+            ("vendor/model", "/v1/models/vendor%2Fmodel"),
+        ] {
+            let response = app(state.clone())
+                .oneshot(bearer_json_request("GET", path, &json!({}), secret))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response_json(response).await,
+                json!({"id":model_id,"object":"model","created":0,"owned_by":"d-router"})
+            );
+        }
+
+        for model_id in ["backup", "not-configured"] {
+            let response = app(state.clone())
+                .oneshot(bearer_json_request(
+                    "GET",
+                    &format!("/v1/models/{model_id}"),
+                    &json!({}),
+                    secret,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                response_json(response).await["error"]["type"],
+                "model_not_found"
+            );
+        }
     }
 
     #[tokio::test]
