@@ -72,6 +72,18 @@ D_ROUTER_PORT=20129 D_ROUTER_CONFIG="$HOME/d-router.json" D_ROUTER_USAGE_DB="$HO
 
 Build macOS belum ditandatangani/notarized, jadi macOS dapat menampilkan peringatan saat pertama kali dijalankan. Windows juga dapat menampilkan peringatan SmartScreen karena binary belum code-signed; periksa sumber unduhan dan checksum sebelum memilih untuk melanjutkan.
 
+## Backup dan restore database
+
+Sebelum mengubah skema database SQLite yang sudah berisi tabel D-router, startup membuat snapshot konsisten menggunakan SQLite online backup. File backup dan checksum SHA-256 disimpan di folder yang sama dengan database; pada Unix keduanya memakai permission `0600`. D-router memeriksa integritas snapshot, lalu mempertahankan tiga generasi terbaru. Database baru atau skema yang sudah mutakhir tidak menghasilkan backup tambahan.
+
+Jika migrasi gagal, startup berhenti dan backup tidak dipulihkan otomatis. Hentikan proses D-router, lalu jalankan perintah berikut dengan path file backup dan sidecar `.sha256` tetap berada berdampingan:
+
+```bash
+./d-router restore /path/usage.sqlite.pre-migration-<timestamp>-<id>.sqlite
+```
+
+Tanpa argumen database kedua, restore memakai path dari `D_ROUTER_USAGE_DB` atau lokasi default konfigurasi. Path target dapat diberikan sebagai argumen kedua. Restore memeriksa SHA-256, `PRAGMA integrity_check`, dan keberadaan tabel D-router sebelum mengganti file; backup skema lama tetap diterima agar migrasi dapat dicoba lagi saat startup berikutnya. Jangan jalankan restore saat gateway masih aktif.
+
 ## Tambahkan provider
 
 Dari dashboard pilih **Add provider**, lalu isi nama, base URL, format wire, tier, dan mapping model. Contoh mapping:

@@ -113,3 +113,10 @@
 - Status `implemented (upstream 9Router)` mempertahankan bukti upstream, termasuk fitur yang pada riset hanya terdokumentasi; status tersebut bukan status implementasi D-router.
 - URL proposal tanpa URL individual pada sintesis diarahkan ke sumber primer terkait dari area riset sebagai konteks/landasan, bukan sebagai bukti bahwa proposal sudah ada di upstream.
 - Prioritas dan ringkasan mengikuti bagian `synthesis` pada hasil workflow riset; verifikasi ulang terhadap commit upstream diperlukan sebelum implementasi.
+
+
+## Implementasi native di D-router
+
+Status di tabel tetap mencatat apakah perilaku tersebut teramati/terdokumentasi di upstream 9Router; status itu bukan hitungan implementasi D-router.
+
+- **f100 — implemented in D-router (Rust):** SQLite online backup otomatis sebelum migrasi skema pada database lama; sidecar SHA-256; pemeriksaan `integrity_check`; retensi tiga generasi; dan `d-router restore <backup-path> [database-path]` yang memverifikasi backup sebelum mengganti database. Restore bersifat eksplisit, bukan rollback otomatis.

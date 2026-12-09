@@ -1,5 +1,6 @@
 mod cli;
 mod config;
+mod db_backup;
 mod oauth;
 mod quota;
 mod server;
@@ -28,13 +29,33 @@ async fn main() -> anyhow::Result<()> {
             updater::run().await?;
             return Ok(());
         }
+        Some(arg) if arg == OsStr::new("restore") => {
+            let backup_path = args.next().ok_or_else(|| {
+                anyhow::anyhow!("Usage: d-router restore <backup-path> [database-path]")
+            })?;
+            let database_path = args
+                .next()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store::configured_usage_db_path);
+            if args.next().is_some() {
+                anyhow::bail!("Usage: d-router restore <backup-path> [database-path]");
+            }
+            let backup_path = std::path::PathBuf::from(backup_path);
+            db_backup::restore_usage_database(&backup_path, &database_path)?;
+            println!(
+                "Restored SQLite database {} from {}. Restart D-router to use it.",
+                database_path.display(),
+                backup_path.display()
+            );
+            return Ok(());
+        }
         Some(arg) if arg == OsStr::new("--version") || arg == OsStr::new("-V") => {
             println!("d-router {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some(arg) if arg == OsStr::new("--help") || arg == OsStr::new("-h") => {
             println!(
-                "D-router {}\n\nUsage: d-router [update]\n       d-router --version\n\nWithout a command, start the local gateway. An interactive menu appears when stdin and stdout are terminals; non-interactive runs continue as a server.",
+                "D-router {}\n\nUsage: d-router [update]\n       d-router restore <backup-path> [database-path]\n       d-router --version\n\nRestore validates the backup checksum and SQLite integrity before replacing the database; stop the gateway first. Without a command, start the local gateway. An interactive menu appears when stdin and stdout are terminals; non-interactive runs continue as a server.",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());

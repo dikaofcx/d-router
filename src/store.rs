@@ -15,7 +15,7 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -105,29 +105,41 @@ pub struct InnerState {
     started: Instant,
 }
 
+fn configured_config_path() -> PathBuf {
+    env::var_os("D_ROUTER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/d-router/config.json"))
+        })
+        .unwrap_or_else(|| PathBuf::from("./d-router-config.json"))
+}
+
+fn configured_usage_db_path_for(config_path: &Path) -> PathBuf {
+    env::var_os("D_ROUTER_USAGE_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            config_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.join("usage.sqlite"))
+                .unwrap_or_else(|| PathBuf::from("./d-router-usage.sqlite"))
+        })
+}
+
+pub fn configured_usage_db_path() -> PathBuf {
+    configured_usage_db_path_for(&configured_config_path())
+}
+
 impl AppState {
     pub fn load() -> anyhow::Result<Self> {
-        let config_path = env::var_os("D_ROUTER_CONFIG")
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/d-router/config.json"))
-            })
-            .unwrap_or_else(|| PathBuf::from("./d-router-config.json"));
+        let config_path = configured_config_path();
         let config = if config_path.exists() {
             let bytes = fs::read(&config_path)?;
             serde_json::from_slice::<AppConfig>(&bytes)?
         } else {
             AppConfig::default()
         };
-        let usage_db_path = env::var_os("D_ROUTER_USAGE_DB")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                config_path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(|parent| parent.join("usage.sqlite"))
-                    .unwrap_or_else(|| PathBuf::from("./d-router-usage.sqlite"))
-            });
+        let usage_db_path = configured_usage_db_path_for(&config_path);
         let usage_db = open_usage_db(&usage_db_path)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
@@ -1122,6 +1134,9 @@ fn open_usage_db(path: &std::path::Path) -> anyhow::Result<Connection> {
         Connection::open(path)?
     };
     connection.busy_timeout(Duration::from_secs(5))?;
+    if let Some(backup) = crate::db_backup::backup_if_schema_migration_pending(&connection, path)? {
+        tracing::info!(backup = %backup.display(), "created SQLite backup before schema migration");
+    }
     connection.execute_batch(
         "PRAGMA journal_mode=DELETE;
          PRAGMA synchronous=NORMAL;
@@ -2237,6 +2252,12 @@ mod tests {
                 .unwrap();
         }
         let connection = open_usage_db(&path).unwrap();
+        assert_eq!(
+            crate::db_backup::list_pre_migration_backups(&path)
+                .unwrap()
+                .len(),
+            1
+        );
         let events = query_recent_events(&connection).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].attempt_index, 2);
@@ -2249,6 +2270,10 @@ mod tests {
                 .is_null()
         );
         drop(connection);
+        for backup in crate::db_backup::list_pre_migration_backups(&path).unwrap() {
+            let _ = std::fs::remove_file(crate::db_backup::checksum_path(&backup));
+            let _ = std::fs::remove_file(backup);
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -2441,6 +2466,11 @@ mod tests {
             insert_usage_event(&connection, &event).unwrap();
         }
         let connection = open_usage_db(&path).unwrap();
+        assert!(
+            crate::db_backup::list_pre_migration_backups(&path)
+                .unwrap()
+                .is_empty()
+        );
         let totals = query_totals(&connection, None).unwrap();
         assert_eq!(totals.requests, 1);
         assert_eq!(totals.input_tokens, 321);
