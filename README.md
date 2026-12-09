@@ -248,6 +248,7 @@ node --test web/client-setup.test.cjs
 node --test web/request-playground.test.cjs
 node --test web/latency-dashboard.test.cjs
 node --test web/model-catalog.test.cjs
+node --test web/navigation.test.cjs
 ```
 
 ## Referensi

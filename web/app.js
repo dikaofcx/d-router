@@ -115,7 +115,10 @@
   const shell = $('.shell');
   const sidebarToggle = $('#sidebar-toggle');
   const navLinks = [...document.querySelectorAll('.nav-link')];
+  const routeNavigation = window.DRouterNavigation;
+  const pageSections = [...document.querySelectorAll('[data-page]')];
   const sidebarStorageKey = 'd-router-sidebar-collapsed';
+  let currentPage = 'overview';
 
   function setSidebarCollapsed(collapsed, persist = false) {
     shell.classList.toggle('sidebar-collapsed', collapsed);
@@ -135,15 +138,57 @@
   setSidebarCollapsed(sidebarInitiallyCollapsed);
 
   function setActiveNav(link) {
+    if (!link) return;
     navLinks.forEach((item) => {
       const active = item === link;
       item.classList.toggle('active', active);
-      if (active) item.setAttribute('aria-current', 'location');
+      if (active) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
     const label = link.querySelector('.nav-text')?.textContent;
     if (label) $('.crumb strong').textContent = label;
   }
+
+  function renderRoute(pathname, { push = false, focus = false } = {}) {
+    const page = routeNavigation.pageForPath(pathname);
+    if (!page) return false;
+    const path = routeNavigation.pathForPage(page);
+    if (push && location.pathname !== path) history.pushState({ page }, '', path);
+    currentPage = page;
+    pageSections.forEach((section) => { section.hidden = section.dataset.page !== page; });
+    setActiveNav(navLinks.find((link) => new URL(link.href, location.origin).pathname === path));
+    document.title = `${$('.crumb strong').textContent} · D-router`;
+    if (focus) {
+      window.scrollTo(0, 0);
+      $('#main-content').focus({ preventScroll: true });
+    }
+    if (page === 'latency') loadLatency().catch((error) => toast(error.message));
+    if (window.matchMedia('(max-width: 600px)').matches && !shell.classList.contains('sidebar-collapsed')) {
+      setSidebarCollapsed(true, true);
+    }
+    return true;
+  }
+
+  function canonicalInitialPath() {
+    const legacyPath = location.pathname === '/' ? routeNavigation.pathForLegacyHash(location.hash) : null;
+    const requestedPath = legacyPath || (routeNavigation.pageForPath(location.pathname) ? location.pathname : '/overview');
+    const page = routeNavigation.pageForPath(requestedPath);
+    return routeNavigation.pathForPage(page || 'overview');
+  }
+
+  const initialPath = canonicalInitialPath();
+  if (location.pathname !== initialPath || location.hash) history.replaceState({ page: routeNavigation.pageForPath(initialPath) }, '', initialPath);
+  renderRoute(initialPath);
+
+  document.addEventListener('click', (event) => {
+    const link = event.target.closest('a[href]');
+    if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (link.target && link.target !== '_self')) return;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || !routeNavigation.pageForPath(url.pathname)) return;
+    event.preventDefault();
+    renderRoute(url.pathname, { push: true, focus: true });
+  });
+  window.addEventListener('popstate', () => renderRoute(location.pathname, { focus: true }));
 
   sidebarToggle.addEventListener('click', () => {
     setSidebarCollapsed(!shell.classList.contains('sidebar-collapsed'), true);
@@ -1495,7 +1540,7 @@
   modelForm.addEventListener('submit', importDiscoveredModels);
   $('#refresh-btn').addEventListener('click', () => {
     refresh();
-    if (location.hash === '#latency') loadLatency();
+    if (currentPage === 'latency') loadLatency();
   });
   $('#analytics-period').addEventListener('change', () => loadAnalytics().catch((error) => toast(error.message)));
   $('#latency-period').addEventListener('change', loadLatency);
@@ -1604,27 +1649,6 @@
     catch { toast('Clipboard unavailable. Select and copy the key shown above.'); }
   });
   $('#dismiss-client-key').addEventListener('click', dismissCreatedClientKey);
-  navLinks.forEach((link) => link.addEventListener('click', () => {
-    setActiveNav(link);
-    if (link.getAttribute('href') === '#latency') loadLatency();
-  }));
-  const navigationSections = navLinks
-    .map((link) => document.querySelector(link.getAttribute('href')))
-    .filter(Boolean);
-  if ('IntersectionObserver' in window) {
-    const navigationObserver = new IntersectionObserver((entries) => {
-      const visible = entries
-        .filter((entry) => entry.isIntersecting)
-        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
-      if (!visible) return;
-      const link = navLinks.find((item) => item.getAttribute('href') === `#${visible.target.id}`);
-      if (link) setActiveNav(link);
-    }, { rootMargin: '-18% 0px -72% 0px', threshold: 0 });
-    navigationSections.forEach((section) => navigationObserver.observe(section));
-  }
-  const initialNavLink = navLinks.find((link) => link.getAttribute('href') === location.hash);
-  if (initialNavLink) setActiveNav(initialNavLink);
-  if (initialNavLink?.getAttribute('href') === '#latency') loadLatency();
   refresh();
   loadAlertWebhook();
   setInterval(refresh, 8000);

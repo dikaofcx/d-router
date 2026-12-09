@@ -62,6 +62,7 @@ jobs:
           node --test web/request-playground.test.cjs
           node --test web/latency-dashboard.test.cjs
           node --test web/model-catalog.test.cjs
+          node --test web/navigation.test.cjs
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke-test native executable

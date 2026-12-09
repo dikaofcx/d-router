@@ -10,8 +10,32 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
+
+UI_ROUTES = (
+    "overview", "models", "connect", "playground", "analytics", "latency", "budget",
+    "provider-caps", "alerts", "alert-delivery", "combos", "providers", "quota",
+    "api-keys", "traffic", "settings",
+)
+
+
+def check_dashboard_routes(port: int) -> None:
+    base = f"http://127.0.0.1:{port}"
+    for route in UI_ROUTES:
+        with urlopen(f"{base}/{route}", timeout=2) as response:
+            body = response.read().decode("utf-8")
+            if response.status != 200 or "text/html" not in response.headers.get("Content-Type", ""):
+                raise RuntimeError(f"/{route} did not return dashboard HTML")
+            if f'data-page="{route}"' not in body:
+                raise RuntimeError(f"/{route} did not include its page section")
+    try:
+        urlopen(f"{base}/not-a-dashboard-route", timeout=2)
+    except HTTPError as error:
+        if error.code != 404:
+            raise RuntimeError(f"unknown dashboard route returned HTTP {error.code}") from error
+    else:
+        raise RuntimeError("unknown dashboard route unexpectedly returned HTTP 200")
 
 
 def free_port() -> int:
@@ -58,7 +82,8 @@ def main() -> int:
                     with urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
                         if response.status != 200:
                             raise RuntimeError(f"health endpoint returned HTTP {response.status}")
-                        print(f"PASS: {binary.name} started and /healthz returned HTTP 200")
+                        check_dashboard_routes(port)
+                        print(f"PASS: {binary.name} started; /healthz and all {len(UI_ROUTES)} dashboard routes passed")
                         return 0
                 except (OSError, URLError) as error:
                     last_error = error

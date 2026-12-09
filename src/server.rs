@@ -37,8 +37,10 @@ use uuid::Uuid;
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/{page}", get(dashboard_page))
         .route("/assets/app.css", get(styles))
         .route("/assets/app.js", get(script))
+        .route("/assets/navigation.js", get(navigation_script))
         .route("/assets/quota-dashboard.js", get(quota_dashboard_script))
         .route("/assets/request-log.js", get(request_log_script))
         .route("/assets/budget-dashboard.js", get(budget_dashboard_script))
@@ -134,6 +136,31 @@ async fn index() -> impl IntoResponse {
         include_str!("../web/index.html"),
     )
 }
+async fn dashboard_page(Path(page): Path<String>) -> Response {
+    if matches!(
+        page.as_str(),
+        "overview"
+            | "models"
+            | "connect"
+            | "playground"
+            | "analytics"
+            | "latency"
+            | "budget"
+            | "provider-caps"
+            | "alerts"
+            | "alert-delivery"
+            | "combos"
+            | "providers"
+            | "quota"
+            | "api-keys"
+            | "traffic"
+            | "settings"
+    ) {
+        index().await.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
 async fn styles() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
@@ -144,6 +171,12 @@ async fn script() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../web/app.js"),
+    )
+}
+async fn navigation_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/navigation.js"),
     )
 }
 async fn quota_dashboard_script() -> impl IntoResponse {
