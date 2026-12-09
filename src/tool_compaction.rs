@@ -7,6 +7,7 @@ const MAX_FIND_FILES_PER_DIRECTORY: usize = 10;
 const MAX_FIND_DIRECTORIES: usize = 20;
 const MAX_LS_ENTRIES: usize = 20_000;
 const MAX_GO_TEST_JSON_BYTES: usize = 10 * 1024 * 1024;
+const MAX_DEDUP_LOG_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -19,6 +20,7 @@ pub struct ToolCompactionStats {
 enum CommandAwareFilter {
     CargoTest,
     CargoBuild,
+    DedupLog,
     Pytest,
     GoTestJson,
     GitStatus,
@@ -60,6 +62,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
                 CommandAwareFilter::CargoBuild => compact_build_output(&compacted),
+                CommandAwareFilter::DedupLog => compact_duplicate_log_lines(&compacted),
                 CommandAwareFilter::Pytest => compact_pytest_output(&compacted),
                 CommandAwareFilter::GoTestJson => compact_go_test_json_output(&compacted),
                 CommandAwareFilter::GitStatus => compact_git_status_hints(&compacted),
@@ -76,6 +79,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 filter,
                 CommandAwareFilter::GitDiff
                     | CommandAwareFilter::CargoBuild
+                    | CommandAwareFilter::DedupLog
                     | CommandAwareFilter::Pytest
                     | CommandAwareFilter::GoTestJson
                     | CommandAwareFilter::Grep
@@ -161,6 +165,14 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
     }
     let mut parts = command.split_whitespace();
     let program = parts.next()?;
+    let is_log_command = match program {
+        "journalctl" => true,
+        "docker" | "podman" | "docker-compose" | "kubectl" => parts.next() == Some("logs"),
+        _ => false,
+    };
+    if is_log_command {
+        return Some(CommandAwareFilter::DedupLog);
+    }
     if program == "go" {
         if parts.next()? != "test" {
             return None;
@@ -1523,6 +1535,61 @@ fn collapse_repeated_blank_lines(text: &str) -> String {
     output
 }
 
+fn compact_duplicate_log_lines(text: &str) -> Option<String> {
+    if text.len() > MAX_DEDUP_LOG_BYTES {
+        return None;
+    }
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<_> = text.split(newline).collect();
+    if lines.iter().any(|line| {
+        if newline == "\r\n" {
+            line.contains(['\r', '\n'])
+        } else {
+            line.contains('\r')
+        }
+    }) {
+        return None;
+    }
+
+    let mut output = Vec::<String>::with_capacity(lines.len());
+    let mut previous = None;
+    let mut run_count = 0usize;
+    let mut blank_streak = 0usize;
+
+    let flush_run = |output: &mut Vec<String>, previous: Option<&str>, run_count: usize| {
+        if previous.is_some() && run_count > 1 {
+            output.push(format!("  ... ({} duplicate lines)", run_count - 1));
+        }
+    };
+
+    for line in lines {
+        if line.trim().is_empty() {
+            flush_run(&mut output, previous, run_count);
+            if blank_streak == 0 {
+                output.push(line.to_owned());
+            }
+            blank_streak += 1;
+            previous = None;
+            run_count = 0;
+            continue;
+        }
+
+        blank_streak = 0;
+        if previous == Some(line) {
+            run_count += 1;
+            continue;
+        }
+        flush_run(&mut output, previous, run_count);
+        output.push(line.to_owned());
+        previous = Some(line);
+        run_count = 1;
+    }
+    flush_run(&mut output, previous, run_count);
+
+    let compacted = output.join(newline);
+    (compacted.len() < text.len()).then_some(compacted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,6 +1639,17 @@ mod tests {
         ]})
     }
 
+    fn log_request(command: &str, output: String) -> Value {
+        json!({"messages":[
+            {"role":"assistant","tool_calls":[{
+                "id":"call-logs",
+                "type":"function",
+                "function":{"name":"run_command","arguments":{"command":command}}
+            }]},
+            {"role":"tool","tool_call_id":"call-logs","content":output}
+        ]})
+    }
+
     fn append_go_event(output: &mut String, event: Value) {
         output.push_str(&event.to_string());
         output.push('\n');
@@ -1586,6 +1664,75 @@ mod tests {
             }]},
             {"role":"tool","tool_call_id":"call-git","content":output}
         ]})
+    }
+
+    #[test]
+    fn duplicate_log_filter_is_opt_in_scoped_and_counts_removed_lines() {
+        let line = "2026-12-10T00:00:00Z worker[42]: retrying transaction id=abc\n";
+        let output = line.repeat(80);
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+
+        for command in [
+            "journalctl -u d-router",
+            "docker logs api",
+            "podman logs api",
+            "docker-compose logs api",
+            "kubectl logs pod/api",
+        ] {
+            assert!(matches!(
+                classify_command(command),
+                Some(CommandAwareFilter::DedupLog)
+            ));
+        }
+        for command in [
+            "tail -n 100 app.log",
+            "docker ps",
+            "journalctl -u d-router && echo done",
+        ] {
+            assert!(classify_command(command).is_none());
+        }
+
+        let mut disabled = log_request("journalctl -u d-router", output.clone());
+        let stats = compact_tool_results(&mut disabled, false);
+        assert_eq!(stats, ToolCompactionStats::default());
+        assert_eq!(disabled["messages"][1]["content"], output);
+
+        let mut enabled = log_request("journalctl -u d-router", output.clone());
+        let stats = compact_tool_results(&mut enabled, true);
+        let compacted = enabled["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(compacted, format!("{line}  ... (79 duplicate lines)\n"));
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.input_bytes, output.len());
+        assert_eq!(stats.output_bytes, compacted.len());
+
+        let mut unrelated = log_request("cat app.log", output.clone());
+        let stats = compact_tool_results(&mut unrelated, true);
+        assert_eq!(stats, ToolCompactionStats::default());
+        assert_eq!(unrelated["messages"][1]["content"], output);
+    }
+
+    #[test]
+    fn duplicate_log_filter_preserves_blank_runs_and_uniform_line_endings() {
+        let same = "same".repeat(40);
+        let next = "next".repeat(40);
+        let text = format!("{same}\n{same}\n  \n\n{next}\n{next}");
+        assert_eq!(
+            compact_duplicate_log_lines(&text).as_deref(),
+            Some(
+                format!("{same}\n  ... (1 duplicate lines)\n  \n{next}\n  ... (1 duplicate lines)")
+                    .as_str()
+            )
+        );
+
+        let crlf = format!("{same}\r\n{same}\r\n{same}\r\n");
+        assert_eq!(
+            compact_duplicate_log_lines(&crlf).as_deref(),
+            Some(format!("{same}\r\n  ... (2 duplicate lines)\r\n").as_str())
+        );
+        assert!(compact_duplicate_log_lines("same\r\nsame\n").is_none());
+        assert!(compact_duplicate_log_lines("first\nsecond\n").is_none());
+        let too_large = "x".repeat(MAX_DEDUP_LOG_BYTES + 1);
+        assert!(compact_duplicate_log_lines(&too_large).is_none());
     }
 
     #[test]
