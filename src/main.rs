@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod db_backup;
+mod json_schema;
 mod network;
 mod oauth;
 mod quota;

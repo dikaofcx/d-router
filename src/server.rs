@@ -5,7 +5,7 @@ use crate::{
         OAuthConfig, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput,
         Tier,
     },
-    network,
+    json_schema, network,
     oauth::{
         CALLBACK_PATH, FLOW_TTL, PendingOAuth, build_authorization_url, parse_callback_query,
         pkce_challenge, validate_callback_host, validate_endpoint, validate_redirect_uri,
@@ -38,6 +38,8 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+const MAX_STRUCTURED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn app(state: AppState) -> Router {
     Router::new()
@@ -1817,7 +1819,7 @@ async fn chat_completions(
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
     }
-    execute_chat(state, body, false).await
+    execute_chat(state, body, false, None).await
 }
 
 async fn completions(
@@ -1855,7 +1857,7 @@ async fn completions(
     if streaming {
         body["stream_options"] = json!({"include_usage":true});
     }
-    let response = execute_chat(state, body, false).await;
+    let response = execute_chat(state, body, false, None).await;
     if streaming {
         legacy_completion_stream(response, requested_model)
     } else {
@@ -1943,6 +1945,26 @@ async fn responses(
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    let has_structured_schema = body
+        .pointer("/response_format/json_schema/schema")
+        .is_some();
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if has_structured_schema && streaming {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Streaming JSON Schema responses cannot be validated before delivery",
+            "invalid_request_error",
+        );
+    }
+    let structured_validator = match body.pointer("/response_format/json_schema/schema") {
+        Some(schema) => match json_schema::compile_schema(schema) {
+            Ok(validator) => Some(validator),
+            Err(message) => {
+                return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+            }
+        },
+        None => None,
+    };
     if let Err(message) = normalize_request(&mut body, &state).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -1961,15 +1983,22 @@ async fn responses(
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
     }
-    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     if streaming {
         body["stream_options"] = json!({"include_usage":true});
     }
-    let response = execute_chat(state, body, false).await;
+    let response = execute_chat(
+        state,
+        body,
+        false,
+        structured_validator
+            .as_ref()
+            .map(|_| MAX_STRUCTURED_RESPONSE_BYTES),
+    )
+    .await;
     if streaming {
         responses_stream(response, requested_model)
     } else {
-        responses_response(response, &requested_model).await
+        responses_response(response, &requested_model, structured_validator.as_ref()).await
     }
 }
 
@@ -1997,12 +2026,19 @@ fn responses_stream(response: Response, model: String) -> Response {
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-async fn responses_response(response: Response, model: &str) -> Response {
+async fn responses_response(
+    response: Response,
+    model: &str,
+    validator: Option<&jsonschema::Validator>,
+) -> Response {
     if !response.status().is_success() {
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+    let max_bytes = validator
+        .map(|_| MAX_STRUCTURED_RESPONSE_BYTES + 64 * 1024)
+        .unwrap_or(usize::MAX);
+    let bytes = match axum::body::to_bytes(body, max_bytes).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return error(
@@ -2026,6 +2062,16 @@ async fn responses_response(response: Response, model: &str) -> Response {
         Ok(value) => value,
         Err(message) => return error(StatusCode::BAD_GATEWAY, message, "upstream_error"),
     };
+    if let Some(validator) = validator
+        && response.get("status").and_then(Value::as_str) == Some("completed")
+        && let Err(message) = validate_responses_output(validator, &response)
+    {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            message,
+            "structured_output_invalid",
+        );
+    }
     let body = match serde_json::to_vec(&response) {
         Ok(body) => body,
         Err(_) => {
@@ -2042,6 +2088,40 @@ async fn responses_response(response: Response, model: &str) -> Response {
         HeaderValue::from_static("application/json"),
     );
     Response::from_parts(parts, Body::from(body))
+}
+
+fn validate_responses_output(
+    validator: &jsonschema::Validator,
+    response: &Value,
+) -> Result<(), &'static str> {
+    let output = response
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or("Provider returned a malformed Responses output")?;
+    let has_function_call = output
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"));
+    let mut text = String::new();
+    let mut has_text = false;
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        if let Some(content) = item.get("content").and_then(Value::as_array) {
+            for part in content {
+                if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                    has_text = true;
+                    if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+                        text.push_str(part_text);
+                    }
+                }
+            }
+        }
+    }
+    if !has_text && has_function_call {
+        return Ok(());
+    }
+    json_schema::validate_json_output(validator, &text)
 }
 
 async fn anthropic_messages(
@@ -2071,7 +2151,7 @@ async fn anthropic_messages(
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
     }
-    execute_chat(state, body, true).await
+    execute_chat(state, body, true, None).await
 }
 
 async fn embeddings(
@@ -2505,7 +2585,12 @@ async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), Str
     Ok(())
 }
 
-async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> Response {
+async fn execute_chat(
+    state: AppState,
+    body: Value,
+    caller_anthropic: bool,
+    max_response_bytes: Option<usize>,
+) -> Response {
     let requested_model = body
         .get("model")
         .and_then(Value::as_str)
@@ -2833,9 +2918,27 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
                 });
         }
 
-        let bytes = match upstream.bytes().await {
+        let bytes = match read_upstream_body(upstream, max_response_bytes).await {
             Ok(bytes) => bytes,
-            Err(e) => {
+            Err(UpstreamBodyReadError::TooLarge) => {
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("structured_output_too_large"),
+                    ))
+                    .await;
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Provider response exceeded the 8 MiB JSON Schema validation limit",
+                    "structured_output_too_large",
+                );
+            }
+            Err(UpstreamBodyReadError::Read(e)) => {
                 state.mark_provider_failure(&provider.id, None).await;
                 last_retry_after_seconds = state
                     .provider_runtime_status(&provider.id)
@@ -2922,6 +3025,36 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
         set_retry_after(&mut response, seconds);
     }
     response
+}
+
+enum UpstreamBodyReadError {
+    TooLarge,
+    Read(reqwest::Error),
+}
+
+async fn read_upstream_body(
+    response: reqwest::Response,
+    max_bytes: Option<usize>,
+) -> Result<bytes::Bytes, UpstreamBodyReadError> {
+    let Some(max_bytes) = max_bytes else {
+        return response.bytes().await.map_err(UpstreamBodyReadError::Read);
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(UpstreamBodyReadError::TooLarge);
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(UpstreamBodyReadError::Read)?;
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(UpstreamBodyReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(bytes::Bytes::from(body))
 }
 
 #[derive(Clone, Debug)]
@@ -4115,6 +4248,33 @@ mod tests {
             "content":[{"type":"text","text":"anthropic response ok"}],
             "stop_reason":"end_turn",
             "usage":{"input_tokens":8,"output_tokens":2}
+        }))
+        .into_response()
+    }
+
+    async fn mock_structured_output_chat(
+        State(requests): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        requests.lock().unwrap().push(body.clone());
+        let prompt = body
+            .pointer("/messages/0/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (content, finish_reason) = match prompt {
+            "wrong-type" => (r#"{"name":42}"#.to_owned(), "stop"),
+            "not-json" => ("not JSON".to_owned(), "stop"),
+            "truncated" => ("{".to_owned(), "length"),
+            "large" => ("x".repeat(MAX_STRUCTURED_RESPONSE_BYTES + 1), "stop"),
+            _ => (r#"{"name":"Dika"}"#.to_owned(), "stop"),
+        };
+        Json(json!({
+            "id":"chatcmpl-structured",
+            "object":"chat.completion",
+            "created":42,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":finish_reason}],
+            "usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}
         }))
         .into_response()
     }
@@ -6142,6 +6302,147 @@ mod tests {
         assert!(limited.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(upstream_requests.lock().unwrap().len(), 4);
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn responses_json_schema_validates_outputs_and_bounds_upstream_body() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_requests = Arc::new(Mutex::new(Vec::new()));
+        let captured_requests = upstream_requests.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_structured_output_chat))
+                    .route("/v1/messages", post(mock_responses_anthropic))
+                    .with_state(captured_requests),
+            )
+            .await
+            .unwrap();
+        });
+
+        let config = combo_config(
+            &format!("http://{upstream_address}/v1"),
+            vec![ModelCombo {
+                id: "structured-output-combo".to_owned(),
+                name: "structured-output".to_owned(),
+                strategy: Default::default(),
+                targets: combo_targets(),
+            }],
+        );
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+        let schema = json!({
+            "type":"object",
+            "properties":{"name":{"type":"string"}},
+            "required":["name"],
+            "additionalProperties":false
+        });
+        let request_body = |input: &str| {
+            json!({
+                "model":"structured-output",
+                "input":input,
+                "text":{"format":{"type":"json_schema","name":"contact","strict":true,"schema":schema}}
+            })
+        };
+
+        let streaming = app(state.clone())
+            .oneshot(json_request("POST", "/v1/responses", &{
+                let mut body = request_body("valid");
+                body["stream"] = json!(true);
+                body
+            }))
+            .await
+            .unwrap();
+        assert_eq!(streaming.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(upstream_requests.lock().unwrap().len(), 0);
+
+        let invalid_schema = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &json!({
+                    "model":"structured-output",
+                    "input":"valid",
+                    "text":{"format":{"type":"json_schema","name":"remote","schema":{"$ref":"https://example.test/schema.json"}}}
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_schema.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(upstream_requests.lock().unwrap().len(), 0);
+
+        let valid = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &request_body("valid"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(valid.status(), StatusCode::OK);
+        let valid = response_json(valid).await;
+        assert_eq!(
+            valid["output"][0]["content"][0]["text"],
+            r#"{"name":"Dika"}"#
+        );
+        assert_eq!(
+            upstream_requests.lock().unwrap()[0]["response_format"]["type"],
+            "json_schema"
+        );
+
+        for prompt in ["wrong-type", "not-json"] {
+            let invalid = app(state.clone())
+                .oneshot(json_request("POST", "/v1/responses", &request_body(prompt)))
+                .await
+                .unwrap();
+            assert_eq!(invalid.status(), StatusCode::BAD_GATEWAY);
+            let invalid = response_json(invalid).await;
+            assert_eq!(invalid["error"]["type"], "structured_output_invalid");
+            assert!(
+                !invalid["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Dika")
+            );
+        }
+        assert_eq!(upstream_requests.lock().unwrap().len(), 3);
+
+        let incomplete = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &request_body("truncated"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(incomplete.status(), StatusCode::OK);
+        let incomplete = response_json(incomplete).await;
+        assert_eq!(incomplete["status"], "incomplete");
+        assert_eq!(upstream_requests.lock().unwrap().len(), 4);
+
+        let too_large = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &request_body("large"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(too_large.status(), StatusCode::BAD_GATEWAY);
+        let too_large = response_json(too_large).await;
+        assert_eq!(too_large["error"]["type"], "structured_output_too_large");
+        assert_eq!(upstream_requests.lock().unwrap().len(), 5);
+        upstream.abort();
+    }
+
+    #[test]
+    fn structured_output_validation_skips_tool_call_only_responses() {
+        let schema = json!({"type":"object","required":["answer"]});
+        let validator = json_schema::compile_schema(&schema).unwrap();
+        let response =
+            json!({"output":[{"type":"function_call","name":"lookup","arguments":"{}"}]});
+        assert!(validate_responses_output(&validator, &response).is_ok());
     }
 
     #[tokio::test]
