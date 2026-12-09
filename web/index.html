@@ -250,7 +250,7 @@
             <div class="key-created-copy"><strong>Copy this key now</strong><p>It will not be shown again. Store it in the client that will call D-router.</p><code id="created-client-key-value"></code></div>
             <div class="key-created-actions"><button class="button button-quiet" id="copy-client-key" type="button">Copy key</button><button class="icon-button" id="dismiss-client-key" type="button" aria-label="Dismiss newly created key">×</button></div>
           </div>
-          <div class="table-wrap"><table><thead><tr><th>NAME</th><th>MODEL ACCESS</th><th>KEY PREFIX</th><th>CREATED</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody id="client-key-rows"><tr><td colspan="6" class="table-empty">Loading client keys…</td></tr></tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>NAME</th><th>MODEL ACCESS</th><th>REQUESTS / MIN</th><th>KEY PREFIX</th><th>CREATED</th><th>STATUS</th><th>ACTIONS</th></tr></thead><tbody id="client-key-rows"><tr><td colspan="7" class="table-empty">Loading client keys…</td></tr></tbody></table></div>
           <div id="client-key-empty" class="empty-state" hidden><div class="combo-mark" aria-hidden="true">⌘</div><div><h3>No client keys yet</h3><p>Create a key for an app or tool. Adding the first managed key turns on key-required access.</p></div><button class="button button-primary" id="add-client-key-empty" type="button">Create a key</button></div>
         </section>
 
@@ -353,6 +353,7 @@
       <div class="dialog-head"><div><h2 id="client-key-create-title">Create an API key</h2><p>Use one key per app or tool so you can disable it without changing other clients.</p></div><button class="icon-button close-client-key-dialog" type="button" aria-label="Close dialog">×</button></div>
       <label class="client-key-name">Key name<input name="name" required maxlength="80" autocomplete="off" placeholder="e.g. VS Code extension"></label>
       <label class="client-key-name">Allowed model aliases<textarea id="new-client-key-models" rows="4" maxlength="20200" placeholder="Leave blank for all models&#10;Otherwise, enter one exact alias per line"></textarea><small>Blank means unrestricted. Each non-empty line must exactly match a configured model alias or combo name.</small></label>
+      <label class="client-key-name">Inference requests per minute<input id="new-client-key-requests-per-minute" type="number" min="1" max="100000" step="1" placeholder="No limit"><small>Leave blank for no per-key cap. The rolling limit applies to chat, Messages, and embeddings—not model discovery.</small></label>
       <p class="helper-note">The generated key is shown only once. Keep it private and use it as a Bearer token for <code>/v1</code> requests.</p>
       <div id="client-key-form-error" class="form-error" role="alert"></div>
       <div class="dialog-actions"><button class="button button-quiet close-client-key-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Create key</button></div>
@@ -360,8 +361,9 @@
   </dialog>
   <dialog id="client-key-models-dialog" class="provider-dialog client-key-dialog" aria-labelledby="client-key-models-title">
     <form id="client-key-models-form" method="dialog">
-      <div class="dialog-head"><div><h2 id="client-key-models-title">Model access</h2><p>Restrict this key to exact model aliases. A blank list allows every model.</p></div><button class="icon-button close-client-key-models-dialog" type="button" aria-label="Close dialog">×</button></div>
-      <label class="client-key-name" for="client-key-models-editor">Allowed model aliases<textarea id="client-key-models-editor" rows="6" maxlength="20200" placeholder="One exact alias per line"></textarea><small>Only exact names are supported; wildcards are not interpreted.</small></label>
+      <div class="dialog-head"><div><h2 id="client-key-models-title">Client access</h2><p>Restrict this key by model aliases and/or inference request rate.</p></div><button class="icon-button close-client-key-models-dialog" type="button" aria-label="Close access controls">×</button></div>
+      <label class="client-key-name" for="client-key-models-editor">Allowed model aliases<textarea id="client-key-models-editor" rows="5" maxlength="20200" placeholder="One exact alias per line"></textarea><small>Only exact names are supported; wildcards are not interpreted. A blank list allows every model.</small></label>
+      <label class="client-key-name" for="client-key-rpm-editor">Inference requests per minute<input id="client-key-rpm-editor" type="number" min="1" max="100000" step="1" placeholder="No limit"><small>Leave blank for no per-key cap. This rolling limit applies to chat, Messages, and embeddings.</small></label>
       <div id="client-key-models-error" class="form-error" role="alert"></div>
       <div class="dialog-actions"><button class="button button-quiet close-client-key-models-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Save access</button></div>
     </form>

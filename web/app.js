@@ -1181,7 +1181,8 @@
     const action = key.enabled ? 'Disable' : 'Enable';
     const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
     const scope = allowedModels.length ? `${allowedModels.length} model${allowedModels.length === 1 ? '' : 's'}` : 'All models';
-    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit model access for ${escapeHtml(key.name)}">Models</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
+    const rateLimit = key.requests_per_minute == null ? 'Unlimited' : `${escapeHtml(key.requests_per_minute)}`;
+    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td>${rateLimit}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit access controls for ${escapeHtml(key.name)}">Access</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
   }
 
   async function loadClientKeys() {
@@ -1196,7 +1197,7 @@
     const rows = $('#client-key-rows');
     rows.innerHTML = clientKeysCache.length
       ? clientKeysCache.map(clientKeyMarkup).join('')
-      : '<tr><td colspan="6" class="table-empty">No client keys created.</td></tr>';
+      : '<tr><td colspan="7" class="table-empty">No client keys created.</td></tr>';
     $('#client-key-empty').hidden = clientKeysCache.length !== 0;
     rows.querySelectorAll('.edit-client-key-models').forEach((button) => button.addEventListener('click', () => openClientKeyModelsDialog(button.dataset.id)));
     rows.querySelectorAll('.toggle-client-key').forEach((button) => button.addEventListener('click', () => toggleClientKey(button.dataset.id)));
@@ -1215,8 +1216,10 @@
     const name = String(new FormData(clientKeyForm).get('name') || '').trim();
     if (!name) { $('#client-key-form-error').textContent = 'Enter a name for this key.'; return; }
     const allowed_models = parseAllowedModels($('#new-client-key-models').value);
+    const rpmInput = $('#new-client-key-requests-per-minute').value.trim();
+    const requests_per_minute = rpmInput ? Number(rpmInput) : null;
     try {
-      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models }) });
+      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, requests_per_minute }) });
       createdClientKeyId = result.id;
       $('#created-client-key-value').textContent = result.key;
       $('#client-key-created').hidden = false;
@@ -1234,8 +1237,9 @@
     const key = clientKeysCache.find((item) => item.id === id);
     if (!key) return;
     editingClientKeyId = id;
-    $('#client-key-models-title').textContent = `Model access · ${key.name}`;
+    $('#client-key-models-title').textContent = `Client access · ${key.name}`;
     $('#client-key-models-editor').value = (key.allowed_models || []).join('\n');
+    $('#client-key-rpm-editor').value = key.requests_per_minute ?? '';
     $('#client-key-models-error').textContent = '';
     clientKeyModelsDialog.showModal();
   }
@@ -1245,13 +1249,15 @@
     if (!editingClientKeyId) return;
     $('#client-key-models-error').textContent = '';
     const allowed_models = parseAllowedModels($('#client-key-models-editor').value);
+    const rpmInput = $('#client-key-rpm-editor').value.trim();
+    const requests_per_minute = rpmInput ? Number(rpmInput) : null;
     try {
-      await api(`/api/client-keys/${encodeURIComponent(editingClientKeyId)}/models`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models }),
+      await api(`/api/client-keys/${encodeURIComponent(editingClientKeyId)}/access`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, requests_per_minute }),
       });
       clientKeyModelsDialog.close();
       editingClientKeyId = null;
-      toast(allowed_models.length ? 'Model access updated.' : 'This key now allows all models.');
+      toast('Client access controls updated.');
       await loadClientKeys();
     } catch (error) { $('#client-key-models-error').textContent = error.message; }
   }

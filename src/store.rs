@@ -84,7 +84,39 @@ struct ProviderCooldown {
     failures: u32,
     until: Instant,
 }
+#[derive(Default)]
+struct ApiRateLimiter {
+    requests: HashMap<String, VecDeque<Instant>>,
+}
+impl ApiRateLimiter {
+    fn admit(&mut self, key_id: &str, limit: u32, now: Instant) -> Option<u64> {
+        const WINDOW: Duration = Duration::from_secs(60);
+        for requests in self.requests.values_mut() {
+            while requests
+                .front()
+                .is_some_and(|started| now.duration_since(*started) >= WINDOW)
+            {
+                requests.pop_front();
+            }
+        }
+        self.requests.retain(|_, requests| !requests.is_empty());
 
+        let requests = self.requests.entry(key_id.to_owned()).or_default();
+        if limit == 0 {
+            return Some(60);
+        }
+        if requests.len() >= limit as usize {
+            let remaining = WINDOW.saturating_sub(now.duration_since(*requests.front()?));
+            let seconds = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+                .max(1);
+            return Some(seconds);
+        }
+        requests.push_back(now);
+        None
+    }
+}
 #[derive(Clone)]
 pub struct AppState(pub Arc<InnerState>);
 
@@ -92,14 +124,20 @@ pub struct AppState(pub Arc<InnerState>);
 pub enum ApiRequestAccess {
     Unauthorized,
     Unrestricted,
-    Restricted(Vec<String>),
+    Managed {
+        key_id: String,
+        allowed_models: Vec<String>,
+        requests_per_minute: Option<u32>,
+    },
 }
 
 impl ApiRequestAccess {
     pub fn allows_model(&self, model: &str) -> bool {
         match self {
             Self::Unrestricted => true,
-            Self::Restricted(models) => models.iter().any(|allowed| allowed == model),
+            Self::Managed { allowed_models, .. } => {
+                allowed_models.is_empty() || allowed_models.iter().any(|allowed| allowed == model)
+            }
             Self::Unauthorized => false,
         }
     }
@@ -114,6 +152,7 @@ pub struct InnerState {
     account_cooldowns: Mutex<HashMap<(String, String), ProviderCooldown>>,
     quota_status: Mutex<HashMap<String, QuotaStatus>>,
     account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
+    api_rate_limiter: Mutex<ApiRateLimiter>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
     metrics: Mutex<UsageMetrics>,
     pub api_key: Option<String>,
@@ -166,6 +205,7 @@ impl AppState {
             account_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
+            api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: env::var("D_ROUTER_API_KEY").ok().filter(|s| !s.is_empty()),
@@ -187,6 +227,7 @@ impl AppState {
             account_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
+            api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: None,
@@ -227,6 +268,7 @@ impl AppState {
         };
         key.enabled = enabled;
         self.save_config(config).await?;
+        self.clear_api_rate_limit(id).await;
         Ok(true)
     }
 
@@ -241,7 +283,29 @@ impl AppState {
         };
         key.allowed_models = allowed_models;
         self.save_config(config).await?;
+        self.clear_api_rate_limit(id).await;
         Ok(true)
+    }
+
+    pub async fn set_client_api_key_access(
+        &self,
+        id: &str,
+        allowed_models: Vec<String>,
+        requests_per_minute: Option<u32>,
+    ) -> anyhow::Result<bool> {
+        let mut config = self.config_snapshot().await;
+        let Some(key) = config.client_api_keys.iter_mut().find(|key| key.id == id) else {
+            return Ok(false);
+        };
+        key.allowed_models = allowed_models;
+        key.requests_per_minute = requests_per_minute;
+        self.save_config(config).await?;
+        self.clear_api_rate_limit(id).await;
+        Ok(true)
+    }
+
+    async fn clear_api_rate_limit(&self, id: &str) {
+        self.0.api_rate_limiter.lock().await.requests.remove(id);
     }
 
     pub async fn delete_client_api_key(&self, id: &str) -> anyhow::Result<bool> {
@@ -252,6 +316,7 @@ impl AppState {
             return Ok(false);
         }
         self.save_config(config).await?;
+        self.clear_api_rate_limit(id).await;
         Ok(true)
     }
 
@@ -278,10 +343,10 @@ impl AppState {
                 .iter()
                 .find(|key| key.enabled && constant_time_equal(&key.key_hash, &presented_hash))
             {
-                return if key.allowed_models.is_empty() {
-                    ApiRequestAccess::Unrestricted
-                } else {
-                    ApiRequestAccess::Restricted(key.allowed_models.clone())
+                return ApiRequestAccess::Managed {
+                    key_id: key.id.clone(),
+                    allowed_models: key.allowed_models.clone(),
+                    requests_per_minute: key.requests_per_minute,
                 };
             }
         }
@@ -298,6 +363,22 @@ impl AppState {
         }
         let config = self.0.config.read().await;
         config.require_api_key && config.client_api_keys.iter().any(|key| key.enabled)
+    }
+
+    pub async fn rate_limit_delay(&self, access: &ApiRequestAccess) -> Option<u64> {
+        let ApiRequestAccess::Managed {
+            key_id,
+            requests_per_minute: Some(limit),
+            ..
+        } = access
+        else {
+            return None;
+        };
+        self.0
+            .api_rate_limiter
+            .lock()
+            .await
+            .admit(key_id, *limit, Instant::now())
     }
 
     pub async fn save_config(&self, config: AppConfig) -> anyhow::Result<()> {
@@ -1659,6 +1740,41 @@ mod tests {
     use super::*;
     use crate::config::{ApiFormat, ComboTarget, Tier};
 
+    #[test]
+    fn api_rate_limiter_uses_a_sliding_window_per_client_key() {
+        let mut limiter = ApiRateLimiter::default();
+        let start = Instant::now();
+        assert_eq!(limiter.admit("client-a", 2, start), None);
+        assert_eq!(
+            limiter.admit("client-a", 2, start + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            limiter.admit("client-a", 2, start + Duration::from_secs(2)),
+            Some(58)
+        );
+        assert_eq!(
+            limiter.admit("client-b", 1, start + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            limiter.admit("client-b", 1, start + Duration::from_secs(3)),
+            Some(59)
+        );
+        assert_eq!(
+            limiter.admit("client-a", 2, start + Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(
+            limiter.admit("client-a", 2, start + Duration::from_secs(61)),
+            None
+        );
+        assert_eq!(
+            limiter.admit("client-a", 2, start + Duration::from_secs(62)),
+            Some(58)
+        );
+    }
+
     fn test_provider(id: &str) -> Provider {
         Provider {
             id: id.to_owned(),
@@ -1694,6 +1810,7 @@ mod tests {
             account_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
+            api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             oauth_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: None,

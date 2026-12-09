@@ -84,6 +84,10 @@ pub fn app(state: AppState) -> Router {
             "/api/client-keys/{id}/models",
             axum::routing::put(update_client_api_key_models),
         )
+        .route(
+            "/api/client-keys/{id}/access",
+            axum::routing::put(update_client_api_key_access),
+        )
         .route("/api/providers", get(list_providers).post(create_provider))
         .route(
             "/api/providers/{id}/accounts",
@@ -281,6 +285,8 @@ struct ClientApiKeyInput {
     name: String,
     #[serde(default)]
     allowed_models: Vec<String>,
+    #[serde(default)]
+    requests_per_minute: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -296,6 +302,25 @@ struct ClientApiKeySettingsInput {
 #[derive(Deserialize)]
 struct ClientApiKeyModelsInput {
     allowed_models: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ClientApiKeyAccessInput {
+    #[serde(default)]
+    allowed_models: Vec<String>,
+    #[serde(default)]
+    requests_per_minute: Option<u32>,
+}
+
+const MAX_CLIENT_REQUESTS_PER_MINUTE: u32 = 100_000;
+
+fn validate_requests_per_minute(limit: Option<u32>) -> Result<Option<u32>, String> {
+    if limit.is_some_and(|value| value == 0 || value > MAX_CLIENT_REQUESTS_PER_MINUTE) {
+        return Err(format!(
+            "Requests per minute must be between 1 and {MAX_CLIENT_REQUESTS_PER_MINUTE}, or omitted for no limit"
+        ));
+    }
+    Ok(limit)
 }
 
 fn validate_allowed_models(models: Vec<String>) -> Result<Vec<String>, String> {
@@ -338,6 +363,7 @@ async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap)
                 "enabled": key.enabled,
                 "created_at": key.created_at,
                 "allowed_models": key.allowed_models,
+                "requests_per_minute": key.requests_per_minute,
             })
         })
         .collect::<Vec<_>>();
@@ -354,6 +380,10 @@ async fn create_client_api_key(
     }
     let allowed_models = match validate_allowed_models(input.allowed_models) {
         Ok(models) => models,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    let requests_per_minute = match validate_requests_per_minute(input.requests_per_minute) {
+        Ok(limit) => limit,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
     let name = input.name.trim();
@@ -393,6 +423,7 @@ async fn create_client_api_key(
         enabled: true,
         created_at: now_iso(),
         allowed_models,
+        requests_per_minute,
     };
     match state.add_client_api_key(key).await {
         Ok(()) => (
@@ -521,6 +552,58 @@ async fn overview(State(state): State<AppState>, headers: HeaderMap) -> Response
         return unauthorized("Admin token required");
     }
     Json(state.overview().await).into_response()
+}
+
+async fn update_client_api_key_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ClientApiKeyAccessInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let allowed_models = match validate_allowed_models(input.allowed_models) {
+        Ok(models) => models,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    let requests_per_minute = match validate_requests_per_minute(input.requests_per_minute) {
+        Ok(limit) => limit,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    match state
+        .set_client_api_key_access(&id, allowed_models, requests_per_minute)
+        .await
+    {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "Client API key not found",
+            "not_found_error",
+        ),
+        Err(save_error) => {
+            tracing::error!(%save_error, "could not update client API key access policy");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not update client API key access policy",
+                "server_error",
+            )
+        }
+    }
+}
+
+async fn enforce_client_rate_limit(
+    state: &AppState,
+    access: &ApiRequestAccess,
+) -> Option<Response> {
+    let retry_after = state.rate_limit_delay(access).await?;
+    let mut response = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Client API key request limit exceeded",
+        "rate_limit_error",
+    );
+    set_retry_after(&mut response, retry_after);
+    Some(response)
 }
 
 #[derive(Deserialize)]
@@ -1728,6 +1811,9 @@ async fn chat_completions(
             "permission_error",
         );
     }
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
     execute_chat(state, body, false).await
 }
 
@@ -1754,6 +1840,9 @@ async fn anthropic_messages(
             "This API key is not allowed to use the requested model",
             "permission_error",
         );
+    }
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
     }
     execute_chat(state, body, true).await
 }
@@ -1821,6 +1910,9 @@ async fn embeddings(
         );
     }
 
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
     execute_embeddings(state, body, requested_model).await
 }
 
@@ -3602,6 +3694,18 @@ mod tests {
     }
 
     #[test]
+    fn client_request_rate_limit_validation_requires_a_positive_bounded_integer() {
+        assert_eq!(validate_requests_per_minute(None).unwrap(), None);
+        assert_eq!(validate_requests_per_minute(Some(1)).unwrap(), Some(1));
+        assert_eq!(
+            validate_requests_per_minute(Some(MAX_CLIENT_REQUESTS_PER_MINUTE)).unwrap(),
+            Some(MAX_CLIENT_REQUESTS_PER_MINUTE)
+        );
+        assert!(validate_requests_per_minute(Some(0)).is_err());
+        assert!(validate_requests_per_minute(Some(MAX_CLIENT_REQUESTS_PER_MINUTE + 1)).is_err());
+    }
+
+    #[test]
     fn embedded_account_validation_requires_unique_ids_and_credentials() {
         let account = CredentialAccount {
             id: "acct-1".to_owned(),
@@ -4813,7 +4917,7 @@ mod tests {
             .oneshot(bearer_json_request(
                 "POST",
                 "/api/client-keys",
-                &json!({"name":"Mobile app","allowed_models":["mobile-model"]}),
+                &json!({"name":"Mobile app","allowed_models":["mobile-model"],"requests_per_minute":12}),
                 "admin-test-token",
             ))
             .await
@@ -4838,6 +4942,7 @@ mod tests {
         assert_eq!(listed["keys"][0]["id"], key_id);
         assert_eq!(listed["keys"][0]["name"], "Mobile app");
         assert_eq!(listed["keys"][0]["allowed_models"], json!(["mobile-model"]));
+        assert_eq!(listed["keys"][0]["requests_per_minute"], 12);
         let listed_text = listed.to_string();
         assert!(!listed_text.contains(&secret));
         assert!(!listed_text.contains("key_hash"));
@@ -4848,6 +4953,7 @@ mod tests {
             stored.client_api_keys[0].key_hash,
             hash_client_api_key(&secret)
         );
+        assert_eq!(stored.client_api_keys[0].requests_per_minute, Some(12));
         assert!(!persisted.contains(&secret));
 
         for token in [None, Some("drk_wrong-key")] {
@@ -5003,6 +5109,7 @@ mod tests {
             enabled: true,
             created_at: now_iso(),
             allowed_models: Vec::new(),
+            requests_per_minute: Some(1),
         });
         let config_path = std::env::temp_dir().join(format!(
             "d-router-client-model-scope-{}.json",
@@ -5074,6 +5181,29 @@ mod tests {
         assert_eq!(allowed_chat.status(), StatusCode::OK);
         assert_eq!(upstream_calls.lock().unwrap().len(), 1);
 
+        let refreshed_scope = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/models"),
+                &json!({"allowed_models":["primary"]}),
+                "admin-model-scope",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refreshed_scope.status(), StatusCode::OK);
+
+        let allowed_after_scope_update = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","messages":[{"role":"user","content":"hello"}]}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(allowed_after_scope_update.status(), StatusCode::OK);
+        assert_eq!(upstream_calls.lock().unwrap().len(), 2);
+
         let admin_listing = app(state)
             .oneshot(bearer_json_request(
                 "GET",
@@ -5087,6 +5217,199 @@ mod tests {
             response_json(admin_listing).await["keys"][0]["allowed_models"],
             json!(["primary"])
         );
+        upstream.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn per_client_rpm_limits_are_atomic_isolated_and_checked_before_upstream() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_calls = Arc::new(Mutex::new(Vec::new()));
+        let upstream_state = AccountMockState {
+            calls: upstream_calls.clone(),
+            reject_all: false,
+        };
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_account_chat))
+                    .with_state(upstream_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = combo_config(&format!("http://{upstream_address}/v1"), Vec::new());
+        config.require_api_key = true;
+        config.client_api_keys = vec![
+            ClientApiKey {
+                id: "limited-key".to_owned(),
+                name: "Limited client".to_owned(),
+                prefix: "drk_limited".to_owned(),
+                key_hash: hash_client_api_key("limited-client-secret"),
+                enabled: true,
+                created_at: now_iso(),
+                allowed_models: Vec::new(),
+                requests_per_minute: None,
+            },
+            ClientApiKey {
+                id: "other-key".to_owned(),
+                name: "Other client".to_owned(),
+                prefix: "drk_other".to_owned(),
+                key_hash: hash_client_api_key("other-client-secret"),
+                enabled: true,
+                created_at: now_iso(),
+                allowed_models: Vec::new(),
+                requests_per_minute: None,
+            },
+        ];
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-client-rpm-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(config, config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-rpm-token".to_owned());
+        Arc::get_mut(&mut state.0).unwrap().api_key = Some("shared-master-key".to_owned());
+
+        let invalid_update = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/client-keys/limited-key/access",
+                &json!({"allowed_models":["primary"],"requests_per_minute":0}),
+                "admin-rpm-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_update.status(), StatusCode::BAD_REQUEST);
+
+        let update = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                "/api/client-keys/limited-key/access",
+                &json!({"allowed_models":["primary"],"requests_per_minute":1}),
+                "admin-rpm-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::OK);
+
+        let listed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/api/client-keys",
+                &json!({}),
+                "admin-rpm-token",
+            ))
+            .await
+            .unwrap();
+        let listed = response_json(listed).await;
+        assert_eq!(listed["keys"][0]["requests_per_minute"], 1);
+
+        let models = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/v1/models",
+                &json!({}),
+                "limited-client-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(models.status(), StatusCode::OK);
+
+        let forbidden = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"backup","messages":[{"role":"user","content":"hello"}]}),
+                "limited-client-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let request = || {
+            bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","messages":[{"role":"user","content":"hello"}]}),
+                "limited-client-secret",
+            )
+        };
+        let (first, second) = tokio::join!(
+            app(state.clone()).oneshot(request()),
+            app(state.clone()).oneshot(request()),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        let (accepted, throttled) = if first.status() == StatusCode::OK {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = throttled
+            .headers()
+            .get(header::RETRY_AFTER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((1..=60).contains(&retry_after));
+        assert_eq!(
+            response_json(throttled).await["error"]["type"],
+            "rate_limit_error"
+        );
+
+        let throttled_messages = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages",
+                &json!({"model":"primary","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}),
+                "limited-client-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(throttled_messages.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let throttled_embeddings = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"primary","input":"hello"}),
+                "limited-client-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(throttled_embeddings.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(upstream_calls.lock().unwrap().len(), 1);
+
+        let other_client = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","messages":[{"role":"user","content":"hello"}]}),
+                "other-client-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(other_client.status(), StatusCode::OK);
+
+        for _ in 0..2 {
+            let master = app(state.clone())
+                .oneshot(bearer_json_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    &json!({"model":"primary","messages":[{"role":"user","content":"hello"}]}),
+                    "shared-master-key",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(master.status(), StatusCode::OK);
+        }
+        assert_eq!(upstream_calls.lock().unwrap().len(), 4);
+
         upstream.abort();
         let _ = std::fs::remove_file(config_path);
     }

@@ -458,6 +458,8 @@ pub struct ClientApiKey {
     pub created_at: String,
     #[serde(default)]
     pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub requests_per_minute: Option<u32>,
 }
 
 #[cfg(test)]
@@ -495,6 +497,7 @@ mod tests {
         .unwrap();
 
         assert!(config.client_api_keys[0].allowed_models.is_empty());
+        assert_eq!(config.client_api_keys[0].requests_per_minute, None);
     }
 
     #[test]
