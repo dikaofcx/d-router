@@ -6,20 +6,61 @@
 
 ## Mulai
 
-Butuh Rust stable dan Cargo.
+Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. **Saat ini belum ada GitHub Release atau aset unduhan.** Push ke `main` hanya menjalankan CI dan menyimpan artefak sementara selama 14 hari; URL di bawah baru aktif setelah tag versi dipush dan workflow rilis selesai dengan sukses. Perintah memakai versi `0.1.0` dari `Cargo.toml`; sesuaikan nomor versi dan nama aset bila rilis berikutnya berbeda. Aset Termux dibangun silang dengan Android NDK, tetapi CI belum menjalankan binary itu di perangkat Termux sungguhan.
+
+Nama arsip berikut sama persis dengan generator rilis. Setiap perintah mengunduh binary prebuilt dan checksum `.sha256`, memverifikasi checksum, mengekstrak arsip, lalu menjalankan launcher—tanpa Cargo atau build lokal.
+
+### Termux ARM64 (aarch64)
 
 ```bash
-cd /workspace/d-router
-cargo run --release
+pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.0 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
 ```
 
-Buka dashboard di `http://127.0.0.1:20128`. Secara default server hanya bind ke loopback. Konfigurasi disimpan di `~/.config/d-router/config.json`; riwayat penggunaan ada di `~/.config/d-router/usage.sqlite`. File lokal diberi permission `0600` pada Unix.
-
-Untuk port dan lokasi konfigurasi alternatif:
+### Linux x86_64
 
 ```bash
-D_ROUTER_PORT=20128 D_ROUTER_CONFIG=/path/aman/d-router.json D_ROUTER_USAGE_DB=/path/aman/usage.sqlite cargo run --release
+v=0.1.0; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
 ```
+
+### Linux ARM64 (aarch64)
+
+```bash
+v=0.1.0; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
+```
+
+### Windows x86_64
+
+```powershell
+$ErrorActionPreference='Stop'; $v='0.1.0'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
+```
+
+### Windows ARM64 (aarch64)
+
+```powershell
+$ErrorActionPreference='Stop'; $v='0.1.0'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
+```
+
+### macOS Intel (x86_64)
+
+```bash
+v=0.1.0; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
+```
+
+### macOS Apple Silicon (aarch64)
+
+```bash
+v=0.1.0; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
+```
+
+Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.
+
+Untuk mengganti port atau lokasi file, atur environment sebelum menjalankan launcher. Contoh shell Unix:
+
+```bash
+D_ROUTER_PORT=20129 D_ROUTER_CONFIG="$HOME/d-router.json" D_ROUTER_USAGE_DB="$HOME/usage.sqlite" ./run.sh
+```
+
+Build macOS belum ditandatangani/notarized, jadi macOS dapat menampilkan peringatan saat pertama kali dijalankan. Windows juga dapat menampilkan peringatan SmartScreen karena binary belum code-signed; periksa sumber unduhan dan checksum sebelum memilih untuk melanjutkan.
 
 ## Tambahkan provider
 
@@ -74,7 +115,7 @@ Tanpa API key, endpoint hanya aman dipakai pada host loopback lokal. Untuk memin
 
 ```bash
 export D_ROUTER_API_KEY='ganti-dengan-kunci-lokal-yang-kuat'
-cargo run --release
+./run.sh
 ```
 
 Atau, buka **API Keys** di dashboard dan buat key terpisah untuk setiap aplikasi/client. Pembuatan key menyalakan kewajiban key untuk endpoint `/v1`; key dapat dinonaktifkan atau dicabut tanpa memengaruhi client lain. Nilai lengkap hanya muncul pada respons pembuatan dan tidak dapat dibaca ulang; konfigurasi lokal menyimpan hash SHA-256. `D_ROUTER_API_KEY` lama tetap diterima sebagai key bersama. Mematikan kewajiban key akan membuka akses `/v1` tanpa autentikasi bila `D_ROUTER_API_KEY` tidak disetel.
@@ -158,7 +199,7 @@ Jangan mengekspose dashboard atau gateway tanpa perlindungan. Untuk bind non-loo
 export D_ROUTER_HOST=0.0.0.0
 export D_ROUTER_API_KEY='kunci-untuk-client-ai'
 export D_ROUTER_ADMIN_TOKEN='token-berbeda-untuk-dashboard'
-cargo run --release
+./run.sh
 ```
 
 Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token hanya disimpan di `sessionStorage` tab browser tersebut. Letakkan D-router di belakang TLS/reverse proxy bila diakses dari jaringan. Jangan commit file konfigurasi atau kredensial.
@@ -192,6 +233,8 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 Desain internal v0.1 menjaga provider dan model mapping sebagai record terpisah supaya registry, executor khusus, quota plugin, dan penyimpanan konfigurasi terstruktur bisa ditambahkan tanpa mengubah endpoint client.
 
 ## Pengujian
+
+Perintah berikut hanya untuk pengembang yang memeriksa source code; pengguna binary release tidak perlu memasang Cargo.
 
 ```bash
 cargo fmt --check

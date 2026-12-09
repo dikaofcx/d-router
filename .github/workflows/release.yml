@@ -1,0 +1,125 @@
+name: Build and release binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-native:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: windows-x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - name: windows-aarch64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - name: macos-x86_64
+            runner: macos-26-intel
+            target: x86_64-apple-darwin
+          - name: macos-aarch64
+            runner: macos-26
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Format and unit tests
+        run: |
+          cargo fmt --check
+          cargo test --locked --target ${{ matrix.target }}
+      - name: Clippy
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Frontend tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          node --test web/quota-dashboard.test.cjs
+          node --test web/alerts-dashboard.test.cjs
+          node --test web/request-log.test.cjs
+          node --test web/budget-dashboard.test.cjs
+          node --test web/client-setup.test.cjs
+          node --test web/request-playground.test.cjs
+          node --test web/latency-dashboard.test.cjs
+          node --test web/model-catalog.test.cjs
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke-test native executable
+        shell: bash
+        run: python scripts/smoke_test.py "target/${{ matrix.target }}/release/d-router${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Package binary and checksum
+        run: python scripts/package.py --target ${{ matrix.target }} --binary "target/${{ matrix.target }}/release/d-router${{ runner.os == 'Windows' && '.exe' || '' }}" --output-dir release-assets
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.name }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-termux:
+    name: Build Termux ARM64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: android-actions/setup-android@v4
+      - name: Install Android NDK
+        run: |
+          sdkmanager "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android cross-build helper
+        run: cargo install cargo-ndk --locked
+      - name: Build Termux ARM64 binary
+        run: cargo ndk -t arm64-v8a build --release --locked
+      - name: Package binary and checksum
+        run: python scripts/package.py --target aarch64-linux-android --binary target/aarch64-linux-android/release/d-router --output-dir release-assets
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-termux-aarch64
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-native, build-termux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: false
+          files: release-assets/*
