@@ -18,6 +18,7 @@ pub struct ToolCompactionStats {
 #[derive(Clone, Copy)]
 enum CommandAwareFilter {
     CargoTest,
+    CargoBuild,
     Pytest,
     GoTestJson,
     GitStatus,
@@ -58,6 +59,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
         if let Some(filter) = call_id.and_then(|id| command_filters.get(id)).copied() {
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
+                CommandAwareFilter::CargoBuild => compact_build_output(&compacted),
                 CommandAwareFilter::Pytest => compact_pytest_output(&compacted),
                 CommandAwareFilter::GoTestJson => compact_go_test_json_output(&compacted),
                 CommandAwareFilter::GitStatus => compact_git_status_hints(&compacted),
@@ -73,6 +75,7 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
             } else if matches!(
                 filter,
                 CommandAwareFilter::GitDiff
+                    | CommandAwareFilter::CargoBuild
                     | CommandAwareFilter::Pytest
                     | CommandAwareFilter::GoTestJson
                     | CommandAwareFilter::Grep
@@ -172,6 +175,20 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
         }
         return None;
     }
+    if program == "cargo" {
+        let mut cargo_parts = parts.clone();
+        if cargo_parts
+            .next()
+            .is_some_and(|subcommand| matches!(subcommand, "build" | "check"))
+        {
+            if cargo_parts.clone().any(|option| {
+                option == "--message-format" || option.starts_with("--message-format=")
+            }) {
+                return None;
+            }
+            return Some(CommandAwareFilter::CargoBuild);
+        }
+    }
     if program == "pytest" {
         return Some(CommandAwareFilter::Pytest);
     }
@@ -232,6 +249,114 @@ fn is_plain_cargo_test_command(command: &str) -> bool {
     }
     let mut parts = command.split_whitespace();
     parts.next() == Some("cargo") && parts.next() == Some("test")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildProgressKind {
+    Compiling,
+    Checking,
+    Downloading,
+}
+
+fn build_progress_kind(line: &str) -> Option<BuildProgressKind> {
+    let line = line.trim();
+    let has_word_after = |prefix: &str| {
+        line.get(..prefix.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(prefix))
+            && line.get(prefix.len()..).is_some_and(|rest| {
+                rest.chars().next().is_some_and(char::is_whitespace)
+                    && rest.split_whitespace().next().is_some()
+            })
+    };
+    if has_word_after("Compiling") {
+        Some(BuildProgressKind::Compiling)
+    } else if has_word_after("Checking") {
+        Some(BuildProgressKind::Checking)
+    } else if ["Downloading", "Downloaded", "Fetching"]
+        .iter()
+        .any(|prefix| has_word_after(prefix))
+    {
+        Some(BuildProgressKind::Downloading)
+    } else {
+        None
+    }
+}
+
+fn compact_build_output(text: &str) -> Option<String> {
+    if text.contains('\r') {
+        return None;
+    }
+
+    let mut output = String::with_capacity(text.len());
+    let mut run_kind = None;
+    let mut run_count = 0usize;
+    let mut first_run_line = None;
+    let mut run_ends_with_newline = false;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        if let Some(kind) = build_progress_kind(line) {
+            if run_kind.is_some_and(|previous| previous != kind) {
+                flush_build_progress(
+                    &mut output,
+                    &mut run_kind,
+                    &mut run_count,
+                    &mut first_run_line,
+                    &mut run_ends_with_newline,
+                );
+            }
+            run_kind = Some(kind);
+            run_count += 1;
+            first_run_line.get_or_insert(raw_line);
+            run_ends_with_newline = raw_line.ends_with('\n');
+        } else {
+            flush_build_progress(
+                &mut output,
+                &mut run_kind,
+                &mut run_count,
+                &mut first_run_line,
+                &mut run_ends_with_newline,
+            );
+            output.push_str(raw_line);
+        }
+    }
+    flush_build_progress(
+        &mut output,
+        &mut run_kind,
+        &mut run_count,
+        &mut first_run_line,
+        &mut run_ends_with_newline,
+    );
+    (output.len() < text.len()).then_some(output)
+}
+
+fn flush_build_progress(
+    output: &mut String,
+    run_kind: &mut Option<BuildProgressKind>,
+    run_count: &mut usize,
+    first_run_line: &mut Option<&str>,
+    run_ends_with_newline: &mut bool,
+) {
+    let (Some(kind), Some(first_line)) = (*run_kind, *first_run_line) else {
+        return;
+    };
+    if *run_count == 1 {
+        output.push_str(first_line);
+    } else {
+        let summary = match kind {
+            BuildProgressKind::Compiling => format!("Compiled {run_count} packages"),
+            BuildProgressKind::Checking => format!("Checked {run_count} packages"),
+            BuildProgressKind::Downloading => format!("Downloaded {run_count} packages"),
+        };
+        output.push_str(&summary);
+        if *run_ends_with_newline {
+            output.push('\n');
+        }
+    }
+    *run_kind = None;
+    *run_count = 0;
+    *first_run_line = None;
+    *run_ends_with_newline = false;
 }
 
 fn compact_successful_cargo_test_output(text: &str) -> Option<String> {
@@ -1414,6 +1539,17 @@ mod tests {
         ]})
     }
 
+    fn cargo_build_request(command: &str, output: String) -> Value {
+        json!({"messages":[
+            {"role":"assistant","tool_calls":[{
+                "id":"call-build",
+                "type":"function",
+                "function":{"name":"run_command","arguments":{"command":command}}
+            }]},
+            {"role":"tool","tool_call_id":"call-build","content":output}
+        ]})
+    }
+
     fn pytest_request(output: String) -> Value {
         json!({"messages":[
             {"role":"assistant","tool_calls":[{
@@ -1473,6 +1609,97 @@ mod tests {
         assert_eq!(stats.compacted_results, 1);
         assert_eq!(stats.input_bytes, original_len);
         assert_eq!(stats.output_bytes, compacted.len());
+    }
+
+    #[test]
+    fn cargo_build_groups_only_consecutive_progress_and_preserves_diagnostics() {
+        let mut output = String::new();
+        for index in 0..60 {
+            output.push_str(&format!(
+                "   Compiling crate_{index:03} v1.2.3 (/workspace/crates/{index})\n"
+            ));
+        }
+        let diagnostics = "warning: unused variable: `x`\n --> src/lib.rs:1:5\n  |\n 1 | let x = 1;\n  |     ^ help: if this is intentional, prefix it with an underscore: `_x`\nerror: build script failed\nunknown cargo output stays visible\n";
+        output.push_str(diagnostics);
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let original_len = output.len();
+        let mut body = cargo_build_request("cargo build --release", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("Compiled 60 packages\n"));
+        assert_eq!(
+            compacted.strip_prefix("Compiled 60 packages\n"),
+            Some(diagnostics)
+        );
+        assert!(compacted.len() < original_len);
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.input_bytes, original_len);
+        assert_eq!(stats.output_bytes, compacted.len());
+    }
+
+    #[test]
+    fn cargo_build_keeps_single_progress_lines_and_summarizes_later_runs_only() {
+        let mut output = String::from("Compiling single v0.1.0\nseparator stays\n");
+        output.push_str("Downloading first v1.0.0\nDownloaded second v2.0.0\n");
+        output.push_str(&"Compiling later v0.2.0\n".repeat(80));
+        output.push_str(&"Checking crate v0.3.0\n".repeat(50));
+        output.push_str("Finished dev profile [unoptimized + debuginfo] target(s) in 1.0s\n");
+        let mut body = cargo_build_request("cargo check --workspace", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("Compiling single v0.1.0\nseparator stays\n"));
+        assert!(compacted.contains("Downloaded 2 packages\n"));
+        assert!(compacted.contains("Compiled 80 packages\n"));
+        assert!(compacted.contains("Checked 50 packages\n"));
+        assert!(
+            compacted
+                .ends_with("Finished dev profile [unoptimized + debuginfo] target(s) in 1.0s\n")
+        );
+        assert_eq!(stats.compacted_results, 1);
+    }
+
+    #[test]
+    fn cargo_build_filter_is_opt_in_and_rejects_unsafe_or_structured_commands() {
+        assert!(matches!(
+            classify_command("cargo build --release"),
+            Some(CommandAwareFilter::CargoBuild)
+        ));
+        assert!(matches!(
+            classify_command("cargo check --workspace"),
+            Some(CommandAwareFilter::CargoBuild)
+        ));
+        assert!(classify_command("cargo test").is_some());
+        assert!(classify_command("cargo build --message-format=json").is_none());
+        assert!(classify_command("cargo build --message-format json").is_none());
+        assert!(classify_command("cargo build && echo done").is_none());
+
+        let output = "   Compiling package v1.0.0\n".repeat(80);
+        let mut body = cargo_build_request("cargo build", output.clone());
+        let stats = compact_tool_results(&mut body, false);
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+
+        let mut body = cargo_build_request("cargo build --message-format=json", output.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn cargo_build_filter_leaves_crlf_and_unrecognized_lines_raw() {
+        let output = "   Compiling package v1.0.0\r\n".repeat(80);
+        assert!(compact_build_output(&output).is_none());
+
+        let mut malformed = String::from("Compilingx not-a-progress-line\n");
+        malformed.push_str(&"unknown diagnostic output remains\n".repeat(60));
+        assert!(compact_build_output(&malformed).is_none());
+
+        let single = String::from("Compiling one v1.0.0\n");
+        assert!(compact_build_output(&single).is_none());
     }
 
     #[test]
