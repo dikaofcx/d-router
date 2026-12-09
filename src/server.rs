@@ -15,8 +15,8 @@ use crate::{
     streaming::{StreamMode, relay, track_usage},
     tool_compaction::compact_tool_results,
     translate::{
-        anthropic_to_openai, anthropic_to_openai_response, openai_to_anthropic_request,
-        openai_to_anthropic_response,
+        anthropic_to_openai, anthropic_to_openai_response, chat_completion_to_legacy,
+        legacy_completion_to_chat, openai_to_anthropic_request, openai_to_anthropic_response,
     },
     webhook::{self, AlertBatchInput, WebhookError, WebhookTargetInput},
 };
@@ -139,6 +139,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions))
         .route("/v1/messages", post(anthropic_messages))
         .with_state(state)
 }
@@ -1815,6 +1816,84 @@ async fn chat_completions(
         return response;
     }
     execute_chat(state, body, false).await
+}
+
+async fn completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    let mut body = match legacy_completion_to_chat(&input) {
+        Ok(body) => body,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    if let Err(message) = normalize_request(&mut body, &state).await {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if !access.allows_model(&requested_model) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        );
+    }
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
+    let response = execute_chat(state, body, false).await;
+    legacy_completion_response(response).await
+}
+
+async fn legacy_completion_response(response: Response) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not read the Chat Completions response",
+                "upstream_error",
+            );
+        }
+    };
+    let chat_response: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider returned an invalid Chat Completions response",
+                "upstream_error",
+            );
+        }
+    };
+    let legacy_response = match chat_completion_to_legacy(&chat_response) {
+        Ok(value) => value,
+        Err(message) => return error(StatusCode::BAD_GATEWAY, message, "upstream_error"),
+    };
+    let body = match serde_json::to_vec(&legacy_response) {
+        Ok(body) => body,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not encode the Text Completions response",
+                "upstream_error",
+            );
+        }
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
 }
 
 async fn anthropic_messages(
@@ -3812,6 +3891,22 @@ mod tests {
         reject_all: bool,
     }
 
+    async fn mock_completion_chat(
+        State(requests): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        requests.lock().unwrap().push(body.clone());
+        Json(json!({
+            "id":"chatcmpl-legacy-test",
+            "object":"chat.completion",
+            "created":42,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"legacy adapter ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}
+        }))
+        .into_response()
+    }
+
     async fn mock_account_chat(
         State(mock): State<AccountMockState>,
         headers: HeaderMap,
@@ -5412,6 +5507,107 @@ mod tests {
 
         upstream.abort();
         let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn legacy_completions_use_chat_routing_and_managed_key_policies() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_requests = Arc::new(Mutex::new(Vec::new()));
+        let captured_requests = upstream_requests.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_completion_chat))
+                    .with_state(captured_requests),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client_secret = "legacy-completion-client-key";
+        let mut config = combo_config(&format!("http://{upstream_address}/v1"), Vec::new());
+        config.require_api_key = true;
+        config.client_api_keys.push(ClientApiKey {
+            id: "legacy-completion-client".to_owned(),
+            name: "Legacy completion client".to_owned(),
+            prefix: "drk_legacy".to_owned(),
+            key_hash: hash_client_api_key(client_secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: vec!["primary".to_owned()],
+            requests_per_minute: Some(1),
+        });
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let unauthorized_response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/completions",
+                &json!({"model":"primary","prompt":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_response.status(), StatusCode::UNAUTHORIZED);
+
+        let disallowed_model = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/completions",
+                &json!({"model":"backup","prompt":"hello"}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(disallowed_model.status(), StatusCode::FORBIDDEN);
+        assert!(upstream_requests.lock().unwrap().is_empty());
+
+        let completed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/completions",
+                &json!({
+                    "model":"primary",
+                    "prompt":"Explain ownership",
+                    "max_tokens":32,
+                    "temperature":0.3,
+                    "stop":"END"
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), StatusCode::OK);
+        let body = response_json(completed).await;
+        assert_eq!(body["object"], "text_completion");
+        assert_eq!(body["model"], "primary");
+        assert_eq!(body["choices"][0]["text"], "legacy adapter ok");
+        assert_eq!(body["usage"]["total_tokens"], 7);
+
+        {
+            let captured = upstream_requests.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0]["model"], "first-upstream");
+            assert_eq!(captured[0]["messages"][0]["content"], "Explain ownership");
+            assert_eq!(captured[0]["max_tokens"], 32);
+            assert_eq!(captured[0]["temperature"], 0.3);
+            assert_eq!(captured[0]["stop"], "END");
+        }
+
+        let limited = app(state)
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/completions",
+                &json!({"model":"primary","prompt":"second call"}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(upstream_requests.lock().unwrap().len(), 1);
+        upstream.abort();
     }
 
     #[tokio::test]

@@ -142,15 +142,24 @@ export D_ROUTER_API_KEY='ganti-dengan-kunci-lokal-yang-kuat'
 ./run.sh
 ```
 
-Atau, buka **API Keys** di dashboard dan buat key terpisah untuk setiap aplikasi/client. Pembuatan key menyalakan kewajiban key untuk endpoint `/v1`; key dapat dinonaktifkan atau dicabut tanpa memengaruhi client lain. Saat membuat key atau memilih **Access**, masukkan satu alias model publik per baris untuk membatasi akses ke nama-nama persis tersebut. Daftar kosong berarti semua model; wildcard tidak ditafsirkan. `GET /v1/models` hanya menampilkan alias yang diizinkan, sementara request chat, Anthropic Messages, atau embeddings dengan alias di luar daftar ditolak HTTP 403 sebelum mencapai provider. Key terkelola juga dapat diberi batas opsional **inference requests per minute**: batas ini memakai sliding window 60 detik, berlaku untuk chat, Messages, dan embeddings (bukan `GET /v1/models`), lalu mengembalikan HTTP 429 dengan `Retry-After` tanpa memanggil provider. Penghitung hanya berada di memori proses dan direset saat D-router restart; ini bukan batas global/distributed. Key bersama `D_ROUTER_API_KEY` tetap tidak dibatasi. Nilai lengkap key terkelola hanya muncul pada respons pembuatan dan tidak dapat dibaca ulang; konfigurasi lokal menyimpan hash SHA-256. Mematikan kewajiban key akan membuka akses `/v1` tanpa autentikasi bila `D_ROUTER_API_KEY` tidak disetel.
+Atau, buka **API Keys** di dashboard dan buat key terpisah untuk setiap aplikasi/client. Pembuatan key menyalakan kewajiban key untuk endpoint `/v1`; key dapat dinonaktifkan atau dicabut tanpa memengaruhi client lain. Saat membuat key atau memilih **Access**, masukkan satu alias model publik per baris untuk membatasi akses ke nama-nama persis tersebut. Daftar kosong berarti semua model; wildcard tidak ditafsirkan. `GET /v1/models` hanya menampilkan alias yang diizinkan, sementara request chat, legacy completions, Anthropic Messages, atau embeddings dengan alias di luar daftar ditolak HTTP 403 sebelum mencapai provider. Key terkelola juga dapat diberi batas opsional **inference requests per minute**: batas ini memakai sliding window 60 detik, berlaku untuk chat, legacy completions, Messages, dan embeddings (bukan `GET /v1/models`), lalu mengembalikan HTTP 429 dengan `Retry-After` tanpa memanggil provider. Penghitung hanya berada di memori proses dan direset saat D-router restart; ini bukan batas global/distributed. Key bersama `D_ROUTER_API_KEY` tetap tidak dibatasi. Nilai lengkap key terkelola hanya muncul pada respons pembuatan dan tidak dapat dibaca ulang; konfigurasi lokal menyimpan hash SHA-256. Mematikan kewajiban key akan membuka akses `/v1` tanpa autentikasi bila `D_ROUTER_API_KEY` tidak disetel.
 
-Contoh request:
+Contoh request Chat Completions:
 
 ```bash
 curl http://127.0.0.1:20128/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer ganti-dengan-kunci-lokal-yang-kuat' \
   -d '{"model":"workhorse","messages":[{"role":"user","content":"Jelaskan Rust ownership dalam satu paragraf."}]}'
+```
+
+Endpoint legacy Text Completions juga tersedia untuk client yang masih mengirim `prompt`:
+
+```bash
+curl http://127.0.0.1:20128/v1/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer ganti-dengan-kunci-lokal-yang-kuat' \
+  -d '{"model":"workhorse","prompt":"Jelaskan Rust ownership dalam satu paragraf.","max_tokens":200}'
 ```
 
 Endpoint yang tersedia:
@@ -162,6 +171,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `GET /healthz` | Health check tanpa autentikasi |
 | `GET /v1/models` | Alias provider dan combo yang punya target aktif; memakai API key bila dikonfigurasi |
 | `POST /v1/chat/completions` | Chat Completions; streaming diteruskan ke provider OpenAI-compatible atau diterjemahkan dari Anthropic |
+| `POST /v1/completions` | Legacy Text Completions non-streaming; menerima satu prompt string (atau array berisi satu string) dan `max_tokens`, `temperature`, `top_p`, `stop`. Banyak prompt/pilihan, streaming, `echo`, `logprobs`, `suffix`, serta parameter legacy yang tidak dipetakan ditolak, bukan diabaikan |
 | `POST /v1/embeddings` | Embeddings OpenAI-compatible; memakai alias model, akun/fallback, dan usage logging. Meneruskan `input`, `dimensions`, serta `encoding_format` (`float` atau `base64`); tidak mendukung streaming atau provider Anthropic |
 | `POST /v1/messages` | Anthropic Messages, termasuk streaming ke provider Anthropic atau diterjemahkan dari OpenAI-compatible |
 | `GET /api/logs` | 200 request terbaru beserta semua percobaan upstream per request, berurutan; hanya metadata, admin token diperlukan |
@@ -234,7 +244,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 > Catatan penyimpanan: konfigurasi saat ini memakai JSON lokal berpermission `0600` di Unix, bukan enkripsi-at-rest. Lindungi akun OS dan backup file konfigurasi dengan semestinya.
 
 ## Fitur v0.1
-- OpenAI Chat Completions, embeddings OpenAI-compatible, dan daftar model alias.
+- OpenAI Chat Completions, legacy Text Completions non-streaming untuk satu prompt, embeddings OpenAI-compatible, dan daftar model alias.
 - Adaptasi request/response dasar antara OpenAI Chat dan Anthropic Messages, termasuk tool calls non-streaming.
 - Provider custom dengan API key, generic OAuth 2.0 Authorization Code + PKCE, atau refresh-token.
 - Fallback Subscription → Cheap → Free, prioritas, dan round-robin di antara lane yang setara; akun per provider dapat dipilih round-robin atau prioritas, masing-masing dengan cooldown dan fallback; combo bernama mendukung sequential fallback (default) atau round-robin start atas target provider/model eksplisit.
