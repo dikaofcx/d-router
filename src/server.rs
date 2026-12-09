@@ -12,7 +12,7 @@ use crate::{
     },
     quota::retry_after_delay,
     store::{ApiRequestAccess, AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
-    streaming::{StreamMode, relay, track_usage},
+    streaming::{StreamMode, relay, relay_legacy, track_usage},
     tool_compaction::compact_tool_results,
     translate::{
         anthropic_to_openai, anthropic_to_openai_response, chat_completion_to_legacy,
@@ -1849,8 +1849,40 @@ async fn completions(
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
     }
+    let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if streaming {
+        body["stream_options"] = json!({"include_usage":true});
+    }
     let response = execute_chat(state, body, false).await;
-    legacy_completion_response(response).await
+    if streaming {
+        legacy_completion_stream(response, requested_model)
+    } else {
+        legacy_completion_response(response).await
+    }
+}
+
+fn legacy_completion_stream(response: Response, model: String) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    parts
+        .headers
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    parts
+        .headers
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let stream = relay_legacy(
+        body.into_data_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other)),
+        model,
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 
 async fn legacy_completion_response(response: Response) -> Response {
@@ -3896,6 +3928,15 @@ mod tests {
         Json(body): Json<Value>,
     ) -> Response {
         requests.lock().unwrap().push(body.clone());
+        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+            return mock_sse_response(
+                "data: {\"id\":\"chatcmpl-stream-test\",\"created\":42,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"legacy streaming ok\"},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n\
+                 data: [DONE]\n\n",
+            );
+        }
         Json(json!({
             "id":"chatcmpl-legacy-test",
             "object":"chat.completion",
@@ -4968,12 +5009,62 @@ mod tests {
             assert!(body.contains(expected));
         }
 
+        for (model, expected_text, expected_input, expected_output) in [
+            ("openai-stream", "openai-message-canary", 11, 7),
+            ("anthropic-stream", "anthropic-message-canary", 13, 9),
+        ] {
+            let response = app(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/v1/completions",
+                    &json!({
+                        "model":model,
+                        "prompt":"private-legacy-prompt-canary",
+                        "stream":true
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/event-stream")
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 32_768)
+                .await
+                .unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(body.matches("data: [DONE]").count(), 1);
+            let chunks: Vec<Value> = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            assert!(chunks.iter().any(|chunk| {
+                chunk["object"] == "text_completion.chunk" && chunk["model"] == model
+            }));
+            assert!(chunks.iter().any(|chunk| {
+                chunk["choices"][0]["text"] == expected_text
+                    && chunk["choices"][0]["finish_reason"].is_null()
+            }));
+            assert!(chunks.iter().any(|chunk| {
+                chunk["usage"]["prompt_tokens"] == expected_input
+                    && chunk["usage"]["completion_tokens"] == expected_output
+            }));
+        }
+
         let analytics = state.analytics("all").await.unwrap();
-        assert_eq!(analytics["summary"]["requests"], 2);
-        assert_eq!(analytics["summary"]["input_tokens"], 24);
-        assert_eq!(analytics["summary"]["output_tokens"], 16);
+        assert_eq!(analytics["summary"]["requests"], 4);
+        assert_eq!(analytics["summary"]["input_tokens"], 48);
+        assert_eq!(analytics["summary"]["output_tokens"], 32);
         let recent = state.recent_events().await;
-        assert_eq!(recent.len(), 2);
+        assert_eq!(recent.len(), 4);
         assert!(recent.iter().any(|event| {
             event.model == "openai-stream" && event.input_tokens == 11 && event.output_tokens == 7
         }));
@@ -5537,7 +5628,7 @@ mod tests {
             enabled: true,
             created_at: now_iso(),
             allowed_models: vec!["primary".to_owned()],
-            requests_per_minute: Some(1),
+            requests_per_minute: Some(2),
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -5595,6 +5686,58 @@ mod tests {
             assert_eq!(captured[0]["stop"], "END");
         }
 
+        let streamed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/completions",
+                &json!({"model":"primary","prompt":"stream this","stream":true}),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(streamed.status(), StatusCode::OK);
+        assert!(
+            streamed
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        let bytes = axum::body::to_bytes(streamed.into_body(), 32_768)
+            .await
+            .unwrap();
+        let streamed_body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(streamed_body.matches("data: [DONE]").count(), 1);
+        let streamed_chunks: Vec<Value> = streamed_body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(streamed_chunks.iter().any(|chunk| {
+            chunk["object"] == "text_completion.chunk" && chunk["model"] == "primary"
+        }));
+        assert!(streamed_chunks.iter().any(|chunk| {
+            chunk["choices"][0]["text"] == "legacy streaming ok"
+                && chunk["choices"][0]["finish_reason"].is_null()
+        }));
+        assert!(
+            streamed_chunks
+                .iter()
+                .any(|chunk| { chunk["choices"][0]["finish_reason"] == "stop" })
+        );
+        assert!(streamed_chunks.iter().any(|chunk| {
+            chunk["usage"]["prompt_tokens"] == 3 && chunk["usage"]["completion_tokens"] == 4
+        }));
+        {
+            let captured = upstream_requests.lock().unwrap();
+            assert_eq!(captured.len(), 2);
+            assert_eq!(captured[1]["stream"], true);
+            assert_eq!(captured[1]["stream_options"]["include_usage"], true);
+        }
+
         let limited = app(state)
             .oneshot(bearer_json_request(
                 "POST",
@@ -5606,7 +5749,7 @@ mod tests {
             .unwrap();
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(limited.headers().contains_key(header::RETRY_AFTER));
-        assert_eq!(upstream_requests.lock().unwrap().len(), 1);
+        assert_eq!(upstream_requests.lock().unwrap().len(), 2);
         upstream.abort();
     }
 

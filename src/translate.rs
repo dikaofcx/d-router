@@ -107,13 +107,15 @@ pub fn legacy_completion_to_chat(input: &Value) -> Result<Value, String> {
         None => return Err("A prompt is required".to_owned()),
     };
 
-    if let Some(stream) = input.get("stream") {
-        match stream.as_bool() {
-            Some(false) => {}
-            Some(true) => return Err("Streaming is not supported on /v1/completions".to_owned()),
-            None => return Err("stream must be a boolean".to_owned()),
-        }
-    }
+    let stream = input
+        .get("stream")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| "stream must be a boolean".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(false);
     for field in ["n", "best_of"] {
         if input
             .get(field)
@@ -165,7 +167,7 @@ pub fn legacy_completion_to_chat(input: &Value) -> Result<Value, String> {
     let mut output = json!({
         "model": input.get("model").cloned().unwrap_or(Value::Null),
         "messages": [{"role":"user", "content":prompt}],
-        "stream": false
+        "stream": stream
     });
     for field in ["max_tokens", "temperature", "top_p", "stop"] {
         if let Some(value) = input.get(field) {
@@ -482,10 +484,20 @@ mod tests {
     }
 
     #[test]
+    fn legacy_completion_requests_preserve_streaming_mode() {
+        let converted = legacy_completion_to_chat(&json!({
+            "model":"alias",
+            "prompt":"stream this",
+            "stream":true
+        }))
+        .unwrap();
+        assert_eq!(converted["stream"], true);
+    }
+
+    #[test]
     fn legacy_completion_requests_reject_semantics_the_adapter_cannot_preserve() {
         for body in [
             json!({"model":"m","prompt":["one","two"]}),
-            json!({"model":"m","prompt":"x","stream":true}),
             json!({"model":"m","prompt":"x","n":2}),
             json!({"model":"m","prompt":"x","echo":true}),
             json!({"model":"m","prompt":"x","seed":42}),

@@ -11,6 +11,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub enum StreamMode {
     AnthropicToOpenAi { model: String, include_usage: bool },
+    OpenAiToLegacy { model: String },
     OpenAiToAnthropic { model: String },
     AnthropicPassthrough { model: String },
 }
@@ -40,6 +41,41 @@ where
                 Some(Err(error)) => {
                     state.ended = true;
                     return Some((Err(io::Error::other(error)), state));
+                }
+                None => {
+                    state.translator.finish();
+                    state.ended = true;
+                }
+            }
+        }
+    })
+}
+
+pub fn relay_legacy<S>(
+    upstream: S,
+    model: String,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
+    let state = RelayState {
+        upstream: Box::pin(upstream),
+        translator: SseTranslator::new(StreamMode::OpenAiToLegacy { model }),
+        ended: false,
+    };
+    stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(output) = state.translator.outputs.pop_front() {
+                return Some((Ok(Bytes::from(output)), state));
+            }
+            if state.ended {
+                return None;
+            }
+            match state.upstream.next().await {
+                Some(Ok(chunk)) => state.translator.push(&chunk),
+                Some(Err(error)) => {
+                    state.ended = true;
+                    return Some((Err(error), state));
                 }
                 None => {
                     state.translator.finish();
@@ -220,6 +256,7 @@ struct SseTranslator {
 
 enum Translator {
     AnthropicToOpenAi(AnthropicToOpenAi),
+    OpenAiToLegacy(OpenAiToLegacy),
     OpenAiToAnthropic(OpenAiToAnthropic),
     AnthropicPassthrough { model: String },
 }
@@ -231,6 +268,9 @@ impl SseTranslator {
                 model,
                 include_usage,
             } => Translator::AnthropicToOpenAi(AnthropicToOpenAi::new(model, include_usage)),
+            StreamMode::OpenAiToLegacy { model } => {
+                Translator::OpenAiToLegacy(OpenAiToLegacy::new(model))
+            }
             StreamMode::OpenAiToAnthropic { model } => {
                 Translator::OpenAiToAnthropic(OpenAiToAnthropic::new(model))
             }
@@ -261,6 +301,7 @@ impl SseTranslator {
         }
         let output = match &mut self.mode {
             Translator::AnthropicToOpenAi(translator) => translator.finish(),
+            Translator::OpenAiToLegacy(translator) => translator.finish(),
             Translator::OpenAiToAnthropic(translator) => translator.finish(),
             Translator::AnthropicPassthrough { .. } => Vec::new(),
         };
@@ -274,6 +315,7 @@ impl SseTranslator {
         };
         let output = match &mut self.mode {
             Translator::AnthropicToOpenAi(translator) => translator.process(&frame),
+            Translator::OpenAiToLegacy(translator) => translator.process(&frame),
             Translator::OpenAiToAnthropic(translator) => translator.process(&frame),
             Translator::AnthropicPassthrough { model } => {
                 if frame.data.trim() == "[DONE]" {
@@ -595,6 +637,161 @@ struct ToolBlock {
     id: String,
     name: String,
     started: bool,
+}
+
+struct OpenAiToLegacy {
+    model: String,
+    id: String,
+    created: i64,
+    done_sent: bool,
+}
+
+impl OpenAiToLegacy {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            id: format!("cmpl-{}", uuid::Uuid::new_v4().simple()),
+            created: chrono::Utc::now().timestamp(),
+            done_sent: false,
+        }
+    }
+
+    fn update_envelope(&mut self, value: &Value) {
+        if let Some(id) = value.get("id").and_then(Value::as_str) {
+            let suffix = id.strip_prefix("chatcmpl-").unwrap_or(id);
+            self.id = format!("cmpl-{suffix}");
+        }
+        if let Some(created) = value.get("created").and_then(Value::as_i64) {
+            self.created = created;
+        }
+    }
+
+    fn chunk(&self, choices: Value, usage: Option<Value>) -> String {
+        let mut value = json!({
+            "id":self.id,
+            "object":"text_completion.chunk",
+            "created":self.created,
+            "model":self.model,
+            "choices":choices
+        });
+        if let Some(usage) = usage {
+            value["usage"] = usage;
+        }
+        format_openai(&value)
+    }
+
+    fn failure(&mut self, message: &str) -> Vec<String> {
+        self.done_sent = true;
+        vec![
+            format_openai(
+                &json!({"error":{"message":message,"type":"unsupported_response_error","code":"unsupported_response"}}),
+            ),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+    }
+
+    fn finish(&mut self) -> Vec<String> {
+        if self.done_sent {
+            return Vec::new();
+        }
+        self.done_sent = true;
+        vec!["data: [DONE]\n\n".to_owned()]
+    }
+
+    fn process(&mut self, frame: &SseFrame) -> Vec<String> {
+        if self.done_sent {
+            return Vec::new();
+        }
+        if frame.data.trim() == "[DONE]" {
+            return self.finish();
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
+            return self.failure("Provider returned malformed streaming JSON");
+        };
+        self.update_envelope(&value);
+        if let Some(error) = value.get("error") {
+            self.done_sent = true;
+            return vec![
+                format_openai(&json!({"error":error})),
+                "data: [DONE]\n\n".to_owned(),
+            ];
+        }
+        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+            return self.failure("Provider returned a malformed Chat Completions stream chunk");
+        };
+        if choices.is_empty() {
+            let Some(usage) = value.get("usage") else {
+                return Vec::new();
+            };
+            let input_tokens = usage
+                .get("prompt_tokens")
+                .or_else(|| usage.get("input_tokens"))
+                .and_then(Value::as_u64);
+            let output_tokens = usage
+                .get("completion_tokens")
+                .or_else(|| usage.get("output_tokens"))
+                .and_then(Value::as_u64);
+            if let (Some(input_tokens), Some(output_tokens)) = (input_tokens, output_tokens) {
+                let usage = json!({
+                    "prompt_tokens":input_tokens,
+                    "completion_tokens":output_tokens,
+                    "total_tokens":usage.get("total_tokens").and_then(Value::as_u64)
+                        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens))
+                });
+                return vec![self.chunk(json!([]), Some(usage))];
+            }
+            return Vec::new();
+        }
+        if choices.len() != 1 {
+            return self.failure("Only one choice can be represented by legacy Text Completions");
+        }
+        let choice = &choices[0];
+        let delta = choice.get("delta").unwrap_or(&Value::Null);
+        if delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+            || delta
+                .get("function_call")
+                .is_some_and(|call| !call.is_null())
+        {
+            return self.failure("Tool-call responses cannot be represented as text completions");
+        }
+        let text = match delta.get("content") {
+            Some(Value::String(text)) => text.as_str(),
+            Some(Value::Null) | None => "",
+            Some(_) => {
+                return self.failure("Provider returned non-text content in a text completion");
+            }
+        };
+        let finish_reason = match choice.get("finish_reason") {
+            Some(Value::String(reason))
+                if matches!(reason.as_str(), "stop" | "length" | "content_filter") =>
+            {
+                Some(reason.as_str())
+            }
+            Some(Value::String(_)) => {
+                return self.failure(
+                    "Provider returned an unsupported finish reason for text completions",
+                );
+            }
+            Some(Value::Null) | None => None,
+            Some(_) => return self.failure("Provider returned a malformed finish reason"),
+        };
+        if text.is_empty() && finish_reason.is_none() {
+            return Vec::new();
+        }
+        let index = choice.get("index").cloned().unwrap_or(json!(0));
+        vec![self.chunk(
+            json!([{
+                "index":index,
+                "text":text,
+                "logprobs":Value::Null,
+                "finish_reason":finish_reason
+            }]),
+            None,
+        )]
+    }
 }
 
 struct OpenAiToAnthropic {
@@ -1080,5 +1277,49 @@ mod tests {
                 output_tokens_reported: false,
             }
         );
+    }
+
+    #[test]
+    fn openai_stream_becomes_legacy_text_chunks_and_usage() {
+        let mut translator = SseTranslator::new(StreamMode::OpenAiToLegacy {
+            model: "public-model".to_owned(),
+        });
+        let input = concat!(
+            "data: {\"id\":\"chatcmpl-42\",\"created\":123,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\r\n\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"café\"},\"finish_reason\":null}]}\r\n\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}\r\n\r\n"
+        );
+        let chunks = input.as_bytes().chunks(7).collect::<Vec<_>>();
+        let output = drain(&mut translator, &chunks);
+        assert_eq!(output.matches("data: [DONE]").count(), 1);
+        let chunks = output
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(chunks[0]["object"], "text_completion.chunk");
+        assert_eq!(chunks[0]["id"], "cmpl-42");
+        assert_eq!(chunks[0]["created"], 123);
+        assert_eq!(chunks[0]["model"], "public-model");
+        assert_eq!(chunks[0]["choices"][0]["text"], "café");
+        assert_eq!(chunks[0]["choices"][0]["finish_reason"], Value::Null);
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(chunks[2]["choices"], json!([]));
+        assert_eq!(chunks[2]["usage"]["total_tokens"], 8);
+    }
+
+    #[test]
+    fn legacy_stream_reports_tool_calls_without_presenting_them_as_text() {
+        let mut translator = SseTranslator::new(StreamMode::OpenAiToLegacy {
+            model: "public-model".to_owned(),
+        });
+        let input = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call-1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"secret-args\"}}]},\"finish_reason\":null}]}\n\n";
+        let output = drain(&mut translator, &[input]);
+        assert!(output.contains("unsupported_response_error"));
+        assert!(output.contains("Tool-call responses cannot be represented"));
+        assert!(!output.contains("secret-args"));
+        assert_eq!(output.matches("data: [DONE]").count(), 1);
     }
 }
