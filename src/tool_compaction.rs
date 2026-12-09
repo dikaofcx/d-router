@@ -1,8 +1,10 @@
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const MIN_TOOL_RESULT_BYTES_FOR_COMPACTION: usize = 1024;
 const MAX_GREP_MATCHES_PER_FILE: usize = 10;
+const MAX_FIND_FILES_PER_DIRECTORY: usize = 10;
+const MAX_FIND_DIRECTORIES: usize = 20;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -18,6 +20,7 @@ enum CommandAwareFilter {
     GitLog,
     GitDiff,
     Grep,
+    Find,
 }
 
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
@@ -53,12 +56,13 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 CommandAwareFilter::GitLog => compact_git_log_message_indentation(&compacted),
                 CommandAwareFilter::GitDiff => compact_git_diff_context(&compacted),
                 CommandAwareFilter::Grep => compact_grep_output(&compacted),
+                CommandAwareFilter::Find => compact_find_output(&compacted),
             };
             if let Some(filtered) = filtered {
                 compacted = filtered;
             } else if matches!(
                 filter,
-                CommandAwareFilter::GitDiff | CommandAwareFilter::Grep
+                CommandAwareFilter::GitDiff | CommandAwareFilter::Grep | CommandAwareFilter::Find
             ) {
                 preserve_raw = true;
             }
@@ -166,6 +170,9 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
             }
         }
         return (line_numbers && filenames).then_some(CommandAwareFilter::Grep);
+    }
+    if program == "find" {
+        return Some(CommandAwareFilter::Find);
     }
     match (Some(program), parts.next()) {
         (Some("cargo"), Some("test")) if is_plain_cargo_test_command(command) => {
@@ -661,6 +668,89 @@ fn compact_grep_output(text: &str) -> Option<String> {
     (output.len() < text.len()).then_some(output)
 }
 
+fn compact_find_output(text: &str) -> Option<String> {
+    struct Directory {
+        file_count: usize,
+        shown_files: Vec<String>,
+    }
+
+    if !text.ends_with('\n') {
+        return None;
+    }
+
+    let mut directories: BTreeMap<String, Directory> = BTreeMap::new();
+    let mut file_count = 0usize;
+    let mut newline = None;
+    for raw_line in text.split_inclusive('\n') {
+        let (path, line_ending) = if let Some(path) = raw_line.strip_suffix("\r\n") {
+            (path, "\r\n")
+        } else if let Some(path) = raw_line.strip_suffix('\n') {
+            (path, "\n")
+        } else {
+            (raw_line, "")
+        };
+        if !line_ending.is_empty() {
+            if newline.is_some_and(|observed| observed != line_ending) {
+                return None;
+            }
+            newline = Some(line_ending);
+        }
+        if path.is_empty() || path.starts_with("find:") || path.chars().any(char::is_control) {
+            return None;
+        }
+
+        let (directory, basename) = match path.rfind(['/', '\\']) {
+            Some(0) => ("/", &path[1..]),
+            Some(separator) => (&path[..separator], &path[separator + 1..]),
+            None => (".", path),
+        };
+        if basename.is_empty() {
+            return None;
+        }
+
+        let group = directories
+            .entry(directory.to_owned())
+            .or_insert_with(|| Directory {
+                file_count: 0,
+                shown_files: Vec::new(),
+            });
+        group.file_count += 1;
+        if group.shown_files.len() < MAX_FIND_FILES_PER_DIRECTORY {
+            group.shown_files.push(basename.to_owned());
+        }
+        file_count += 1;
+    }
+
+    if directories.is_empty() {
+        return None;
+    }
+
+    let newline = newline.unwrap_or("\n");
+    let mut output = format!(
+        "{file_count} files in {} dirs:{newline}{newline}",
+        directories.len()
+    );
+    for (directory, group) in directories.iter().take(MAX_FIND_DIRECTORIES) {
+        let directory = directory.replace('\\', "/");
+        output.push_str(&format!("{directory}/  ({}){newline}", group.file_count));
+        for basename in &group.shown_files {
+            output.push_str(&format!("  {basename}{newline}"));
+        }
+        let omitted = group.file_count - group.shown_files.len();
+        if omitted > 0 {
+            output.push_str(&format!("  +{omitted}{newline}"));
+        }
+    }
+    if directories.len() > MAX_FIND_DIRECTORIES {
+        output.push_str(&format!(
+            "{newline}+{} more dirs{newline}",
+            directories.len() - MAX_FIND_DIRECTORIES
+        ));
+    }
+
+    (output.len() < text.len()).then_some(output)
+}
+
 fn collapse_repeated_blank_lines(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut previous_blank_line = false;
@@ -1037,6 +1127,108 @@ mod tests {
         let stats = compact_tool_results(&mut body, true);
         assert_eq!(body["messages"][1]["content"], unterminated_output);
         assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn find_groups_paths_and_caps_files_per_directory_and_total_directories() {
+        assert!(matches!(
+            classify_command("find . -type f"),
+            Some(CommandAwareFilter::Find)
+        ));
+        assert!(classify_command("find . -type f | head").is_none());
+
+        let mut output = String::new();
+        for index in 0..12 {
+            output.push_str(&format!(
+                "src/results/{}-{index:02}.rs\n",
+                "long-name".repeat(8)
+            ));
+        }
+        output.push_str(&format!("src/other/{}.rs\n", "helper".repeat(14)));
+        for directory in 0..21 {
+            output.push_str(&format!(
+                "tree/dir_{directory:02}/{}.rs\n",
+                "long-name".repeat(8)
+            ));
+        }
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+        let mut body = git_request("find . -type f", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("34 files in 23 dirs:\n\n"));
+        assert!(compacted.contains("src/results/  (12)\n"));
+        assert!(compacted.contains("  +2\n"));
+        assert!(compacted.contains(&format!("{}-09.rs", "long-name".repeat(8))));
+        assert!(!compacted.contains(&format!("{}-10.rs", "long-name".repeat(8))));
+        assert!(compacted.contains("tree/dir_17/  (1)\n"));
+        assert!(!compacted.contains("tree/dir_18/  (1)\n"));
+        assert!(compacted.ends_with("\n+3 more dirs\n"));
+        assert_eq!(compacted.matches("  (").count(), MAX_FIND_DIRECTORIES);
+        assert!(compacted.len() < output.len());
+        assert_eq!(stats.compacted_results, 1);
+
+        let mut body = git_request("find . -type f", output.clone());
+        let stats = compact_tool_results(&mut body, false);
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn find_supports_windows_paths_and_consistent_crlf() {
+        let output = (0..16)
+            .map(|index| format!("C:\\work\\src\\{}-{index:02}.rs\r\n", "long-name".repeat(8)))
+            .collect::<String>();
+        let mut body = git_request("find C:\\work\\src -type f", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("16 files in 1 dirs:\r\n\r\n"));
+        assert!(compacted.contains("C:/work/src/  (16)\r\n"));
+        assert!(compacted.contains("  +6\r\n"));
+        assert!(compacted.len() < output.len());
+        assert_eq!(stats.compacted_results, 1);
+    }
+
+    #[test]
+    fn find_error_malformed_or_incomplete_output_remains_exactly_raw() {
+        let output = format!(
+            "{}find: 'locked': Permission denied\n\n\n",
+            (0..24)
+                .map(|index| format!("src/dir/file-{}-{index:02}.rs\n", "long-name".repeat(8)))
+                .collect::<String>()
+        );
+        let mut body = git_request("find . -type f", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+
+        let incomplete = "src/dir/file.rs\n".repeat(100).trim_end().to_owned();
+        let mut body = git_request("find . -type f", incomplete.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], incomplete);
+        assert_eq!(stats.compacted_results, 0);
+
+        let mixed_endings = format!("{}src/dir/last.rs\r\n", "src/dir/file.rs\n".repeat(80));
+        let mut body = git_request("find . -type f", mixed_endings.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], mixed_endings);
+        assert_eq!(stats.compacted_results, 0);
+
+        let malformed_outputs = [
+            format!("{}src/dir/file\tname.rs\n", "src/dir/file.rs\n".repeat(80)),
+            format!("{}\n", "src/dir/file.rs\n".repeat(80)),
+        ];
+        for malformed in malformed_outputs {
+            let mut body = git_request("find . -type f", malformed.clone());
+            let stats = compact_tool_results(&mut body, true);
+            assert_eq!(body["messages"][1]["content"], malformed);
+            assert_eq!(stats.compacted_results, 0);
+        }
     }
 
     #[test]
