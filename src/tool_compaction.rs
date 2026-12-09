@@ -77,8 +77,12 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
             continue;
         }
 
-        let mut compacted = content.to_owned();
         let explicit_filter = call_id.and_then(|id| command_filters.get(id)).copied();
+        let mut compacted = if explicit_filter.is_some() {
+            normalize_terminal_output(content).unwrap_or_else(|| content.to_owned())
+        } else {
+            content.to_owned()
+        };
         let has_call_metadata = call_id.is_some_and(|id| tool_call_ids.contains(id));
         let detected_filter = command_aware
             .then(|| auto_detect_output_filter(content))
@@ -1049,6 +1053,79 @@ fn strip_ansi_csi_sequences(text: &str) -> String {
         index += character.len_utf8();
     }
     output
+}
+
+fn strip_ansi_osc_sequences(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b']') {
+            let mut end = index + 2;
+            let next_index = loop {
+                if end >= bytes.len() {
+                    break None;
+                }
+                if bytes[end] == 0x07 {
+                    break Some(end + 1);
+                }
+                if bytes[end] == 0x1b && bytes.get(end + 1) == Some(&b'\\') {
+                    break Some(end + 2);
+                }
+                end += 1;
+            };
+            if let Some(next_index) = next_index {
+                index = next_index;
+                continue;
+            }
+        }
+        let character = text[index..]
+            .chars()
+            .next()
+            .expect("index is always a UTF-8 boundary");
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+fn terminal_line_parts(line: &str) -> (&str, &str) {
+    if let Some(content) = line.strip_suffix("\r\n") {
+        (content, "\r\n")
+    } else if let Some(content) = line.strip_suffix('\n') {
+        (content, "\n")
+    } else if let Some(content) = line.strip_suffix('\r') {
+        (content, "")
+    } else {
+        (line, "")
+    }
+}
+
+fn normalize_terminal_output(text: &str) -> Option<String> {
+    if text.len() > MAX_AUTO_DETECT_OUTPUT_BYTES {
+        return None;
+    }
+    let without_csi = strip_ansi_csi_sequences(text);
+    let without_ansi = strip_ansi_osc_sequences(&without_csi);
+    let has_ansi = without_ansi.len() < text.len();
+    let has_progress_redraw = without_ansi.split_inclusive('\n').any(|raw_line| {
+        let (line, _) = terminal_line_parts(raw_line);
+        line.rsplit_once('\r')
+            .is_some_and(|(_, latest)| !latest.is_empty())
+    });
+    if !has_ansi && !has_progress_redraw {
+        return None;
+    }
+    let mut normalized = String::with_capacity(without_ansi.len());
+    for raw_line in without_ansi.split_inclusive('\n') {
+        let (mut line, ending) = terminal_line_parts(raw_line);
+        if let Some((_, latest)) = line.rsplit_once('\r') {
+            line = latest;
+        }
+        normalized.push_str(line.trim_end());
+        normalized.push_str(ending);
+    }
+    (normalized.len() < text.len()).then_some(normalized)
 }
 
 fn compact_git_status_hints(text: &str) -> Option<String> {
@@ -3332,5 +3409,49 @@ mod tests {
         );
         assert_eq!(stats.compacted_results, 1);
         assert_eq!(stats.input_bytes - stats.output_bytes, 1);
+    }
+
+    #[test]
+    fn terminal_normalizer_removes_complete_ansi_and_keeps_last_redraw() {
+        let text =
+            "\x1b]0;terminal title\x07\x1b[32mold frame\x1b[0m\r\x1b[32mlatest frame\x1b[0m   \n";
+        assert_eq!(
+            normalize_terminal_output(text).as_deref(),
+            Some("latest frame\n")
+        );
+
+        let plain_crlf = format!("{}\r\n", "x".repeat(1024));
+        assert_eq!(normalize_terminal_output(&plain_crlf), None);
+        let plain_trailing_spaces = format!("{}  ", "x".repeat(1024));
+        assert_eq!(normalize_terminal_output(&plain_trailing_spaces), None);
+
+        let incomplete_csi = format!("{}\x1b[31", "x".repeat(1024));
+        assert_eq!(normalize_terminal_output(&incomplete_csi), None);
+        let incomplete_osc = format!("{}\x1b]unterminated", "x".repeat(1024));
+        assert_eq!(normalize_terminal_output(&incomplete_osc), None);
+        let oversized = "x".repeat(MAX_AUTO_DETECT_OUTPUT_BYTES + 1);
+        assert_eq!(normalize_terminal_output(&oversized), None);
+    }
+
+    #[test]
+    fn terminal_normalization_requires_explicit_command_metadata_and_skips_read_tools() {
+        let output = format!(
+            "\x1b]0;terminal title\x07{}",
+            "\x1b[32mold frame\x1b[0m\r\x1b[32mlatest frame\x1b[0m   \n".repeat(40)
+        );
+        let expected = "latest frame\n".repeat(40);
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+
+        let mut explicit_command = git_request("git status", output.clone());
+        let stats = compact_tool_results(&mut explicit_command, true);
+        assert_eq!(explicit_command["messages"][1]["content"], expected);
+        assert_eq!(stats.input_bytes, output.len());
+        assert_eq!(stats.output_bytes, expected.len());
+
+        let mut read_tool = git_request("git status", output.clone());
+        read_tool["messages"][0]["tool_calls"][0]["function"]["name"] = json!("read_file");
+        let stats = compact_tool_results(&mut read_tool, true);
+        assert_eq!(read_tool["messages"][1]["content"], output);
+        assert_eq!(stats, ToolCompactionStats::default());
     }
 }
