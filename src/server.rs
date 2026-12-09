@@ -2525,6 +2525,7 @@ async fn execute_embeddings_inner(
     let route_configured = route.configured;
     let route_had_candidates = !route.candidates.is_empty();
     let capability_excluded = route.capability_excluded;
+    let quota_retry_after_seconds = route.quota_retry_after_seconds;
     let mut retry_after_seconds = route.retry_after_seconds;
     let budget_limited = route.budget_limited;
     let budget_unknown = route.budget_unknown;
@@ -2565,6 +2566,9 @@ async fn execute_embeddings_inner(
                     "All enabled providers for this model have reached their monthly spending caps",
                     "provider_budget_exceeded",
                 );
+            }
+            if let Some(seconds) = quota_retry_after_seconds {
+                return quota_exhausted_error(seconds);
             }
             if let Some(seconds) = retry_after_seconds {
                 return cooldown_error(seconds);
@@ -3026,6 +3030,7 @@ async fn execute_chat_inner(
     let route_configured = route.configured;
     let route_had_candidates = !route.candidates.is_empty();
     let capability_excluded = route.capability_excluded;
+    let quota_retry_after_seconds = route.quota_retry_after_seconds;
     let budget_limited = route.budget_limited;
     let budget_unknown = route.budget_unknown;
     let mut candidates = Vec::new();
@@ -3063,6 +3068,9 @@ async fn execute_chat_inner(
                 "All enabled providers for this model have reached their monthly spending caps",
                 "provider_budget_exceeded",
             );
+        }
+        if !route_had_candidates && let Some(seconds) = quota_retry_after_seconds {
+            return quota_exhausted_error(seconds);
         }
         if let Some(seconds) = retry_after_seconds {
             return cooldown_error(seconds);
@@ -3641,6 +3649,19 @@ fn cooldown_error(retry_after_seconds: u64) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         format!("All providers for this model are cooling down; retry in {seconds} seconds"),
         "provider_cooldown",
+    );
+    set_retry_after(&mut response, seconds);
+    response
+}
+
+fn quota_exhausted_error(retry_after_seconds: u64) -> Response {
+    let seconds = retry_after_seconds.clamp(1, 300);
+    let mut response = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        format!(
+            "All eligible targets in this smart combo have exhausted fresh generic quota; retry in {seconds} seconds"
+        ),
+        "provider_quota_exhausted",
     );
     set_retry_after(&mut response, seconds);
     response
@@ -8395,6 +8416,99 @@ mod tests {
         );
         assert_eq!(*calls.lock().unwrap(), ["anthropic:backup-upstream"]);
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn smart_combo_skips_quota_exhausted_primary_before_upstream_attempt() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::OK)),
+            openai_delay: Duration::ZERO,
+            anthropic_delay: Duration::ZERO,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .route("/v1/messages", post(mock_combo_anthropic))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let state = AppState::test_with_config(
+            combo_config(
+                &format!("http://{address}/v1"),
+                vec![ModelCombo {
+                    id: "smart-quota-id".to_owned(),
+                    name: "smart-quota-combo".to_owned(),
+                    strategy: ComboStrategy::Smart,
+                    targets: combo_targets(),
+                }],
+            ),
+            std::path::PathBuf::new(),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("ratelimit-reset", "45".parse().unwrap());
+        state.observe_provider_quota("p-openai", &headers).await;
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"smart-quota-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["choices"][0]["message"]["content"],
+            "anthropic fallback"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["anthropic:backup-upstream"]);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn smart_combo_all_quota_exhausted_returns_bounded_retry_after() {
+        let state = AppState::test_with_config(
+            combo_config(
+                "http://127.0.0.1:1/v1",
+                vec![ModelCombo {
+                    id: "smart-quota-id".to_owned(),
+                    name: "smart-quota-combo".to_owned(),
+                    strategy: ComboStrategy::Smart,
+                    targets: combo_targets(),
+                }],
+            ),
+            std::path::PathBuf::new(),
+        );
+        for provider in ["p-openai", "p-anthropic"] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("ratelimit-remaining", "0".parse().unwrap());
+            headers.insert("ratelimit-reset", "60".parse().unwrap());
+            state.observe_provider_quota(provider, &headers).await;
+        }
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"smart-quota-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+        assert_eq!(
+            response_json(response).await["error"]["type"],
+            "provider_quota_exhausted"
+        );
     }
 
     #[tokio::test]

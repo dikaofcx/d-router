@@ -5,7 +5,7 @@ use crate::config::{
 use crate::oauth::PendingOAuth;
 use crate::quota::{QuotaStatus, QuotaStatusView, StoredQuotaStatus};
 use crate::streaming::TokenUsage;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -85,6 +85,7 @@ pub struct RouteCandidates {
     pub capability_excluded: usize,
     pub is_combo: bool,
     pub retry_after_seconds: Option<u64>,
+    pub quota_retry_after_seconds: Option<u64>,
     pub budget_limited: usize,
     pub budget_unknown: usize,
 }
@@ -964,6 +965,46 @@ impl AppState {
             });
         }
 
+        let mut quota_excluded = 0;
+        let mut quota_retry_after_seconds = None;
+        let smart_quotas = if combo_strategy == ComboStrategy::Smart {
+            self.0.quota_status.lock().await.clone()
+        } else {
+            HashMap::new()
+        };
+        let quota_now = Utc::now();
+        if combo_strategy == ComboStrategy::Smart {
+            let eligible_before_quota = all.len();
+            all.retain(|(provider, _)| {
+                let Some(status) = smart_quotas
+                    .get(&provider.id)
+                    .filter(|status| !status.is_stale_at(quota_now))
+                else {
+                    return true;
+                };
+                let Some(retry_after) = status.exhaustion_retry_after(quota_now) else {
+                    return true;
+                };
+                quota_excluded += 1;
+                let seconds = ceil_seconds(retry_after);
+                quota_retry_after_seconds = Some(
+                    quota_retry_after_seconds.map_or(seconds, |current: u64| current.min(seconds)),
+                );
+                false
+            });
+            if quota_excluded != eligible_before_quota {
+                quota_retry_after_seconds = None;
+            }
+        }
+
+        if quota_excluded > 0 {
+            tracing::debug!(
+                model,
+                excluded_targets = quota_excluded,
+                "smart combo targets skipped for exhausted generic provider quota"
+            );
+        }
+
         if combo_strategy == ComboStrategy::Smart && all.len() > 1 {
             let cutoff = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
             let metrics = {
@@ -978,6 +1019,13 @@ impl AppState {
                             compare_combo_route_metrics(
                                 metrics.get(&left.id),
                                 metrics.get(&right.id),
+                            )
+                        })
+                        .then_with(|| {
+                            compare_combo_quota_scores(
+                                smart_quotas.get(&left.id),
+                                smart_quotas.get(&right.id),
+                                quota_now,
                             )
                         })
                 }),
@@ -1066,11 +1114,20 @@ impl AppState {
             }
         }
         RouteCandidates {
-            retry_after_seconds: candidates.is_empty().then_some(earliest_retry).flatten(),
+            retry_after_seconds: candidates
+                .is_empty()
+                .then(|| {
+                    [earliest_retry, quota_retry_after_seconds]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                })
+                .flatten(),
             candidates,
             configured,
             capability_excluded,
             is_combo,
+            quota_retry_after_seconds,
             budget_limited,
             budget_unknown,
         }
@@ -1607,6 +1664,62 @@ fn compare_combo_route_metrics(
             _ => Ordering::Equal,
         }
     })
+}
+
+fn compare_combo_quota_scores(
+    left: Option<&QuotaStatus>,
+    right: Option<&QuotaStatus>,
+    now: DateTime<Utc>,
+) -> Ordering {
+    let left = combo_quota_score(left, now);
+    let right = combo_quota_score(right, now);
+    right
+        .has_remaining
+        .cmp(&left.has_remaining)
+        .then_with(
+            || match (left.remaining_fraction, right.remaining_fraction) {
+                (Some(left), Some(right)) => right.total_cmp(&left),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        )
+        .then_with(
+            || match (left.reset_after_seconds, right.reset_after_seconds) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        )
+}
+
+struct ComboQuotaScore {
+    has_remaining: bool,
+    remaining_fraction: Option<f64>,
+    reset_after_seconds: Option<i64>,
+}
+
+fn combo_quota_score(status: Option<&QuotaStatus>, now: DateTime<Utc>) -> ComboQuotaScore {
+    let Some(status) = status.filter(|status| !status.is_stale_at(now)) else {
+        return ComboQuotaScore {
+            has_remaining: false,
+            remaining_fraction: None,
+            reset_after_seconds: None,
+        };
+    };
+    let remaining = status.remaining.filter(|remaining| *remaining > 0);
+    let limit = status.limit.filter(|limit| *limit > 0);
+    ComboQuotaScore {
+        has_remaining: remaining.is_some(),
+        remaining_fraction: remaining
+            .zip(limit)
+            .map(|(remaining, limit)| remaining as f64 / limit as f64),
+        reset_after_seconds: status
+            .reset_at
+            .filter(|reset_at| *reset_at > now)
+            .map(|reset_at| reset_at.signed_duration_since(now).num_seconds()),
+    }
 }
 
 fn wilson_lower_bound(successes: u64, attempts: u64) -> f64 {
@@ -3278,6 +3391,200 @@ mod tests {
         assert_eq!(
             compare_combo_route_metrics(Some(&no_latency), Some(&known_latency)),
             Ordering::Equal
+        );
+    }
+
+    #[tokio::test]
+    async fn smart_combo_skips_fresh_exhausted_generic_provider_quota() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "smart-quota".to_owned(),
+            name: "smart-quota".to_owned(),
+            strategy: ComboStrategy::Smart,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("ratelimit-reset", "40".parse().unwrap());
+        state.observe_provider_quota("provider-a", &headers).await;
+
+        let route = state.candidates_for_model("smart-quota").await;
+        assert_eq!(route.candidates.len(), 1);
+        assert_eq!(route.candidates[0].0.id, "provider-b");
+        assert_eq!(route.retry_after_seconds, None);
+    }
+
+    #[tokio::test]
+    async fn smart_combo_quota_exhaustion_does_not_mask_other_cooldowns() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "smart-quota-cooldown".to_owned(),
+            name: "smart-quota-cooldown".to_owned(),
+            strategy: ComboStrategy::Smart,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("ratelimit-reset", "40".parse().unwrap());
+        state.observe_provider_quota("provider-a", &headers).await;
+        state
+            .mark_provider_failure("provider-b", Some(Duration::from_secs(20)))
+            .await;
+
+        let route = state.candidates_for_model("smart-quota-cooldown").await;
+        assert!(route.candidates.is_empty());
+        assert_eq!(route.quota_retry_after_seconds, None);
+        assert!(
+            route
+                .retry_after_seconds
+                .is_some_and(|seconds| (1..=20).contains(&seconds))
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_quota_gating_does_not_change_other_combo_strategies() {
+        let state = test_state();
+        let targets = vec![
+            ComboTarget {
+                provider_id: "provider-a".to_owned(),
+                model_alias: "shared-model".to_owned(),
+            },
+            ComboTarget {
+                provider_id: "provider-b".to_owned(),
+                model_alias: "shared-model".to_owned(),
+            },
+        ];
+        state.0.config.write().await.combos = vec![
+            ModelCombo {
+                id: "sequential-quota".to_owned(),
+                name: "sequential-quota".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: targets.clone(),
+            },
+            ModelCombo {
+                id: "strict-quota".to_owned(),
+                name: "strict-quota".to_owned(),
+                strategy: ComboStrategy::Strict,
+                targets,
+            },
+        ];
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        headers.insert("ratelimit-reset", "45".parse().unwrap());
+        state.observe_provider_quota("provider-a", &headers).await;
+
+        let sequential = state.candidates_for_model("sequential-quota").await;
+        assert_eq!(sequential.candidates.len(), 2);
+        assert_eq!(sequential.candidates[0].0.id, "provider-a");
+        let strict = state.candidates_for_model("strict-quota").await;
+        assert_eq!(strict.candidates.len(), 1);
+        assert_eq!(strict.candidates[0].0.id, "provider-a");
+    }
+
+    #[tokio::test]
+    async fn smart_combo_prefers_quota_headroom_then_earlier_reset_after_route_metrics() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "smart-quota-score".to_owned(),
+            name: "smart-quota-score".to_owned(),
+            strategy: ComboStrategy::Smart,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+        let mut a_headers = reqwest::header::HeaderMap::new();
+        a_headers.insert("ratelimit-limit", "100".parse().unwrap());
+        a_headers.insert("ratelimit-remaining", "50".parse().unwrap());
+        a_headers.insert("ratelimit-reset", "300".parse().unwrap());
+        let mut b_headers = reqwest::header::HeaderMap::new();
+        b_headers.insert("ratelimit-limit", "100".parse().unwrap());
+        b_headers.insert("ratelimit-remaining", "80".parse().unwrap());
+        b_headers.insert("ratelimit-reset", "120".parse().unwrap());
+        state.observe_provider_quota("provider-a", &a_headers).await;
+        state.observe_provider_quota("provider-b", &b_headers).await;
+
+        let headroom = state.candidates_for_model("smart-quota-score").await;
+        assert_eq!(headroom.candidates[0].0.id, "provider-b");
+
+        a_headers.insert("ratelimit-remaining", "50".parse().unwrap());
+        b_headers.insert("ratelimit-remaining", "50".parse().unwrap());
+        a_headers.insert("ratelimit-reset", "300".parse().unwrap());
+        b_headers.insert("ratelimit-reset", "60".parse().unwrap());
+        state.observe_provider_quota("provider-a", &a_headers).await;
+        state.observe_provider_quota("provider-b", &b_headers).await;
+
+        let reset = state.candidates_for_model("smart-quota-score").await;
+        assert_eq!(reset.candidates[0].0.id, "provider-b");
+    }
+
+    #[tokio::test]
+    async fn smart_combo_ignores_stale_and_vendor_scoped_quota_for_routing() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "smart-quota-unknown".to_owned(),
+            name: "smart-quota-unknown".to_owned(),
+            strategy: ComboStrategy::Smart,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+        let mut vendor_headers = reqwest::header::HeaderMap::new();
+        vendor_headers.insert("x-ratelimit-remaining-tokens", "0".parse().unwrap());
+        state
+            .observe_provider_quota("provider-a", &vendor_headers)
+            .await;
+        let mut exhausted_headers = reqwest::header::HeaderMap::new();
+        exhausted_headers.insert("ratelimit-remaining", "0".parse().unwrap());
+        exhausted_headers.insert("ratelimit-reset", "60".parse().unwrap());
+        state
+            .observe_provider_quota("provider-b", &exhausted_headers)
+            .await;
+        {
+            let mut statuses = state.0.quota_status.lock().await;
+            statuses.get_mut("provider-b").unwrap().updated_at =
+                Some(Utc::now() - chrono::Duration::minutes(6));
+        }
+
+        let route = state.candidates_for_model("smart-quota-unknown").await;
+        assert_eq!(
+            route
+                .candidates
+                .iter()
+                .map(|(provider, _)| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["provider-a", "provider-b"]
         );
     }
 
