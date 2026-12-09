@@ -2454,11 +2454,14 @@ async fn execute_embeddings_inner(
     let mut last_retry_after_seconds = retry_after_seconds;
     let mut tried = 0usize;
     let mut blocked_providers = HashSet::new();
+    let mut blocked_members = HashSet::new();
     for (provider, mapping, account) in candidates {
         if tried >= attempts {
             break;
         }
-        if blocked_providers.contains(&provider.id) {
+        if blocked_providers.contains(&provider.id)
+            || blocked_members.contains(&(provider.id.clone(), mapping.alias.clone()))
+        {
             continue;
         }
         tried += 1;
@@ -2636,6 +2639,9 @@ async fn execute_embeddings_inner(
                     .account_runtime_status(&provider.id, &account.id)
                     .await
                     .cooldown_remaining_seconds;
+            }
+            if is_combo && request_scoped_client_error(status, &message) {
+                blocked_members.insert((provider.id.clone(), mapping.alias.clone()));
             }
             if !retryable_response(status, &message) && !is_combo {
                 break;
@@ -2922,12 +2928,15 @@ async fn execute_chat_inner(
     let mut last_retry_after_seconds = retry_after_seconds;
     let mut tried = 0usize;
     let mut blocked_providers = std::collections::HashSet::new();
+    let mut blocked_members = std::collections::HashSet::new();
 
     for (provider, mapping, account) in candidates {
         if tried >= attempts {
             break;
         }
-        if blocked_providers.contains(&provider.id) {
+        if blocked_providers.contains(&provider.id)
+            || blocked_members.contains(&(provider.id.clone(), mapping.alias.clone()))
+        {
             continue;
         }
         tried += 1;
@@ -3118,6 +3127,9 @@ async fn execute_chat_inner(
                     .account_runtime_status(&provider.id, &account.id)
                     .await
                     .cooldown_remaining_seconds;
+            }
+            if is_combo && request_scoped_client_error(status, &message) {
+                blocked_members.insert((provider.id.clone(), mapping.alias.clone()));
             }
             if !retryable_response(status, &message) && !is_combo {
                 break;
@@ -3429,6 +3441,10 @@ fn quota_error_from_response(status: StatusCode, message: &str) -> bool {
 
 fn retryable_response(status: StatusCode, message: &str) -> bool {
     retryable(status) || quota_error_from_response(status, message)
+}
+
+fn request_scoped_client_error(status: StatusCode, message: &str) -> bool {
+    status.is_client_error() && !retryable_response(status, message)
 }
 
 fn cooldown_error(retry_after_seconds: u64) -> Response {
@@ -4968,6 +4984,11 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct RequestScopedComboMockState {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[derive(Clone)]
     struct AccountMockState {
         calls: Arc<Mutex<Vec<String>>>,
         reject_all: bool,
@@ -5294,6 +5315,72 @@ mod tests {
         .into_response()
     }
 
+    async fn mock_request_scoped_combo(
+        State(mock): State<RequestScopedComboMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        let credential = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        mock.calls.lock().unwrap().push((model.clone(), credential));
+        if model == "reject-upstream" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":"unsupported parameter: effort"}})),
+            )
+                .into_response();
+        }
+        if body.get("input").is_some() {
+            Json(json!({
+                "object":"list",
+                "data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],
+                "model":model,
+                "usage":{"prompt_tokens":2,"total_tokens":2}
+            }))
+            .into_response()
+        } else {
+            Json(json!({
+                "id":"chatcmpl-combo-member",
+                "object":"chat.completion",
+                "created":1,
+                "model":model,
+                "choices":[{"index":0,"message":{"role":"assistant","content":"next alias served"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}
+            }))
+            .into_response()
+        }
+    }
+
+    async fn start_request_scoped_combo_mock() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<(String, String)>>>,
+    ) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = RequestScopedComboMockState {
+            calls: calls.clone(),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_request_scoped_combo))
+                    .route("/v1/embeddings", post(mock_request_scoped_combo))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}/v1"), server, calls)
+    }
+
     fn mock_sse_response(body: &str) -> Response {
         let chunks = body
             .as_bytes()
@@ -5389,6 +5476,60 @@ mod tests {
             ],
             combos,
             max_attempts: 12,
+            ..AppConfig::default()
+        }
+    }
+
+    fn request_scoped_combo_config(base_url: &str) -> AppConfig {
+        let mut provider = combo_provider(
+            "p-request-scoped",
+            "Request-scoped test",
+            base_url,
+            ApiFormat::OpenAi,
+            "reject-member",
+            "reject-upstream",
+        );
+        provider.models[0].capabilities = Some(vec![ModelCapability::Embeddings]);
+        provider.models.push(ModelMapping {
+            alias: "next-member".to_owned(),
+            upstream: "next-upstream".to_owned(),
+            capabilities: Some(vec![ModelCapability::Embeddings]),
+        });
+        provider.accounts = vec![
+            CredentialAccount {
+                id: "account-one".to_owned(),
+                name: "Primary account".to_owned(),
+                priority: 0,
+                api_key: Some("credential-one".to_owned()),
+                ..CredentialAccount::default()
+            },
+            CredentialAccount {
+                id: "account-two".to_owned(),
+                name: "Secondary account".to_owned(),
+                priority: 1,
+                api_key: Some("credential-two".to_owned()),
+                ..CredentialAccount::default()
+            },
+        ];
+        provider.account_selection = crate::config::AccountSelection::Priority;
+        AppConfig {
+            providers: vec![provider],
+            combos: vec![ModelCombo {
+                id: "request-scoped-combo".to_owned(),
+                name: "same-provider-combo".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: vec![
+                    ComboTarget {
+                        provider_id: "p-request-scoped".to_owned(),
+                        model_alias: "reject-member".to_owned(),
+                    },
+                    ComboTarget {
+                        provider_id: "p-request-scoped".to_owned(),
+                        model_alias: "next-member".to_owned(),
+                    },
+                ],
+            }],
+            max_attempts: 4,
             ..AppConfig::default()
         }
     }
@@ -6976,6 +7117,129 @@ mod tests {
         assert_eq!(
             *calls.lock().unwrap(),
             ["openai:first-upstream", "anthropic:backup-upstream"]
+        );
+        upstream.abort();
+    }
+
+    #[test]
+    fn request_scoped_client_error_classifier_excludes_fallback_failures() {
+        assert!(request_scoped_client_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported parameter"
+        ));
+        assert!(request_scoped_client_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid request"
+        ));
+        assert!(!request_scoped_client_error(
+            StatusCode::BAD_REQUEST,
+            "insufficient credit balance"
+        ));
+        assert!(!request_scoped_client_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "rate_limit_exceeded: tokens per minute"
+        ));
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::PAYMENT_REQUIRED,
+            StatusCode::FORBIDDEN,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(!request_scoped_client_error(status, "upstream failure"));
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_combo_request_scoped_4xx_skips_remaining_credentials_for_member() {
+        let (base_url, upstream, calls) = start_request_scoped_combo_mock().await;
+        let state = AppState::test_with_config(
+            request_scoped_combo_config(&base_url),
+            std::path::PathBuf::new(),
+        );
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"same-provider-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["model"], "same-provider-combo");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "next alias served"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ("reject-upstream".to_owned(), "credential-one".to_owned()),
+                ("next-upstream".to_owned(), "credential-one".to_owned()),
+            ]
+        );
+        for account_id in ["account-one", "account-two"] {
+            assert!(
+                state
+                    .account_runtime_status("p-request-scoped", account_id)
+                    .await
+                    .cooldown_remaining_seconds
+                    .is_none()
+            );
+        }
+        assert!(
+            state
+                .provider_runtime_status("p-request-scoped")
+                .await
+                .cooldown_remaining_seconds
+                .is_none()
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn embeddings_combo_request_scoped_4xx_skips_remaining_credentials_for_member() {
+        let (base_url, upstream, calls) = start_request_scoped_combo_mock().await;
+        let state = AppState::test_with_config(
+            request_scoped_combo_config(&base_url),
+            std::path::PathBuf::new(),
+        );
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"same-provider-combo","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["model"], "same-provider-combo");
+        assert_eq!(body["data"][0]["embedding"], json!([0.1, 0.2]));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ("reject-upstream".to_owned(), "credential-one".to_owned()),
+                ("next-upstream".to_owned(), "credential-one".to_owned()),
+            ]
+        );
+        for account_id in ["account-one", "account-two"] {
+            assert!(
+                state
+                    .account_runtime_status("p-request-scoped", account_id)
+                    .await
+                    .cooldown_remaining_seconds
+                    .is_none()
+            );
+        }
+        assert!(
+            state
+                .provider_runtime_status("p-request-scoped")
+                .await
+                .cooldown_remaining_seconds
+                .is_none()
         );
         upstream.abort();
     }
