@@ -3625,6 +3625,189 @@ async fn test_provider(
 
 const MODEL_LIST_RESPONSE_LIMIT: usize = 1_048_576;
 const MAX_DISCOVERED_MODELS: usize = 500;
+const MODEL_LIST_TOTAL_RESPONSE_LIMIT: usize = 16 * 1_048_576;
+const MAX_MODEL_DISCOVERY_PAGES: usize = 50;
+const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_MODEL_CURSOR_BYTES: usize = 2_048;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum ModelPageCursor {
+    AfterId(String),
+    Cursor(String),
+}
+
+fn pagination_value_is_present(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(value) => !value.is_empty(),
+        Value::Bool(value) => *value,
+        _ => true,
+    }
+}
+
+fn next_model_page_cursor(body: &Value) -> Result<Option<ModelPageCursor>, ()> {
+    if ["next", "next_url", "next_page", "next_page_url"]
+        .iter()
+        .any(|key| body.get(key).is_some_and(pagination_value_is_present))
+        || body
+            .get("links")
+            .and_then(|links| links.get("next"))
+            .is_some_and(pagination_value_is_present)
+    {
+        return Err(());
+    }
+
+    let has_more = match body.get("has_more") {
+        Some(Value::Bool(value)) => Some(*value),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(()),
+    };
+    if has_more == Some(false) {
+        return Ok(None);
+    }
+
+    let next_cursor = match body.get("next_cursor") {
+        Some(Value::String(cursor)) if !cursor.is_empty() => Some(cursor),
+        Some(Value::String(_)) | Some(Value::Null) | None => None,
+        Some(_) => return Err(()),
+    };
+    if let Some(cursor) = next_cursor {
+        return Ok(Some(ModelPageCursor::Cursor(cursor.clone())));
+    }
+    if has_more == Some(true) {
+        let cursor = body
+            .get("last_id")
+            .and_then(Value::as_str)
+            .filter(|cursor| !cursor.is_empty())
+            .ok_or(())?;
+        return Ok(Some(ModelPageCursor::AfterId(cursor.to_owned())));
+    }
+    Ok(None)
+}
+
+fn model_cursor_is_safe(cursor: &ModelPageCursor, secrets: &[&str]) -> bool {
+    let value = match cursor {
+        ModelPageCursor::AfterId(value) | ModelPageCursor::Cursor(value) => value,
+    };
+    !value.is_empty()
+        && value.len() <= MAX_MODEL_CURSOR_BYTES
+        && !value.chars().any(char::is_control)
+        && !secrets
+            .iter()
+            .copied()
+            .filter(|secret| !secret.is_empty())
+            .any(|secret| value.contains(secret))
+}
+
+async fn fetch_model_pages(
+    state: &AppState,
+    provider: &Provider,
+    account: &CredentialAccount,
+    client: &reqwest::Client,
+    endpoint_url: &url::Url,
+    token: &str,
+    secrets: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut models = Vec::new();
+    let mut seen_models = HashSet::new();
+    let mut seen_cursors = HashSet::new();
+    let mut cursor: Option<ModelPageCursor> = None;
+    let mut total_response_bytes = 0usize;
+
+    for _ in 0..MAX_MODEL_DISCOVERY_PAGES {
+        let mut page_url = endpoint_url.clone();
+        if let Some(cursor) = &cursor {
+            let (parameter, value) = match cursor {
+                ModelPageCursor::AfterId(value) => ("after_id", value),
+                ModelPageCursor::Cursor(value) => ("cursor", value),
+            };
+            page_url.query_pairs_mut().append_pair(parameter, value);
+        }
+        let response = auth_headers(client.get(page_url), ApiFormat::OpenAi, token)
+            .send()
+            .await
+            .map_err(|_| "Could not reach the provider models endpoint".to_owned())?;
+        let status = response.status();
+        state
+            .observe_provider_quota(&provider.id, response.headers())
+            .await;
+        state
+            .observe_account_quota(&provider.id, &account.id, response.headers())
+            .await;
+        if !status.is_success() {
+            return Err(format!(
+                "Provider models endpoint returned HTTP {}",
+                status.as_u16()
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MODEL_LIST_RESPONSE_LIMIT as u64)
+        {
+            return Err("Provider models page exceeds the 1 MiB limit".to_owned());
+        }
+
+        let mut stream = response.bytes_stream();
+        let mut page_bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|_| "Provider models response could not be read".to_owned())?;
+            let page_size = page_bytes.len().saturating_add(chunk.len());
+            if page_size > MODEL_LIST_RESPONSE_LIMIT {
+                return Err("Provider models page exceeds the 1 MiB limit".to_owned());
+            }
+            if total_response_bytes.saturating_add(page_size) > MODEL_LIST_TOTAL_RESPONSE_LIMIT {
+                return Err("Provider models discovery exceeds the 16 MiB total limit".to_owned());
+            }
+            page_bytes.extend_from_slice(&chunk);
+        }
+        total_response_bytes = total_response_bytes.saturating_add(page_bytes.len());
+
+        let body: Value = serde_json::from_slice(&page_bytes)
+            .map_err(|_| "Provider returned an invalid models response".to_owned())?;
+        let entries = body
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "Provider returned an unsupported models response".to_owned())?;
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.is_empty()
+                || id.len() > 512
+                || id.chars().any(char::is_control)
+                || secrets
+                    .iter()
+                    .copied()
+                    .filter(|secret| !secret.is_empty())
+                    .any(|secret| id.contains(secret))
+            {
+                continue;
+            }
+            if seen_models.insert(id.to_owned()) {
+                if models.len() >= MAX_DISCOVERED_MODELS {
+                    return Err("Provider returned more than 500 models".to_owned());
+                }
+                models.push(id.to_owned());
+            }
+        }
+
+        let Some(next_cursor) = next_model_page_cursor(&body)
+            .map_err(|_| "Provider returned invalid model pagination metadata".to_owned())?
+        else {
+            return Ok(models);
+        };
+        if !model_cursor_is_safe(&next_cursor, secrets) {
+            return Err("Provider returned an unsafe model pagination cursor".to_owned());
+        }
+        if !seen_cursors.insert(next_cursor.clone()) {
+            return Err("Provider repeated a model pagination cursor".to_owned());
+        }
+        cursor = Some(next_cursor);
+    }
+
+    Err("Provider models discovery exceeded the 50-page limit".to_owned())
+}
 
 #[derive(Deserialize)]
 struct ImportModelsInput {
@@ -3717,83 +3900,7 @@ async fn discover_provider_models(
             );
         }
     };
-    let request = auth_headers(client.get(url), ApiFormat::OpenAi, &token);
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(_) => {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                "Could not reach the provider models endpoint",
-                "upstream_error",
-            );
-        }
-    };
-    let status = response.status();
-    state
-        .observe_provider_quota(&provider.id, response.headers())
-        .await;
-    state
-        .observe_account_quota(&provider.id, &account.id, response.headers())
-        .await;
-    if !status.is_success() {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            format!("Provider models endpoint returned HTTP {}", status.as_u16()),
-            "upstream_error",
-        );
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MODEL_LIST_RESPONSE_LIMIT as u64)
-    {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            "Provider models response exceeds the 1 MiB limit",
-            "upstream_error",
-        );
-    }
-    let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(_) => {
-                return error(
-                    StatusCode::BAD_GATEWAY,
-                    "Provider models response could not be read",
-                    "upstream_error",
-                );
-            }
-        };
-        if body.len().saturating_add(chunk.len()) > MODEL_LIST_RESPONSE_LIMIT {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                "Provider models response exceeds the 1 MiB limit",
-                "upstream_error",
-            );
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let body: Value = match serde_json::from_slice(&body) {
-        Ok(body) => body,
-        Err(_) => {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                "Provider returned an invalid models response",
-                "upstream_error",
-            );
-        }
-    };
-    let Some(entries) = body.get("data").and_then(Value::as_array) else {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            "Provider returned an unsupported models response",
-            "upstream_error",
-        );
-    };
-    let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let secrets = [
+    let secret_values = [
         Some(token.as_str()),
         provider.api_key.as_deref(),
         provider
@@ -3808,32 +3915,39 @@ async fn discover_provider_models(
             .oauth
             .as_ref()
             .and_then(|oauth| oauth.client_secret.as_deref()),
+        account.api_key.as_deref(),
+        account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.access_token.as_deref()),
+        account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.refresh_token.as_deref()),
+        account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.client_secret.as_deref()),
     ];
-    for entry in entries {
-        let Some(id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if id.is_empty()
-            || id.len() > 512
-            || id.chars().any(char::is_control)
-            || secrets
-                .iter()
-                .flatten()
-                .any(|secret| !secret.is_empty() && id.contains(secret))
-        {
-            continue;
+    let secrets = secret_values.into_iter().flatten().collect::<Vec<_>>();
+    let models = match tokio::time::timeout(
+        MODEL_DISCOVERY_TIMEOUT,
+        fetch_model_pages(&state, &provider, &account, &client, &url, &token, &secrets),
+    )
+    .await
+    {
+        Ok(Ok(models)) => models,
+        Ok(Err(message)) => {
+            return error(StatusCode::BAD_GATEWAY, message, "upstream_error");
         }
-        if seen.insert(id.to_owned()) {
-            if models.len() >= MAX_DISCOVERED_MODELS {
-                return error(
-                    StatusCode::BAD_GATEWAY,
-                    "Provider returned more than 500 models",
-                    "upstream_error",
-                );
-            }
-            models.push(id.to_owned());
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider models discovery timed out after 60 seconds",
+                "upstream_error",
+            );
         }
-    }
+    };
     Json(json!({"models":models})).into_response()
 }
 
@@ -4337,6 +4451,84 @@ mod tests {
         } else {
             builder.body(Body::from(body)).unwrap()
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ModelPaginationMode {
+        AfterId,
+        Cursor,
+        RepeatedCursor,
+        Overflow,
+    }
+
+    #[derive(Clone)]
+    struct PaginatedModelsMockState {
+        mode: ModelPaginationMode,
+        cursors: Arc<Mutex<Vec<Option<String>>>>,
+        authorizations: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    async fn mock_paginated_models(
+        State(mock): State<PaginatedModelsMockState>,
+        Query(query): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+    ) -> Response {
+        let cursor = query
+            .get("after_id")
+            .or_else(|| query.get("cursor"))
+            .cloned();
+        mock.cursors.lock().unwrap().push(cursor.clone());
+        mock.authorizations.lock().unwrap().push(
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        );
+        let body = match (mock.mode, cursor.as_deref()) {
+            (ModelPaginationMode::AfterId, None) => json!({
+                "data":[{"id":"model-one"}],
+                "has_more":true,
+                "last_id":"model-one"
+            }),
+            (ModelPaginationMode::AfterId, Some("model-one")) => json!({
+                "data":[{"id":"model-two"},{"id":"model-one"}],
+                "has_more":false
+            }),
+            (ModelPaginationMode::Cursor, None) => json!({
+                "data":[{"id":"cursor-one"}],
+                "next_cursor":"opaque+cursor"
+            }),
+            (ModelPaginationMode::Cursor, Some("opaque+cursor")) => {
+                json!({"data":[{"id":"cursor-two"}]})
+            }
+            (ModelPaginationMode::RepeatedCursor, None) => json!({
+                "data":[{"id":"repeat-one"}],
+                "has_more":true,
+                "last_id":"repeat-cursor"
+            }),
+            (ModelPaginationMode::RepeatedCursor, Some(_)) => json!({
+                "data":[],
+                "has_more":true,
+                "last_id":"repeat-cursor"
+            }),
+            (ModelPaginationMode::Overflow, None) => {
+                let data = (0..500)
+                    .map(|index| json!({"id":format!("model-{index}")}))
+                    .collect::<Vec<_>>();
+                json!({"data":data,"has_more":true,"last_id":"model-499"})
+            }
+            (ModelPaginationMode::Overflow, Some("model-499")) => {
+                json!({"data":[{"id":"model-500"}]})
+            }
+            _ => json!({"data":[]}),
+        };
+        let remaining = if cursor.is_some() { "2" } else { "3" };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("ratelimit-remaining", remaining)
+            .body(Body::from(body.to_string()))
+            .unwrap()
     }
 
     #[derive(Clone)]
@@ -4982,6 +5174,182 @@ mod tests {
         assert!(validate_base_url("http://localhost:11434").is_ok());
         assert!(validate_base_url("https://api.example.test/v1?tenant=x").is_err());
         assert!(validate_base_url("https://api.example.test/v1#fragment").is_err());
+    }
+
+    async fn paginated_models_setup(
+        mode: ModelPaginationMode,
+    ) -> (
+        AppState,
+        PaginatedModelsMockState,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let mock = PaginatedModelsMockState {
+            mode,
+            cursors: Arc::new(Mutex::new(Vec::new())),
+            authorizations: Arc::new(Mutex::new(Vec::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_mock = mock.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/models", get(mock_paginated_models))
+                    .with_state(server_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let mut provider = combo_provider(
+            "models-page",
+            "Paginated models",
+            &format!("http://{address}/v1"),
+            ApiFormat::OpenAi,
+            "old-alias",
+            "old-model",
+        );
+        provider.models.clear();
+        provider.api_key = Some("paginated-provider-secret".to_owned());
+        let config = AppConfig {
+            providers: vec![provider],
+            ..AppConfig::default()
+        };
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-model-pagination-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(config, config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-test-token".to_owned());
+        (state, mock, server, config_path)
+    }
+
+    fn authorized_model_discovery_request() -> axum::http::Request<Body> {
+        let mut request = json_request(
+            "POST",
+            "/api/providers/models-page/models/discover",
+            &json!({}),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer admin-test-token"),
+        );
+        request
+    }
+
+    #[test]
+    fn model_discovery_cursor_parser_accepts_bounded_cursor_metadata() {
+        assert_eq!(
+            next_model_page_cursor(&json!({"next_cursor":"opaque"})),
+            Ok(Some(ModelPageCursor::Cursor("opaque".to_owned())))
+        );
+        assert_eq!(
+            next_model_page_cursor(&json!({"has_more":true,"last_id":"last"})),
+            Ok(Some(ModelPageCursor::AfterId("last".to_owned())))
+        );
+        assert_eq!(next_model_page_cursor(&json!({"has_more":false})), Ok(None));
+        assert!(next_model_page_cursor(&json!({"has_more":true})).is_err());
+        assert!(next_model_page_cursor(&json!({"has_more":"true"})).is_err());
+        assert!(
+            next_model_page_cursor(&json!({"next":"https://other.test/models?page=2"})).is_err()
+        );
+        assert!(!model_cursor_is_safe(
+            &ModelPageCursor::Cursor("provider-secret".to_owned()),
+            &["provider-secret"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn model_discovery_follows_after_id_pages_and_deduplicates_models() {
+        let (state, mock, server, config_path) =
+            paginated_models_setup(ModelPaginationMode::AfterId).await;
+        let response = app(state.clone())
+            .oneshot(authorized_model_discovery_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["models"],
+            json!(["model-one", "model-two"])
+        );
+        assert_eq!(
+            *mock.cursors.lock().unwrap(),
+            vec![None, Some("model-one".to_owned())]
+        );
+        assert_eq!(
+            *mock.authorizations.lock().unwrap(),
+            vec![
+                Some("Bearer paginated-provider-secret".to_owned()),
+                Some("Bearer paginated-provider-secret".to_owned())
+            ]
+        );
+        assert_eq!(
+            state
+                .provider_quota_status("models-page")
+                .await
+                .unwrap()
+                .remaining,
+            Some(2)
+        );
+        server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn model_discovery_follows_opaque_next_cursor() {
+        let (state, mock, server, config_path) =
+            paginated_models_setup(ModelPaginationMode::Cursor).await;
+        let response = app(state)
+            .oneshot(authorized_model_discovery_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["models"],
+            json!(["cursor-one", "cursor-two"])
+        );
+        assert_eq!(
+            *mock.cursors.lock().unwrap(),
+            vec![None, Some("opaque+cursor".to_owned())]
+        );
+        server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn model_discovery_rejects_repeated_cursors_and_over_500_ids() {
+        let (state, mock, server, config_path) =
+            paginated_models_setup(ModelPaginationMode::RepeatedCursor).await;
+        let response = app(state)
+            .oneshot(authorized_model_discovery_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            response_json(response).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("repeated")
+        );
+        assert_eq!(mock.cursors.lock().unwrap().len(), 2);
+        server.abort();
+        let _ = std::fs::remove_file(config_path);
+
+        let (state, mock, server, config_path) =
+            paginated_models_setup(ModelPaginationMode::Overflow).await;
+        let response = app(state)
+            .oneshot(authorized_model_discovery_request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            response_json(response).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("more than 500")
+        );
+        assert_eq!(mock.cursors.lock().unwrap().len(), 2);
+        server.abort();
+        let _ = std::fs::remove_file(config_path);
     }
 
     #[tokio::test]
