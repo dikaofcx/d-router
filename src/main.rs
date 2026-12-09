@@ -1,3 +1,4 @@
+mod cli;
 mod config;
 mod oauth;
 mod quota;
@@ -9,9 +10,10 @@ mod translate;
 mod updater;
 mod webhook;
 
-use std::{env, ffi::OsStr, net::IpAddr};
+use std::{env, ffi::OsStr, future::Future, net::IpAddr, thread};
+
 use store::AppState;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::oneshot};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -32,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(arg) if arg == OsStr::new("--help") || arg == OsStr::new("-h") => {
             println!(
-                "D-router {}\n\nUsage: d-router [update]\n       d-router --version\n\nWithout a command, start the local gateway.",
+                "D-router {}\n\nUsage: d-router [update]\n       d-router --version\n\nWithout a command, start the local gateway. An interactive menu appears when stdin and stdout are terminals; non-interactive runs continue as a server.",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -45,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tracing_subscriber::fmt()
+        .with_ansi(cli::stderr_color_enabled())
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -70,11 +73,79 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Dashboard: http://{address}/  | OpenAI API: http://{address}/v1");
     tracing::info!("Config file: {}", state.0.config_path.display());
 
-    axum::serve(listener, server::app(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("shutdown signal received");
+    let (signal_ready_sender, signal_ready_receiver) = oneshot::channel();
+    let (ctrl_c_sender, ctrl_c_receiver) = oneshot::channel();
+    let mut ctrl_c_signal = Box::pin(tokio::signal::ctrl_c());
+    tokio::spawn(async move {
+        let mut signal_ready_sender = Some(signal_ready_sender);
+        let result = std::future::poll_fn(|context| {
+            if let Some(sender) = signal_ready_sender.take() {
+                let _ = sender.send(());
+            }
+            ctrl_c_signal.as_mut().poll(context)
         })
+        .await;
+        if let Err(error) = result {
+            tracing::warn!("Could not listen for Ctrl+C: {error}");
+        }
+        let _ = ctrl_c_sender.send(());
+    });
+    signal_ready_receiver.await?;
+
+    let menu_receiver = if cli::is_interactive() {
+        let (action_sender, action_receiver) = oneshot::channel();
+        let dashboard_address = address.clone();
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        match thread::Builder::new()
+            .name("d-router-cli-menu".to_owned())
+            .spawn(move || {
+                let action = match cli::run_menu(&dashboard_address, &version) {
+                    Ok(action) => action,
+                    Err(error) => {
+                        eprintln!("D-router menu stopped: {error:#}");
+                        cli::MenuAction::Stop
+                    }
+                };
+                let _ = action_sender.send(action);
+            }) {
+            Ok(_) => Some(action_receiver),
+            Err(error) => {
+                tracing::warn!("Could not start the interactive menu: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (shutdown_reason_sender, shutdown_reason_receiver) = oneshot::channel();
+    let graceful_shutdown = async move {
+        let mut ctrl_c_receiver = ctrl_c_receiver;
+        let reason = if let Some(mut menu_receiver) = menu_receiver {
+            tokio::select! {
+                _ = &mut ctrl_c_receiver => {
+                    tracing::info!("shutdown signal received");
+                    cli::MenuAction::Stop
+                }
+                action = &mut menu_receiver => action.unwrap_or(cli::MenuAction::Stop),
+            }
+        } else {
+            let _ = ctrl_c_receiver.await;
+            tracing::info!("shutdown signal received");
+            cli::MenuAction::Stop
+        };
+        let _ = shutdown_reason_sender.send(reason);
+    };
+
+    axum::serve(listener, server::app(state))
+        .with_graceful_shutdown(graceful_shutdown)
         .await?;
+
+    let shutdown_reason = shutdown_reason_receiver
+        .await
+        .unwrap_or(cli::MenuAction::Stop);
+    if shutdown_reason == cli::MenuAction::Update {
+        updater::run().await?;
+    }
     Ok(())
 }

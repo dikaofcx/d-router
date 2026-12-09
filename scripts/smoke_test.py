@@ -62,6 +62,7 @@ def main() -> int:
             D_ROUTER_PORT=str(port),
             D_ROUTER_CONFIG=str(Path(data_dir) / "config.json"),
             D_ROUTER_USAGE_DB=str(Path(data_dir) / "usage.sqlite"),
+            D_ROUTER_TUI="1",
         )
         process = subprocess.Popen(
             [str(binary)],
@@ -83,6 +84,14 @@ def main() -> int:
                         if response.status != 200:
                             raise RuntimeError(f"health endpoint returned HTTP {response.status}")
                         check_dashboard_routes(port)
+                        process.terminate()
+                        try:
+                            output, _ = process.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            output, _ = process.communicate(timeout=5)
+                        if "Action [s/d/u/q]" in output:
+                            raise RuntimeError("interactive menu appeared without terminal stdin/stdout")
                         print(f"PASS: {binary.name} started; /healthz and all {len(UI_ROUTES)} dashboard routes passed")
                         return 0
                 except (OSError, URLError) as error:

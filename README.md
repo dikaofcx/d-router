@@ -62,6 +62,8 @@ v=0.1.1; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx
 
 Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.
 
+Saat dijalankan di terminal interaktif, D-router menampilkan menu CLI untuk melihat status (`s`), membuka dashboard (`d`), memperbarui dari rilis stabil GitHub yang checksum-nya diverifikasi (`u`), atau berhenti dengan graceful shutdown (`q`). Tekan huruf pilihan lalu Enter; pembaruan memerlukan konfirmasi `y` dan hanya berjalan setelah server berhenti. Proses non-interaktif tetap langsung menjalankan server tanpa menunggu input. Atur `D_ROUTER_TUI=0` untuk menonaktifkan menu; `NO_COLOR` mematikan warna, sementara `TERM=dumb` memakai bingkai ASCII. Ctrl+C tetap menghentikan server dengan graceful shutdown.
+
 Untuk mengganti port atau lokasi file, atur environment sebelum menjalankan launcher. Contoh shell Unix:
 
 ```bash
