@@ -286,6 +286,10 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 
 [Roadmap 100+ fitur](docs/roadmap-100-features.md) mencatat 104 entri hasil riset dan adaptasi 9Router pada fase P1–P3 (8/52/44). Jumlah itu adalah item roadmap, bukan jumlah fitur native yang sudah selesai. Label `implemented (upstream 9Router)` hanya menjelaskan bukti di proyek sumber; status implementasi D-router ditandai terpisah per entri.
 
+### Deteksi output tanpa metadata perintah
+
+Jika cleanup tool-output dan filter command-aware sama-sama aktif, hasil tool ≥1 KiB tanpa metadata assistant tool-call yang cocok boleh dikenali dari prefix maksimal 1 KiB, selama seluruh hasil tidak lebih dari 10 MiB. Signature terbatas mencakup `cargo test`, `cargo build/check`, `pytest`, `go test -json`, `git status`, `git log`, `git diff`, `grep -nH`, `tree`, dan `ls -l`; setiap kandidat tetap harus lolos validator penuh filter yang sudah ada dan hanya diganti bila hasilnya lebih kecil. Output tak dikenal tetap tidak mendapat filter command-aware, walau cleanup baris kosong dasar masih dapat berlaku; kandidat terdeteksi yang malformed atau tidak menyusut dipertahankan utuh. Jika metadata call tersedia tetapi command-nya tidak didukung, autodetection tidak dijalankan. Ini subset lokal opt-in yang terinspirasi [RTK auto-detection 9Router](https://raw.githubusercontent.com/decolua/9router/master/open-sse/rtk/autodetect.js), bukan dukungan RTK umum.
+
 ## Belum ada
 
 - Integrasi OAuth/device-login dan refresh-token khusus vendor, quota probe, interpretasi semantik/reset kuota khusus vendor, cooldown yang sadar kuota/vendor (cooldown transient generik sudah ada), quota/capability-aware smart routing, combo fusion, live price-list sync, dan cloud sync.

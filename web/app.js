@@ -696,7 +696,7 @@
     const status = $('#command-aware-dependency');
     status.textContent = cleanupEnabled
       ? (commandAwareEnabled
-        ? 'Active when cleanup receives eligible tool output; unknown commands and formats stay unchanged.'
+        ? 'Active for eligible tool output. If matching call metadata is missing, selected formats can be detected from the first 1 KiB (up to 10 MiB total); full validation still applies. Unknown formats get no extra filter; base blank-line cleanup may still run.'
         : 'Cleanup is on, but command-aware filters are off.')
       : (commandAwareEnabled
         ? 'Saved as on, but paused: command-aware filters run only while tool output cleanup is enabled.'

@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MIN_TOOL_RESULT_BYTES_FOR_COMPACTION: usize = 1024;
 const MAX_GREP_MATCHES_PER_FILE: usize = 10;
@@ -8,6 +8,8 @@ const MAX_FIND_DIRECTORIES: usize = 20;
 const MAX_LS_ENTRIES: usize = 20_000;
 const MAX_GO_TEST_JSON_BYTES: usize = 10 * 1024 * 1024;
 const MAX_DEDUP_LOG_BYTES: usize = 10 * 1024 * 1024;
+const AUTO_DETECT_PREFIX_BYTES: usize = 1024;
+const MAX_AUTO_DETECT_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -37,10 +39,10 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return stats;
     };
-    let command_filters = if command_aware {
+    let (command_filters, tool_call_ids) = if command_aware {
         command_aware_filter_ids(messages)
     } else {
-        HashMap::new()
+        (HashMap::new(), HashSet::new())
     };
 
     for message in messages {
@@ -58,7 +60,16 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
 
         let mut compacted = content.to_owned();
         let mut preserve_raw = false;
-        if let Some(filter) = call_id.and_then(|id| command_filters.get(id)).copied() {
+        let explicit_filter = call_id.and_then(|id| command_filters.get(id)).copied();
+        let has_call_metadata = call_id.is_some_and(|id| tool_call_ids.contains(id));
+        let filter = explicit_filter.or_else(|| {
+            (command_aware && !has_call_metadata)
+                .then(|| auto_detect_output_filter(content))
+                .flatten()
+        });
+        let auto_detected_filter =
+            explicit_filter.is_none() && !has_call_metadata && filter.is_some();
+        if let Some(filter) = filter {
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
                 CommandAwareFilter::CargoBuild => compact_build_output(&compacted),
@@ -74,19 +85,25 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 CommandAwareFilter::Ls => compact_ls_long_output(&compacted),
             };
             if let Some(filtered) = filtered {
-                compacted = filtered;
-            } else if matches!(
-                filter,
-                CommandAwareFilter::GitDiff
-                    | CommandAwareFilter::CargoBuild
-                    | CommandAwareFilter::DedupLog
-                    | CommandAwareFilter::Pytest
-                    | CommandAwareFilter::GoTestJson
-                    | CommandAwareFilter::Grep
-                    | CommandAwareFilter::Find
-                    | CommandAwareFilter::Tree
-                    | CommandAwareFilter::Ls
-            ) {
+                if auto_detected_filter && filtered.len() >= input_bytes {
+                    preserve_raw = true;
+                } else {
+                    compacted = filtered;
+                }
+            } else if auto_detected_filter
+                || matches!(
+                    filter,
+                    CommandAwareFilter::GitDiff
+                        | CommandAwareFilter::CargoBuild
+                        | CommandAwareFilter::DedupLog
+                        | CommandAwareFilter::Pytest
+                        | CommandAwareFilter::GoTestJson
+                        | CommandAwareFilter::Grep
+                        | CommandAwareFilter::Find
+                        | CommandAwareFilter::Tree
+                        | CommandAwareFilter::Ls
+                )
+            {
                 preserve_raw = true;
             }
         }
@@ -103,8 +120,11 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
     stats
 }
 
-fn command_aware_filter_ids(messages: &[Value]) -> HashMap<String, CommandAwareFilter> {
+fn command_aware_filter_ids(
+    messages: &[Value],
+) -> (HashMap<String, CommandAwareFilter>, HashSet<String>) {
     let mut ids = HashMap::new();
+    let mut tool_call_ids = HashSet::new();
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
@@ -116,12 +136,13 @@ fn command_aware_filter_ids(messages: &[Value]) -> HashMap<String, CommandAwareF
             let Some(id) = call.get("id").and_then(Value::as_str) else {
                 continue;
             };
+            tool_call_ids.insert(id.to_owned());
             if let Some(filter) = command_aware_filter_for_call(call) {
                 ids.insert(id.to_owned(), filter);
             }
         }
     }
-    ids
+    (ids, tool_call_ids)
 }
 
 fn command_aware_filter_for_call(call: &Value) -> Option<CommandAwareFilter> {
@@ -157,6 +178,117 @@ fn command_aware_filter_for_call(call: &Value) -> Option<CommandAwareFilter> {
         .and_then(Value::as_str)
         .unwrap_or("");
     classify_command(command)
+}
+
+fn auto_detect_output_filter(text: &str) -> Option<CommandAwareFilter> {
+    if text.len() > MAX_AUTO_DETECT_OUTPUT_BYTES {
+        return None;
+    }
+    let mut prefix_end = 0;
+    for (index, character) in text.char_indices() {
+        let end = index + character.len_utf8();
+        if end > AUTO_DETECT_PREFIX_BYTES {
+            break;
+        }
+        prefix_end = end;
+    }
+    let prefix = text.get(..prefix_end)?;
+    let lines: Vec<_> = prefix.lines().collect();
+    let first = lines
+        .iter()
+        .map(|line| line.trim_start_matches('\u{feff}'))
+        .find(|line| !line.trim().is_empty())?;
+
+    if first.starts_with("diff --git ") {
+        return Some(CommandAwareFilter::GitDiff);
+    }
+    if first.starts_with("On branch ") || first.starts_with("HEAD detached at ") {
+        return Some(CommandAwareFilter::GitStatus);
+    }
+    if let Some(hash) = first
+        .strip_prefix("commit ")
+        .and_then(|line| line.split_whitespace().next())
+        && (7..=64).contains(&hash.len())
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Some(CommandAwareFilter::GitLog);
+    }
+    if lines.iter().any(|line| {
+        let visible = line.trim();
+        visible.starts_with("================")
+            && (visible.contains(" test session starts ") || is_pytest_failure_header(visible))
+    }) {
+        return Some(CommandAwareFilter::Pytest);
+    }
+    if lines.iter().any(|line| {
+        let Some(count) = line.trim().strip_prefix("running ") else {
+            return false;
+        };
+        count
+            .strip_suffix(" tests")
+            .or_else(|| count.strip_suffix(" test"))
+            .is_some_and(|count| count.trim().parse::<usize>().is_ok())
+    }) && lines
+        .iter()
+        .any(|line| line.trim_start().starts_with("test ") && line.contains(" ... ok"))
+    {
+        return Some(CommandAwareFilter::CargoTest);
+    }
+    if lines.iter().any(|line| {
+        let visible = line.trim_start();
+        [
+            "Compiling ",
+            "Checking ",
+            "Downloading ",
+            "Downloaded ",
+            "Fetching ",
+        ]
+        .iter()
+        .any(|marker| visible.starts_with(marker))
+    }) {
+        return Some(CommandAwareFilter::CargoBuild);
+    }
+    if lines.iter().any(|line| {
+        let event_line = line.trim().trim_start_matches('\u{feff}');
+        serde_json::from_str::<Value>(event_line).is_ok_and(|event| {
+            event.get("Action").and_then(Value::as_str).is_some()
+                && ["Package", "Test", "Output", "Elapsed", "FailedBuild"]
+                    .iter()
+                    .any(|field| event.get(field).is_some())
+        })
+    }) {
+        return Some(CommandAwareFilter::GoTestJson);
+    }
+    if lines
+        .iter()
+        .any(|line| line.contains("├──") || line.contains("└──"))
+    {
+        return Some(CommandAwareFilter::Tree);
+    }
+    if lines.len() >= 2
+        && lines[0].trim().starts_with("total ")
+        && lines[1]
+            .split_whitespace()
+            .next()
+            .and_then(valid_ls_permission_mode)
+            .is_some()
+    {
+        return Some(CommandAwareFilter::Ls);
+    }
+
+    let grep_like_lines = lines
+        .iter()
+        .filter(|line| {
+            let Some((path, remainder)) = line.split_once(':') else {
+                return false;
+            };
+            let Some((line_number, _)) = remainder.split_once(':') else {
+                return false;
+            };
+            !path.is_empty() && line_number.parse::<usize>().is_ok_and(|number| number > 0)
+        })
+        .count();
+    (grep_like_lines >= 2).then_some(CommandAwareFilter::Grep)
 }
 
 fn classify_command(command: &str) -> Option<CommandAwareFilter> {
@@ -1666,6 +1798,10 @@ mod tests {
         ]})
     }
 
+    fn tool_result_request(output: String) -> Value {
+        json!({"messages":[{"role":"tool","tool_call_id":"orphaned-call","content":output}]})
+    }
+
     #[test]
     fn duplicate_log_filter_is_opt_in_scoped_and_counts_removed_lines() {
         let line = "2026-12-10T00:00:00Z worker[42]: retrying transaction id=abc\n";
@@ -2228,6 +2364,115 @@ mod tests {
 
         assert_eq!(body["messages"][1]["content"], output);
         assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn autodetects_validated_diff_only_when_command_metadata_is_missing() {
+        let mut output = String::from(
+            "diff --git a/src/lib.rs b/src/lib.rs\nindex 0123456789abcdef..abcdef0123456789 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,41 +1,41 @@\n",
+        );
+        for _ in 0..20 {
+            output.push_str(" context line to compact\n");
+        }
+        output.push_str("-old\n+new\n");
+        for _ in 0..20 {
+            output.push_str(" context line to compact\n");
+        }
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+
+        let mut disabled = tool_result_request(output.clone());
+        let stats = compact_tool_results(&mut disabled, false);
+        assert_eq!(disabled["messages"][0]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+
+        let mut missing_metadata = tool_result_request(output.clone());
+        let stats = compact_tool_results(&mut missing_metadata, true);
+        let compacted = missing_metadata["messages"][0]["content"].as_str().unwrap();
+        assert!(compacted.contains("diff --git a/src/lib.rs b/src/lib.rs\n"));
+        assert!(compacted.contains("-old\n+new\n"));
+        assert!(compacted.contains("unchanged context lines omitted"));
+        assert!(compacted.len() < output.len());
+        assert_eq!(stats.compacted_results, 1);
+        assert_eq!(stats.input_bytes, output.len());
+
+        let mut explicit_unsupported = git_request("git diff --stat", output.clone());
+        let stats = compact_tool_results(&mut explicit_unsupported, true);
+        assert_eq!(explicit_unsupported["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn autodetector_recognizes_only_the_documented_output_signatures() {
+        assert!(matches!(
+            auto_detect_output_filter("commit abcdef0123456789\n"),
+            Some(CommandAwareFilter::GitLog)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter("diff --git a/file b/file\n"),
+            Some(CommandAwareFilter::GitDiff)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter("On branch main\nChanges not staged for commit:\n"),
+            Some(CommandAwareFilter::GitStatus)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter(
+                "============================= test session starts ==============================\n"
+            ),
+            Some(CommandAwareFilter::Pytest)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter("running 1 test\ntest example ... ok\n"),
+            Some(CommandAwareFilter::CargoTest)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter("Compiling package v0.1.0\nChecking package v0.1.0\n"),
+            Some(CommandAwareFilter::CargoBuild)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter(
+                "{\"Action\":\"run\",\"Package\":\"example\",\"Test\":\"TestOne\"}\n"
+            ),
+            Some(CommandAwareFilter::GoTestJson)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter("src/a.rs:1:match\nsrc/a.rs:2:match\n"),
+            Some(CommandAwareFilter::Grep)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter("root\n├── child\n"),
+            Some(CommandAwareFilter::Tree)
+        ));
+        assert!(matches!(
+            auto_detect_output_filter(
+                "total 1\n-rw-r--r-- 1 ubuntu ubuntu 20 Dec 10 2026 file.txt\n"
+            ),
+            Some(CommandAwareFilter::Ls)
+        ));
+        assert!(auto_detect_output_filter("src/a.rs\nsrc/b.rs\nsrc/c.rs\n").is_none());
+        assert!(auto_detect_output_filter("repeated log line\n".repeat(20).as_str()).is_none());
+    }
+
+    #[test]
+    fn autodetection_is_bounded_and_preserves_unknown_or_malformed_results() {
+        let unknown = "ordinary unclassified tool output\n".repeat(80);
+        let mut unknown_body = tool_result_request(unknown.clone());
+        let stats = compact_tool_results(&mut unknown_body, true);
+        assert_eq!(unknown_body["messages"][0]["content"], unknown);
+        assert_eq!(stats.compacted_results, 0);
+
+        let malformed = format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n\n\n{}",
+            "unrecognized trailing output ".repeat(80)
+        );
+        let mut malformed_body = tool_result_request(malformed.clone());
+        let stats = compact_tool_results(&mut malformed_body, true);
+        assert_eq!(malformed_body["messages"][0]["content"], malformed);
+        assert_eq!(stats.compacted_results, 0);
+
+        let after_prefix = format!("{}diff --git a/file b/file\n", "x".repeat(1024));
+        assert!(auto_detect_output_filter(&after_prefix).is_none());
+        assert!(auto_detect_output_filter(&"x".repeat(MAX_AUTO_DETECT_OUTPUT_BYTES + 1)).is_none());
     }
 
     #[test]
