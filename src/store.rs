@@ -3,7 +3,7 @@ use crate::config::{
     CredentialAccount, ModelCapability, ModelCombo, ModelMapping, Provider, SettingsInput,
 };
 use crate::oauth::PendingOAuth;
-use crate::quota::QuotaStatus;
+use crate::quota::{QuotaStatus, QuotaStatusView, StoredQuotaStatus};
 use crate::streaming::TokenUsage;
 use chrono::Utc;
 use rusqlite::{Connection, params};
@@ -25,6 +25,8 @@ use tokio::sync::{Mutex, RwLock};
 type OAuthRefreshLockMap = HashMap<(String, String), Weak<Mutex<()>>>;
 const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MODEL_DISCOVERY_CACHE_LIMIT: usize = 256;
+const QUOTA_PROVIDER_SCOPE: &str = "provider";
+const QUOTA_ACCOUNT_SCOPE: &str = "account";
 
 struct ModelDiscoveryCacheEntry {
     models: Vec<String>,
@@ -272,6 +274,7 @@ impl AppState {
         };
         let usage_db_path = configured_usage_db_path_for(&config_path);
         let usage_db = open_usage_db(&usage_db_path)?;
+        let (quota_status, account_quota_status) = load_quota_snapshots(&usage_db)?;
         Ok(Self(Arc::new(InnerState {
             config: RwLock::new(config),
             config_path,
@@ -279,8 +282,8 @@ impl AppState {
             rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
-            quota_status: Mutex::new(HashMap::new()),
-            account_quota_status: Mutex::new(HashMap::new()),
+            quota_status: Mutex::new(quota_status),
+            account_quota_status: Mutex::new(account_quota_status),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
@@ -537,6 +540,7 @@ impl AppState {
             .lock()
             .await
             .retain(|(provider_id, _), _| provider_id != id);
+        self.purge_provider_quota_snapshots(id).await;
         Ok(true)
     }
 
@@ -588,7 +592,9 @@ impl AppState {
             .account_quota_status
             .lock()
             .await
-            .remove(&(provider_id.to_owned(), account_id));
+            .remove(&(provider_id.to_owned(), account_id.clone()));
+        self.purge_account_quota_snapshot(provider_id, &account_id)
+            .await;
         Ok(true)
     }
 
@@ -618,6 +624,8 @@ impl AppState {
             .lock()
             .await
             .remove(&(provider_id.to_owned(), account_id.to_owned()));
+        self.purge_account_quota_snapshot(provider_id, account_id)
+            .await;
         Ok(true)
     }
 
@@ -1006,6 +1014,7 @@ impl AppState {
             let key = (provider.id.clone(), account.id.clone());
             let quota_retry = quotas
                 .get(&key)
+                .filter(|quota| !quota.is_stale_at(quota_now))
                 .and_then(|quota| quota.exhaustion_retry_after(quota_now))
                 .map(ceil_seconds);
             let cooldown_retry = cooldowns
@@ -1347,16 +1356,29 @@ impl AppState {
         provider_id: &str,
         headers: &reqwest::header::HeaderMap,
     ) {
-        let mut statuses = self.0.quota_status.lock().await;
-        let status = statuses.entry(provider_id.to_owned()).or_default();
-        let updated = status.observe_headers(headers, Utc::now());
-        if !updated && status.is_empty() {
-            statuses.remove(provider_id);
+        let snapshot = {
+            let mut statuses = self.0.quota_status.lock().await;
+            let status = statuses.entry(provider_id.to_owned()).or_default();
+            let updated = status.observe_headers(headers, Utc::now());
+            let snapshot = updated.then(|| status.clone());
+            if !updated && status.is_empty() {
+                statuses.remove(provider_id);
+            }
+            snapshot
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_quota_snapshot(QUOTA_PROVIDER_SCOPE, provider_id, "", &snapshot)
+                .await;
         }
     }
 
-    pub async fn provider_quota_status(&self, provider_id: &str) -> Option<QuotaStatus> {
-        self.0.quota_status.lock().await.get(provider_id).cloned()
+    pub async fn provider_quota_status(&self, provider_id: &str) -> Option<QuotaStatusView> {
+        self.0
+            .quota_status
+            .lock()
+            .await
+            .get(provider_id)
+            .map(|status| status.view(Utc::now()))
     }
 
     pub async fn observe_account_quota(
@@ -1366,11 +1388,19 @@ impl AppState {
         headers: &reqwest::header::HeaderMap,
     ) {
         let key = (provider_id.to_owned(), account_id.to_owned());
-        let mut statuses = self.0.account_quota_status.lock().await;
-        let status = statuses.entry(key.clone()).or_default();
-        let updated = status.observe_headers(headers, Utc::now());
-        if !updated && status.is_empty() {
-            statuses.remove(&key);
+        let snapshot = {
+            let mut statuses = self.0.account_quota_status.lock().await;
+            let status = statuses.entry(key.clone()).or_default();
+            let updated = status.observe_headers(headers, Utc::now());
+            let snapshot = updated.then(|| status.clone());
+            if !updated && status.is_empty() {
+                statuses.remove(&key);
+            }
+            snapshot
+        };
+        if let Some(snapshot) = snapshot {
+            self.persist_quota_snapshot(QUOTA_ACCOUNT_SCOPE, provider_id, account_id, &snapshot)
+                .await;
         }
     }
 
@@ -1378,13 +1408,40 @@ impl AppState {
         &self,
         provider_id: &str,
         account_id: &str,
-    ) -> Option<QuotaStatus> {
+    ) -> Option<QuotaStatusView> {
         self.0
             .account_quota_status
             .lock()
             .await
             .get(&(provider_id.to_owned(), account_id.to_owned()))
-            .cloned()
+            .map(|status| status.view(Utc::now()))
+    }
+
+    async fn persist_quota_snapshot(
+        &self,
+        scope: &str,
+        provider_id: &str,
+        account_id: &str,
+        status: &QuotaStatus,
+    ) {
+        let db = self.0.usage_db.lock().await;
+        if let Err(error) = upsert_quota_snapshot(&db, scope, provider_id, account_id, status) {
+            tracing::warn!(%error, scope, provider_id, account_id, "could not persist quota snapshot");
+        }
+    }
+
+    async fn purge_provider_quota_snapshots(&self, provider_id: &str) {
+        let db = self.0.usage_db.lock().await;
+        if let Err(error) = delete_quota_snapshots_for_provider(&db, provider_id) {
+            tracing::warn!(%error, provider_id, "could not remove provider quota snapshots");
+        }
+    }
+
+    async fn purge_account_quota_snapshot(&self, provider_id: &str, account_id: &str) {
+        let db = self.0.usage_db.lock().await;
+        if let Err(error) = delete_account_quota_snapshot(&db, provider_id, account_id) {
+            tracing::warn!(%error, provider_id, account_id, "could not remove account quota snapshot");
+        }
     }
 }
 
@@ -1540,6 +1597,107 @@ struct UsageTotals {
     output_tokens: u64,
 }
 
+type QuotaSnapshotMaps = (
+    HashMap<String, QuotaStatus>,
+    HashMap<(String, String), QuotaStatus>,
+);
+
+fn load_quota_snapshots(connection: &Connection) -> anyhow::Result<QuotaSnapshotMaps> {
+    let mut statement = connection
+        .prepare("SELECT scope, provider_id, account_id, snapshot_json FROM quota_snapshots")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut providers = HashMap::new();
+    let mut accounts = HashMap::new();
+    let mut skipped = 0;
+
+    for row in rows {
+        let (scope, provider_id, account_id, snapshot_json) = row?;
+        if provider_id.is_empty()
+            || (scope == QUOTA_PROVIDER_SCOPE && !account_id.is_empty())
+            || (scope == QUOTA_ACCOUNT_SCOPE && account_id.is_empty())
+        {
+            skipped += 1;
+            continue;
+        }
+        let stored = match serde_json::from_str::<StoredQuotaStatus>(&snapshot_json) {
+            Ok(stored) => stored,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let Some(status) = stored.into_status() else {
+            skipped += 1;
+            continue;
+        };
+        match scope.as_str() {
+            QUOTA_PROVIDER_SCOPE => {
+                providers.insert(provider_id, status);
+            }
+            QUOTA_ACCOUNT_SCOPE => {
+                accounts.insert((provider_id, account_id), status);
+            }
+            _ => skipped += 1,
+        }
+    }
+
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "ignored malformed or invalid persisted quota snapshots"
+        );
+    }
+    Ok((providers, accounts))
+}
+
+fn upsert_quota_snapshot(
+    connection: &Connection,
+    scope: &str,
+    provider_id: &str,
+    account_id: &str,
+    status: &QuotaStatus,
+) -> anyhow::Result<()> {
+    let snapshot_json = serde_json::to_string(&StoredQuotaStatus::from_status(status))?;
+    connection.execute(
+        "INSERT INTO quota_snapshots (scope, provider_id, account_id, snapshot_json)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(scope, provider_id, account_id)
+         DO UPDATE SET snapshot_json = excluded.snapshot_json",
+        params![scope, provider_id, account_id, snapshot_json],
+    )?;
+    Ok(())
+}
+
+fn delete_quota_snapshots_for_provider(
+    connection: &Connection,
+    provider_id: &str,
+) -> anyhow::Result<()> {
+    connection.execute(
+        "DELETE FROM quota_snapshots WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    Ok(())
+}
+
+fn delete_account_quota_snapshot(
+    connection: &Connection,
+    provider_id: &str,
+    account_id: &str,
+) -> anyhow::Result<()> {
+    connection.execute(
+        "DELETE FROM quota_snapshots WHERE scope = ?1 AND provider_id = ?2 AND account_id = ?3",
+        params![QUOTA_ACCOUNT_SCOPE, provider_id, account_id],
+    )?;
+    Ok(())
+}
+
 fn open_usage_db(path: &std::path::Path) -> anyhow::Result<Connection> {
     let in_memory = path == std::path::Path::new(":memory:");
     if !in_memory
@@ -1599,7 +1757,14 @@ fn open_usage_db(path: &std::path::Path) -> anyhow::Result<Connection> {
              model TEXT PRIMARY KEY,
              input_usd_per_million REAL NOT NULL CHECK(input_usd_per_million >= 0),
              output_usd_per_million REAL NOT NULL CHECK(output_usd_per_million >= 0)
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS quota_snapshots (
+             scope TEXT NOT NULL CHECK(scope IN ('provider', 'account')),
+             provider_id TEXT NOT NULL,
+             account_id TEXT NOT NULL DEFAULT '',
+             snapshot_json TEXT NOT NULL,
+             PRIMARY KEY(scope, provider_id, account_id)
+         ) WITHOUT ROWID;",
     )?;
     let columns = {
         let mut statement = connection.prepare("PRAGMA table_info(usage_events)")?;
@@ -2138,6 +2303,43 @@ mod tests {
             admin_token: None,
             started: Instant::now(),
         }))
+    }
+
+    fn test_state_with_database(
+        config: AppConfig,
+        config_path: PathBuf,
+        database_path: &Path,
+    ) -> AppState {
+        let usage_db = open_usage_db(database_path).unwrap();
+        let (quota_status, account_quota_status) = load_quota_snapshots(&usage_db).unwrap();
+        AppState(Arc::new(InnerState {
+            config: RwLock::new(config),
+            config_path,
+            usage_db: Mutex::new(usage_db),
+            rotation: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new(HashMap::new()),
+            account_cooldowns: Mutex::new(HashMap::new()),
+            quota_status: Mutex::new(quota_status),
+            account_quota_status: Mutex::new(account_quota_status),
+            api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            model_discovery_cache: Mutex::new(HashMap::new()),
+            oauth_refresh_locks: Mutex::new(HashMap::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            metrics: Mutex::new(UsageMetrics::default()),
+            api_key: None,
+            admin_token: None,
+            started: Instant::now(),
+        }))
+    }
+
+    async fn quota_snapshot_row_count(state: &AppState) -> i64 {
+        state
+            .0
+            .usage_db
+            .lock()
+            .await
+            .query_row("SELECT COUNT(*) FROM quota_snapshots", [], |row| row.get(0))
+            .unwrap()
     }
 
     #[tokio::test]
@@ -3179,6 +3381,50 @@ mod tests {
     }
 
     #[test]
+    fn quota_snapshot_schema_addition_creates_a_pre_migration_backup() {
+        let path = std::env::temp_dir().join(format!(
+            "d-router-quota-schema-migration-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let database = open_usage_db(&path).unwrap();
+            database
+                .execute_batch("DROP TABLE quota_snapshots")
+                .unwrap();
+        }
+
+        let migrated = open_usage_db(&path).unwrap();
+        let has_quota_table: bool = migrated
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_snapshots')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_quota_table);
+        drop(migrated);
+
+        let backups = crate::db_backup::list_pre_migration_backups(&path).unwrap();
+        assert_eq!(backups.len(), 1);
+        let snapshot = Connection::open(&backups[0]).unwrap();
+        let backup_has_quota_table: bool = snapshot
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_snapshots')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!backup_has_quota_table);
+        drop(snapshot);
+
+        for backup in backups {
+            let _ = std::fs::remove_file(crate::db_backup::checksum_path(&backup));
+            let _ = std::fs::remove_file(backup);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn recent_events_limit_requests_without_truncating_attempts() {
         let connection = open_usage_db(std::path::Path::new(":memory:")).unwrap();
         let event = |request_id: &str, attempt_index: u32, outcome: &str| UsageEvent {
@@ -3447,6 +3693,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persisted_quota_snapshots_survive_restart_with_the_exhaustion_deadline() {
+        let mut provider = test_provider("provider-a");
+        provider.accounts = vec![account("account-a", 0)];
+        let config = AppConfig {
+            providers: vec![provider],
+            ..AppConfig::default()
+        };
+        let database_path = std::env::temp_dir().join(format!(
+            "d-router-quota-restart-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let state = test_state_with_database(config.clone(), PathBuf::new(), &database_path);
+        let mut provider_headers = reqwest::header::HeaderMap::new();
+        provider_headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("11"),
+        );
+        state
+            .observe_provider_quota("provider-a", &provider_headers)
+            .await;
+        let mut account_headers = reqwest::header::HeaderMap::new();
+        account_headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("0"),
+        );
+        account_headers.insert(
+            "ratelimit-reset",
+            reqwest::header::HeaderValue::from_static("240"),
+        );
+        state
+            .observe_account_quota("provider-a", "account-a", &account_headers)
+            .await;
+        drop(state);
+
+        let restarted = test_state_with_database(config, PathBuf::new(), &database_path);
+        let provider_status = restarted.provider_quota_status("provider-a").await.unwrap();
+        assert_eq!(provider_status.remaining, Some(11));
+        assert!(!provider_status.stale);
+        let account_status = restarted
+            .account_quota_status("provider-a", "account-a")
+            .await
+            .unwrap();
+        assert_eq!(account_status.remaining, Some(0));
+        assert!(!account_status.stale);
+        let provider = restarted.find_provider("provider-a").await.unwrap();
+        let (eligible, retry_after) = restarted.account_candidates(&provider).await;
+        assert!(eligible.is_empty());
+        assert!(retry_after.is_some_and(|seconds| (1..=240).contains(&seconds)));
+
+        drop(restarted);
+        let _ = std::fs::remove_file(database_path);
+    }
+
+    #[tokio::test]
+    async fn stale_account_quota_remains_visible_but_does_not_block_routing() {
+        let mut provider = test_provider("provider-a");
+        provider.accounts = vec![account("account-a", 0)];
+        let config = AppConfig {
+            providers: vec![provider],
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config, PathBuf::new());
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "ratelimit-reset",
+            reqwest::header::HeaderValue::from_static("240"),
+        );
+        state
+            .observe_account_quota("provider-a", "account-a", &headers)
+            .await;
+        state
+            .0
+            .account_quota_status
+            .lock()
+            .await
+            .get_mut(&("provider-a".to_owned(), "account-a".to_owned()))
+            .unwrap()
+            .updated_at = Some(Utc::now() - chrono::Duration::seconds(301));
+
+        let status = state
+            .account_quota_status("provider-a", "account-a")
+            .await
+            .unwrap();
+        assert!(status.stale);
+        assert_eq!(status.remaining, Some(0));
+        let provider = state.find_provider("provider-a").await.unwrap();
+        let (eligible, retry_after) = state.account_candidates(&provider).await;
+        assert_eq!(eligible.len(), 1);
+        assert!(retry_after.is_none());
+    }
+
+    #[test]
+    fn malformed_persisted_quota_rows_are_skipped_without_losing_valid_rows() {
+        let database_path = std::env::temp_dir().join(format!(
+            "d-router-quota-malformed-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let database = open_usage_db(&database_path).unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "ratelimit-remaining",
+            reqwest::header::HeaderValue::from_static("6"),
+        );
+        let mut valid_status = QuotaStatus::default();
+        assert!(valid_status.observe_headers(&headers, Utc::now()));
+        upsert_quota_snapshot(
+            &database,
+            QUOTA_ACCOUNT_SCOPE,
+            "provider-a",
+            "valid-account",
+            &valid_status,
+        )
+        .unwrap();
+        database
+            .execute(
+                "INSERT INTO quota_snapshots (scope, provider_id, account_id, snapshot_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![QUOTA_ACCOUNT_SCOPE, "provider-a", "broken-json", "{"],
+            )
+            .unwrap();
+        database
+            .execute(
+                "INSERT INTO quota_snapshots (scope, provider_id, account_id, snapshot_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    QUOTA_ACCOUNT_SCOPE,
+                    "provider-a",
+                    "missing-time",
+                    r#"{"status":{},"exhausted_until":null}"#
+                ],
+            )
+            .unwrap();
+        let (providers, accounts) = load_quota_snapshots(&database).unwrap();
+        assert!(providers.is_empty());
+        assert_eq!(
+            accounts[&(String::from("provider-a"), String::from("valid-account"))].remaining,
+            Some(6)
+        );
+        assert!(!accounts.contains_key(&(String::from("provider-a"), String::from("broken-json"))));
+        assert!(
+            !accounts.contains_key(&(String::from("provider-a"), String::from("missing-time")))
+        );
+
+        drop(database);
+        let _ = std::fs::remove_file(database_path);
+    }
+
+    #[tokio::test]
     async fn account_quota_is_cleared_when_account_or_provider_is_removed_or_replaced() {
         let mut provider = test_provider("provider-a");
         provider.accounts = vec![account("account-a", 0)];
@@ -3468,6 +3866,7 @@ mod tests {
         state
             .observe_account_quota("provider-a", "account-a", &headers)
             .await;
+        assert_eq!(quota_snapshot_row_count(&state).await, 1);
         assert!(
             state
                 .account_quota_status("provider-a", "account-a")
@@ -3480,6 +3879,7 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(quota_snapshot_row_count(&state).await, 0);
         assert!(
             state
                 .account_quota_status("provider-a", "account-a")
@@ -3490,6 +3890,7 @@ mod tests {
         state
             .observe_account_quota("provider-a", "account-a", &headers)
             .await;
+        assert_eq!(quota_snapshot_row_count(&state).await, 1);
         assert!(
             state
                 .delete_account("provider-a", "account-a")
@@ -3502,10 +3903,13 @@ mod tests {
                 .await
                 .is_none()
         );
+        assert_eq!(quota_snapshot_row_count(&state).await, 0);
 
         state
             .observe_account_quota("provider-a", "stale-account", &headers)
             .await;
+        state.observe_provider_quota("provider-a", &headers).await;
+        assert_eq!(quota_snapshot_row_count(&state).await, 2);
         assert!(state.delete_provider("provider-a").await.unwrap());
         assert!(
             state
@@ -3513,6 +3917,7 @@ mod tests {
                 .await
                 .is_none()
         );
+        assert_eq!(quota_snapshot_row_count(&state).await, 0);
         let _ = std::fs::remove_file(config_path);
     }
 }

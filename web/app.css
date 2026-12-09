@@ -421,6 +421,7 @@ button:disabled { cursor: not-allowed; opacity: .56; }
 .quota-state.disabled { color: var(--muted); }
 .quota-state.cooldown { color: var(--amber); }
 .quota-number { font: 11px var(--mono); white-space: nowrap; }
+.quota-stale { display: block; margin-top: 4px; color: var(--amber); font: 9px/1.4 var(--mono); }
 
 .price-settings { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
 .price-settings-copy { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 15px; }

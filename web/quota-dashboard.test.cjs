@@ -63,6 +63,21 @@ test('keeps providers without standard quota headers visible as no snapshot', ()
   assert.match(result.rows[0], /Disabled/);
 });
 
+test('marks stale quota snapshots as visible but ignored for quota routing', () => {
+  const result = buildDashboard([{
+    name: 'Restored provider', enabled: true,
+    quota_status: {
+      remaining: 0, limit: 20,
+      updated_at: new Date(now - 301_000).toISOString(),
+      stale: true,
+    },
+  }], now);
+
+  assert.equal(result.reportedCount, 1);
+  assert.match(result.rows[0], /0 \/ 20/);
+  assert.match(result.rows[0], /STALE · IGNORED FOR QUOTA ROUTING/);
+});
+
 test('shows provider and account snapshots separately without inheriting provider quota', () => {
   const result = buildDashboard([{
     name: 'Shared lane', enabled: true, tier: 'cheap', priority: 1,

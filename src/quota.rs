@@ -1,12 +1,13 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
-use serde::Serialize;
-use std::time::Duration;
+use serde::{Deserialize, Serialize};
+use std::{ops::Deref, time::Duration};
 
 const MAX_RESET_SECONDS: u64 = 365 * 24 * 60 * 60;
 const MAX_EXHAUSTION_SECONDS: u64 = 300;
+const MAX_SNAPSHOT_AGE_SECONDS: i64 = 300;
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct QuotaMetric {
     pub limit: Option<u64>,
     pub remaining: Option<u64>,
@@ -31,7 +32,7 @@ impl QuotaMetric {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct QuotaStatus {
     /// Generic RateLimit metadata retained for compatibility and conservative routing checks.
     pub limit: Option<u64>,
@@ -44,11 +45,70 @@ pub struct QuotaStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<QuotaMetric>,
     pub updated_at: Option<DateTime<Utc>>,
-    #[serde(skip_serializing)]
+    #[serde(skip)]
     exhausted_until: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct QuotaStatusView {
+    #[serde(flatten)]
+    status: QuotaStatus,
+    pub stale: bool,
+}
+
+impl Deref for QuotaStatusView {
+    type Target = QuotaStatus;
+
+    fn deref(&self) -> &Self::Target {
+        &self.status
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct StoredQuotaStatus {
+    status: QuotaStatus,
+    exhausted_until: Option<DateTime<Utc>>,
+}
+
+impl StoredQuotaStatus {
+    pub(crate) fn from_status(status: &QuotaStatus) -> Self {
+        Self {
+            status: status.clone(),
+            exhausted_until: status.exhausted_until,
+        }
+    }
+
+    pub(crate) fn into_status(mut self) -> Option<QuotaStatus> {
+        let updated_at = self.status.updated_at?;
+        if self.status.is_empty()
+            || self.exhausted_until.is_some_and(|expires_at| {
+                updated_at
+                    .checked_add_signed(ChronoDuration::seconds(MAX_EXHAUSTION_SECONDS as i64))
+                    .is_none_or(|latest| expires_at > latest)
+            })
+        {
+            return None;
+        }
+        self.status.exhausted_until = self.exhausted_until;
+        Some(self.status)
+    }
+}
+
 impl QuotaStatus {
+    pub fn is_stale_at(&self, now: DateTime<Utc>) -> bool {
+        self.updated_at.is_none_or(|updated_at| {
+            let age = now.signed_duration_since(updated_at);
+            age < ChronoDuration::zero() || age > ChronoDuration::seconds(MAX_SNAPSHOT_AGE_SECONDS)
+        })
+    }
+
+    pub fn view(&self, now: DateTime<Utc>) -> QuotaStatusView {
+        QuotaStatusView {
+            status: self.clone(),
+            stale: self.is_stale_at(now),
+        }
+    }
+
     /// Merge valid generic, OpenAI, or Anthropic rate-limit fields into the latest snapshot.
     /// Missing or malformed fields do not erase previously observed values. Vendor-specific
     /// metrics are telemetry only; routing exhaustion checks still require generic headers.

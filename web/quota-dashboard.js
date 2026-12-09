@@ -86,7 +86,10 @@
       const kind = account ? `Account · ${provider.name || 'Unnamed provider'}` : `Provider lane · ${tier} · priority ${Number(provider.priority || 0)}`;
       const accountState = account ? { ...state, label: state.label === 'Enabled' ? 'Available' : state.label } : state;
       const observed = reported(source) ? new Date(status.updated_at).toLocaleString() : 'No snapshot';
-      return `<tr><td><strong>${escapeHtml(name)}</strong><small>${escapeHtml(kind)}</small></td><td><span class="quota-state ${state.className}">${escapeHtml(accountState.label)}</span></td><td class="quota-number">${escapeHtml(quotaSummary(status))}</td><td>${deadlines.length ? escapeHtml(deadlines.join(' · ')) : 'Not reported'}</td><td>${escapeHtml(observed)}</td></tr>`;
+      const freshness = status.stale === true
+        ? '<small class="quota-stale">STALE · IGNORED FOR QUOTA ROUTING</small>'
+        : '';
+      return `<tr><td><strong>${escapeHtml(name)}</strong><small>${escapeHtml(kind)}</small></td><td><span class="quota-state ${state.className}">${escapeHtml(accountState.label)}</span></td><td class="quota-number">${escapeHtml(quotaSummary(status))}</td><td>${deadlines.length ? escapeHtml(deadlines.join(' · ')) : 'Not reported'}</td><td>${escapeHtml(observed)}${freshness}</td></tr>`;
     });
     return { providerCount: lanes.length, reportedCount, cooldownCount, rows };
   }

@@ -1,4 +1,4 @@
-use crate::quota::QuotaStatus;
+use crate::quota::QuotaStatusView;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -323,7 +323,7 @@ pub struct AccountSummary {
     pub oauth_configured: bool,
     pub cooldown_remaining_seconds: Option<u64>,
     pub consecutive_failures: u32,
-    pub quota_status: Option<QuotaStatus>,
+    pub quota_status: Option<QuotaStatusView>,
 }
 
 impl From<&CredentialAccount> for AccountSummary {
@@ -383,7 +383,7 @@ pub struct ProviderSummary {
     pub account_selection: AccountSelection,
     pub cooldown_remaining_seconds: Option<u64>,
     pub consecutive_failures: u32,
-    pub quota_status: Option<QuotaStatus>,
+    pub quota_status: Option<QuotaStatusView>,
 }
 
 impl From<&Provider> for ProviderSummary {

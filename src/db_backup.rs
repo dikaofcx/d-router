@@ -31,6 +31,7 @@ const USAGE_COLUMNS: &[&str] = &[
     "duration_ms",
 ];
 const MODEL_PRICE_COLUMNS: &[&str] = &["model", "input_usd_per_million", "output_usd_per_million"];
+const QUOTA_SNAPSHOT_COLUMNS: &[&str] = &["scope", "provider_id", "account_id", "snapshot_json"];
 const USAGE_INDEXES: &[&str] = &[
     "usage_events_request_id_idx",
     "usage_events_at_idx",
@@ -234,17 +235,24 @@ fn copy_database(source: &Connection, destination_path: &Path) -> Result<()> {
 }
 
 fn schema_is_current(connection: &Connection) -> Result<bool> {
-    if !table_exists(connection, "usage_events")? || !table_exists(connection, "model_prices")? {
+    if !table_exists(connection, "usage_events")?
+        || !table_exists(connection, "model_prices")?
+        || !table_exists(connection, "quota_snapshots")?
+    {
         return Ok(false);
     }
     let usage_columns = table_columns(connection, "usage_events")?;
     let price_columns = table_columns(connection, "model_prices")?;
+    let quota_columns = table_columns(connection, "quota_snapshots")?;
     if !USAGE_COLUMNS
         .iter()
         .all(|column| usage_columns.iter().any(|item| item == column))
         || !MODEL_PRICE_COLUMNS
             .iter()
             .all(|column| price_columns.iter().any(|item| item == column))
+        || !QUOTA_SNAPSHOT_COLUMNS
+            .iter()
+            .all(|column| quota_columns.iter().any(|item| item == column))
     {
         return Ok(false);
     }
@@ -273,6 +281,7 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
     let sql = match table {
         "usage_events" => "PRAGMA table_info(usage_events)",
         "model_prices" => "PRAGMA table_info(model_prices)",
+        "quota_snapshots" => "PRAGMA table_info(quota_snapshots)",
         _ => anyhow::bail!("Unknown D-router table '{table}'"),
     };
     let mut statement = connection.prepare(sql)?;
@@ -290,7 +299,9 @@ fn has_user_tables(connection: &Connection) -> Result<bool> {
 }
 
 fn has_d_router_tables(connection: &Connection) -> Result<bool> {
-    Ok(table_exists(connection, "usage_events")? || table_exists(connection, "model_prices")?)
+    Ok(table_exists(connection, "usage_events")?
+        || table_exists(connection, "model_prices")?
+        || table_exists(connection, "quota_snapshots")?)
 }
 
 fn verify_integrity(connection: &Connection) -> Result<()> {
