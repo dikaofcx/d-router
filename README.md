@@ -95,6 +95,8 @@ embedder=text-embedding-3-small | embeddings
 tool-model=gpt-4.1 | tools, streaming, structured_output
 ```
 
+Alias publik harus unik di dalam satu provider; spasi di awal dan akhir diabaikan saat validasi.
+
 Sisi kiri adalah nama publik yang dipakai client; sisi kanan adalah ID model di provider. Sufiks setelah `|` menyatakan capability yang didukung: `tools`, `streaming`, `structured_output`, atau `embeddings`. Mapping tanpa sufiks dianggap belum diketahui dan tetap menjadi kandidat fallback; `| -` menyatakan daftar capability kosong. Saat request memerlukan capability tertentu, mapping yang mendeklarasikan semuanya dicoba lebih dulu, mapping yang diketahui tidak cocok dilewati, dan mapping tanpa deklarasi tetap dapat dipakai sebagai fallback. Deklarasi ini tidak diverifikasi otomatis terhadap provider. Base URL remote harus HTTPS. Provider dengan tier sama dan prioritas sama dirotasi; urutan fallback adalah **Subscription → Cheap → Free**, kemudian nilai prioritas yang lebih kecil dicoba lebih dulu. Maksimal percobaan dapat diatur di dashboard.
 
 Sebelum request chat, test, discovery model, atau pertukaran token OAuth, D-router memeriksa semua alamat hasil DNS dan mengunci koneksi ke alamat yang lolos. Endpoint remote harus mengarah hanya ke IP publik; loopback seperti `http://localhost:11434` tetap diizinkan untuk Ollama lokal, tetapi hostname campuran, IP privat non-loopback, redirect, dan proxy sistem ditolak agar request/kredensial tidak dialihkan ke jaringan internal. Endpoint private di jaringan LAN belum didukung.

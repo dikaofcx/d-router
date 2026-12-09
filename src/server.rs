@@ -1090,6 +1090,18 @@ async fn create_provider(
             "invalid_request_error",
         );
     }
+    let aliases: HashSet<_> = input
+        .models
+        .iter()
+        .map(|model| model.alias.trim())
+        .collect();
+    if aliases.len() != input.models.len() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Model aliases must be unique",
+            "invalid_request_error",
+        );
+    }
     if let Err(message) = validate_base_url(base_url) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -8245,6 +8257,34 @@ mod tests {
                 .to_string()
                 .contains("preserved-provider-secret")
         );
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn provider_creation_rejects_duplicate_trimmed_model_aliases() {
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-provider-create-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            combo_config("https://provider.example/v1", Vec::new()),
+            config_path.clone(),
+        );
+        let input = json!({
+            "name":"Duplicate aliases",
+            "base_url":"https://new-provider.example/v1",
+            "models":[
+                {"alias":"shared","upstream":"first-model","capabilities":["streaming"]},
+                {"alias":" shared ","upstream":"second-model","capabilities":["embeddings"]}
+            ]
+        });
+
+        let response = app(state.clone())
+            .oneshot(json_request("POST", "/api/providers", &input))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["message"], "Model aliases must be unique");
+        assert_eq!(state.config_snapshot().await.providers.len(), 2);
         let _ = std::fs::remove_file(config_path);
     }
 
