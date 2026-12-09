@@ -27,6 +27,9 @@ const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MODEL_DISCOVERY_CACHE_LIMIT: usize = 256;
 const QUOTA_PROVIDER_SCOPE: &str = "provider";
 const QUOTA_ACCOUNT_SCOPE: &str = "account";
+const LOCAL_ADMISSION_STATE_TTL: Duration = Duration::from_secs(600);
+const LOCAL_ADMISSION_MAX_RPM: u32 = 1_000_000;
+const LOCAL_ADMISSION_MAX_BURST: u32 = 1_000;
 
 struct ModelDiscoveryCacheEntry {
     models: Vec<String>,
@@ -154,6 +157,63 @@ impl ApiRateLimiter {
         None
     }
 }
+
+#[derive(Clone, Debug)]
+struct GcraState {
+    theoretical_arrival: Instant,
+    last_touched: Instant,
+}
+
+#[derive(Default)]
+struct LocalAdmissionLimiter {
+    buckets: HashMap<(String, String, String), GcraState>,
+}
+
+impl LocalAdmissionLimiter {
+    fn admit(
+        &mut self,
+        key: (String, String, String),
+        requests_per_minute: u32,
+        burst: u32,
+        now: Instant,
+    ) -> Option<u64> {
+        if requests_per_minute == 0 {
+            return Some(60);
+        }
+        self.buckets.retain(|_, state| {
+            state.theoretical_arrival > now
+                || now.saturating_duration_since(state.last_touched) < LOCAL_ADMISSION_STATE_TTL
+        });
+        let limit = requests_per_minute.min(LOCAL_ADMISSION_MAX_RPM);
+        let burst = burst.clamp(1, LOCAL_ADMISSION_MAX_BURST);
+        let interval = Duration::from_nanos(60_000_000_000 / u64::from(limit));
+        let burst_tolerance = interval.saturating_mul(burst.saturating_sub(1));
+        let state = self.buckets.entry(key).or_insert(GcraState {
+            theoretical_arrival: now,
+            last_touched: now,
+        });
+        let allow_at = state
+            .theoretical_arrival
+            .checked_sub(burst_tolerance)
+            .unwrap_or(now);
+        state.last_touched = now;
+        if now < allow_at {
+            return Some(ceil_seconds(allow_at.saturating_duration_since(now)).max(1));
+        }
+        state.theoretical_arrival = state.theoretical_arrival.max(now) + interval;
+        None
+    }
+
+    fn remove_account(&mut self, provider_id: &str, account_id: &str) {
+        self.buckets
+            .retain(|(provider, account, _), _| provider != provider_id || account != account_id);
+    }
+
+    fn remove_provider(&mut self, provider_id: &str) {
+        self.buckets
+            .retain(|(provider, _, _), _| provider != provider_id);
+    }
+}
 #[derive(Clone)]
 pub struct AppState(pub Arc<InnerState>);
 
@@ -229,6 +289,7 @@ pub struct InnerState {
     quota_status: Mutex<HashMap<String, QuotaStatus>>,
     account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
     api_rate_limiter: Mutex<ApiRateLimiter>,
+    local_admission_limiter: Mutex<LocalAdmissionLimiter>,
     model_discovery_cache: Mutex<HashMap<String, ModelDiscoveryCacheEntry>>,
     oauth_refresh_locks: Mutex<OAuthRefreshLockMap>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
@@ -285,6 +346,7 @@ impl AppState {
             quota_status: Mutex::new(quota_status),
             account_quota_status: Mutex::new(account_quota_status),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
@@ -309,6 +371,7 @@ impl AppState {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
@@ -513,6 +576,25 @@ impl AppState {
             .admit(key_id, *limit, Instant::now())
     }
 
+    pub async fn local_admission_delay(
+        &self,
+        provider_id: &str,
+        account: &CredentialAccount,
+        model_alias: &str,
+    ) -> Option<u64> {
+        let requests_per_minute = account.admission_requests_per_minute?;
+        self.0.local_admission_limiter.lock().await.admit(
+            (
+                provider_id.to_owned(),
+                account.id.clone(),
+                model_alias.to_owned(),
+            ),
+            requests_per_minute,
+            account.admission_burst.unwrap_or(1),
+            Instant::now(),
+        )
+    }
+
     pub async fn save_config(&self, config: AppConfig) -> anyhow::Result<()> {
         persist(&self.0.config_path, &config)?;
         *self.0.config.write().await = config;
@@ -535,6 +617,11 @@ impl AppState {
         self.save_config(cfg).await?;
         self.0.cooldowns.lock().await.remove(id);
         self.0.quota_status.lock().await.remove(id);
+        self.0
+            .local_admission_limiter
+            .lock()
+            .await
+            .remove_provider(id);
         self.0
             .account_quota_status
             .lock()
@@ -584,6 +671,11 @@ impl AppState {
         *existing = account;
         self.save_config(cfg).await?;
         self.0
+            .local_admission_limiter
+            .lock()
+            .await
+            .remove_account(provider_id, &account_id);
+        self.0
             .account_cooldowns
             .lock()
             .await
@@ -614,6 +706,11 @@ impl AppState {
             return Ok(false);
         }
         self.save_config(cfg).await?;
+        self.0
+            .local_admission_limiter
+            .lock()
+            .await
+            .remove_account(provider_id, account_id);
         self.0
             .account_cooldowns
             .lock()
@@ -2258,6 +2355,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn local_admission_gcra_scopes_limits_and_allows_configured_burst() {
+        let mut limiter = LocalAdmissionLimiter::default();
+        let start = Instant::now();
+        let key = (
+            "provider-a".to_owned(),
+            "account-a".to_owned(),
+            "model-a".to_owned(),
+        );
+        assert_eq!(limiter.admit(key.clone(), 60, 1, start), None);
+        assert_eq!(limiter.admit(key.clone(), 60, 1, start), Some(1));
+        assert_eq!(
+            limiter.admit(
+                (
+                    "provider-a".to_owned(),
+                    "account-a".to_owned(),
+                    "model-b".to_owned()
+                ),
+                60,
+                1,
+                start,
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.admit(
+                (
+                    "provider-a".to_owned(),
+                    "account-b".to_owned(),
+                    "model-a".to_owned()
+                ),
+                60,
+                1,
+                start,
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.admit(
+                (
+                    "provider-b".to_owned(),
+                    "account-a".to_owned(),
+                    "model-a".to_owned()
+                ),
+                60,
+                1,
+                start,
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.admit(key, 60, 1, start + Duration::from_secs(1)),
+            None
+        );
+
+        let burst_key = (
+            "provider-c".to_owned(),
+            "account-c".to_owned(),
+            "model-c".to_owned(),
+        );
+        assert_eq!(limiter.admit(burst_key.clone(), 30, 2, start), None);
+        assert_eq!(limiter.admit(burst_key.clone(), 30, 2, start), None);
+        assert_eq!(limiter.admit(burst_key.clone(), 30, 2, start), Some(2));
+        assert_eq!(
+            limiter.admit(burst_key, 30, 2, start + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            limiter.admit(("p".into(), "a".into(), "m".into()), 0, 1, start),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn local_admission_stale_cleanup_preserves_unreplenished_burst_debt() {
+        let mut limiter = LocalAdmissionLimiter::default();
+        let start = Instant::now();
+        let large_burst = ("provider".into(), "large-burst".into(), "model".into());
+        let fully_refilled = ("provider".into(), "refilled".into(), "model".into());
+
+        for _ in 0..20 {
+            assert_eq!(limiter.admit(large_burst.clone(), 1, 20, start), None);
+        }
+        assert_eq!(limiter.admit(fully_refilled.clone(), 60, 1, start), None);
+
+        let after_idle = start + Duration::from_secs(11 * 60);
+        assert_eq!(limiter.admit(large_burst.clone(), 1, 20, after_idle), None);
+        assert!(!limiter.buckets.contains_key(&fully_refilled));
+        for _ in 0..10 {
+            assert_eq!(limiter.admit(large_burst.clone(), 1, 20, after_idle), None);
+        }
+        assert_eq!(
+            limiter.admit(large_burst.clone(), 1, 20, after_idle),
+            Some(60)
+        );
+    }
+
     fn test_provider(id: &str) -> Provider {
         Provider {
             id: id.to_owned(),
@@ -2295,6 +2489,7 @@ mod tests {
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
@@ -2322,6 +2517,7 @@ mod tests {
             quota_status: Mutex::new(quota_status),
             account_quota_status: Mutex::new(account_quota_status),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
+            local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
@@ -2391,6 +2587,8 @@ mod tests {
             name: id.to_owned(),
             enabled: true,
             priority,
+            admission_requests_per_minute: None,
+            admission_burst: None,
             api_key: Some(format!("secret-{id}")),
             oauth: None,
         }

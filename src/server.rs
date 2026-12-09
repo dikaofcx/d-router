@@ -905,6 +905,23 @@ fn validate_account_input(input: &AccountInput) -> Result<(), String> {
     {
         return Err("API key is too long or contains control characters".to_owned());
     }
+    if input
+        .admission_requests_per_minute
+        .is_some_and(|limit| !(1..=1_000_000).contains(&limit))
+    {
+        return Err(
+            "Local admission limit must be between 1 and 1,000,000 requests per minute".to_owned(),
+        );
+    }
+    if input
+        .admission_burst
+        .is_some_and(|burst| !(1..=1_000).contains(&burst))
+    {
+        return Err("Local admission burst must be between 1 and 1,000".to_owned());
+    }
+    if input.admission_requests_per_minute.is_none() && input.admission_burst.is_some() {
+        return Err("A local admission burst requires a requests-per-minute limit".to_owned());
+    }
     validate_oauth_config(input.oauth.as_ref())
 }
 
@@ -922,6 +939,8 @@ fn validate_embedded_accounts(accounts: &[CredentialAccount]) -> Result<(), Stri
             name: account.name.clone(),
             enabled: account.enabled,
             priority: account.priority,
+            admission_requests_per_minute: account.admission_requests_per_minute,
+            admission_burst: account.admission_burst,
             api_key: account.api_key.clone(),
             oauth: account.oauth.clone(),
         };
@@ -979,6 +998,8 @@ async fn create_account(
         name: input.name.trim().to_owned(),
         enabled: input.enabled,
         priority: input.priority,
+        admission_requests_per_minute: input.admission_requests_per_minute,
+        admission_burst: input.admission_burst,
         api_key: input.api_key.filter(|key| !key.trim().is_empty()),
         oauth: input.oauth,
     };
@@ -1041,6 +1062,8 @@ async fn update_account(
     account.name = input.name.trim().to_owned();
     account.enabled = input.enabled;
     account.priority = input.priority;
+    account.admission_requests_per_minute = input.admission_requests_per_minute;
+    account.admission_burst = input.admission_burst;
     if let Some(key) = input.api_key.filter(|key| !key.trim().is_empty()) {
         account.api_key = Some(key.trim().to_owned());
     }
@@ -2580,6 +2603,7 @@ async fn execute_embeddings_inner(
     let mut last_error = String::from("All configured providers failed");
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_retry_after_seconds = retry_after_seconds;
+    let mut local_admission_retry_after = None;
     let mut tried = 0usize;
     let mut blocked_providers = HashSet::new();
     let mut blocked_members = HashSet::new();
@@ -2590,6 +2614,14 @@ async fn execute_embeddings_inner(
         if blocked_providers.contains(&provider.id)
             || blocked_members.contains(&(provider.id.clone(), mapping.alias.clone()))
         {
+            continue;
+        }
+        if let Some(seconds) = state
+            .local_admission_delay(&provider.id, &account, &mapping.alias)
+            .await
+        {
+            local_admission_retry_after =
+                Some(local_admission_retry_after.map_or(seconds, |old: u64| old.min(seconds)));
             continue;
         }
         tried += 1;
@@ -2851,6 +2883,9 @@ async fn execute_embeddings_inner(
         return Json(response_body).into_response();
     }
     if tried == 0 {
+        if let Some(seconds) = local_admission_retry_after {
+            return local_admission_error(seconds);
+        }
         last_error = "No provider attempts were made".to_owned();
     }
     let mut response = error(last_status, last_error, "upstream_error");
@@ -3067,6 +3102,7 @@ async fn execute_chat_inner(
     let mut last_error = String::from("All configured providers failed");
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_retry_after_seconds = retry_after_seconds;
+    let mut local_admission_retry_after = None;
     let mut tried = 0usize;
     let mut blocked_providers = std::collections::HashSet::new();
     let mut blocked_members = std::collections::HashSet::new();
@@ -3078,6 +3114,14 @@ async fn execute_chat_inner(
         if blocked_providers.contains(&provider.id)
             || blocked_members.contains(&(provider.id.clone(), mapping.alias.clone()))
         {
+            continue;
+        }
+        if let Some(seconds) = state
+            .local_admission_delay(&provider.id, &account, &mapping.alias)
+            .await
+        {
+            local_admission_retry_after =
+                Some(local_admission_retry_after.map_or(seconds, |old: u64| old.min(seconds)));
             continue;
         }
         tried += 1;
@@ -3455,6 +3499,9 @@ async fn execute_chat_inner(
         return Json(response_body).into_response();
     }
     if tried == 0 {
+        if let Some(seconds) = local_admission_retry_after {
+            return local_admission_error(seconds);
+        }
         last_error = "No provider attempts were made".to_owned();
     }
     let mut response = error(last_status, last_error, "upstream_error");
@@ -3596,6 +3643,21 @@ fn cooldown_error(retry_after_seconds: u64) -> Response {
         "provider_cooldown",
     );
     set_retry_after(&mut response, seconds);
+    response
+}
+
+fn local_admission_error(retry_after_seconds: u64) -> Response {
+    let seconds = retry_after_seconds.max(1);
+    let mut response = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        format!(
+            "All eligible account/model lanes are locally rate-limited; retry in {seconds} seconds"
+        ),
+        "local_admission_limited",
+    );
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
     response
 }
 
@@ -4941,6 +5003,39 @@ mod tests {
         );
         assert!(validate_requests_per_minute(Some(0)).is_err());
         assert!(validate_requests_per_minute(Some(MAX_CLIENT_REQUESTS_PER_MINUTE + 1)).is_err());
+    }
+
+    #[test]
+    fn local_admission_policy_validation_requires_bounded_positive_values() {
+        let mut input = AccountInput {
+            name: "Primary".to_owned(),
+            enabled: true,
+            priority: 0,
+            admission_requests_per_minute: None,
+            admission_burst: None,
+            api_key: None,
+            oauth: None,
+        };
+        assert!(validate_account_input(&input).is_ok());
+
+        input.admission_requests_per_minute = Some(1);
+        input.admission_burst = Some(1);
+        assert!(validate_account_input(&input).is_ok());
+        input.admission_requests_per_minute = Some(1_000_000);
+        input.admission_burst = Some(1_000);
+        assert!(validate_account_input(&input).is_ok());
+
+        input.admission_requests_per_minute = Some(0);
+        assert!(validate_account_input(&input).is_err());
+        input.admission_requests_per_minute = Some(1_000_001);
+        assert!(validate_account_input(&input).is_err());
+        input.admission_requests_per_minute = Some(1);
+        input.admission_burst = Some(0);
+        assert!(validate_account_input(&input).is_err());
+        input.admission_burst = Some(1_001);
+        assert!(validate_account_input(&input).is_err());
+        input.admission_requests_per_minute = None;
+        assert!(validate_account_input(&input).is_err());
     }
 
     #[test]
@@ -6739,6 +6834,8 @@ mod tests {
                 name: "Rejected key".into(),
                 enabled: true,
                 priority: 0,
+                admission_requests_per_minute: None,
+                admission_burst: None,
                 api_key: Some("bad-account-secret".into()),
                 oauth: None,
             },
@@ -6747,6 +6844,8 @@ mod tests {
                 name: "Backup key".into(),
                 enabled: true,
                 priority: 1,
+                admission_requests_per_minute: None,
+                admission_burst: None,
                 api_key: Some("good-account-secret".into()),
                 oauth: None,
             },
@@ -6772,6 +6871,8 @@ mod tests {
             name: "OAuth account".to_owned(),
             enabled: true,
             priority: 0,
+            admission_requests_per_minute: None,
+            admission_burst: None,
             api_key: None,
             oauth: Some(OAuthConfig {
                 access_token: Some("rejected-access-token".to_owned()),
@@ -7224,6 +7325,108 @@ mod tests {
         assert!(body.contains("[redacted]"));
         assert!(!body.contains("bad-account-secret"));
         assert!(!body.contains("good-account-secret"));
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn local_admission_skips_limited_accounts_then_returns_retry_after_for_chat_and_embeddings()
+     {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream_calls = calls.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_account_chat))
+                    .route("/v1/embeddings", post(mock_account_embeddings))
+                    .with_state(AccountMockState {
+                        calls: upstream_calls,
+                        reject_all: false,
+                    }),
+            )
+            .await
+            .unwrap();
+        });
+        let mut config = multi_account_config(&format!("http://{address}/v1"));
+        config.max_attempts = 1;
+        config.providers[0].accounts[0].api_key = Some("first-account-secret".to_owned());
+        for account in &mut config.providers[0].accounts {
+            account.admission_requests_per_minute = Some(1);
+            account.admission_burst = Some(1);
+        }
+        config.providers[0].models.push(ModelMapping {
+            alias: "account-embedding-model".to_owned(),
+            upstream: "upstream-embedding-model".to_owned(),
+            capabilities: Some(vec![ModelCapability::Embeddings]),
+        });
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let first = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"account-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let fallback = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"account-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        let limited = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"account-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "60");
+        assert_eq!(
+            response_json(limited).await["error"]["type"],
+            "local_admission_limited"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["first-account-secret", "good-account-secret"]
+        );
+
+        for expected_status in [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let response = app(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/v1/embeddings",
+                    &json!({"model":"account-embedding-model","input":"hello"}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status);
+            if expected_status == StatusCode::TOO_MANY_REQUESTS {
+                assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+            }
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "first-account-secret",
+                "good-account-secret",
+                "first-account-secret",
+                "good-account-secret"
+            ]
+        );
         upstream.abort();
     }
 
@@ -9945,7 +10148,7 @@ mod tests {
             .oneshot(json_request(
                 "POST",
                 "/api/providers/p-openai/accounts",
-                &json!({"name":"Second key","api_key":"new-account-secret","priority":1}),
+                &json!({"name":"Second key","api_key":"new-account-secret","priority":1,"admission_requests_per_minute":80,"admission_burst":3}),
             ))
             .await
             .unwrap();
@@ -9954,7 +10157,16 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let edited = app(state.clone()).oneshot(json_request("PUT", &format!("/api/providers/p-openai/accounts/{account_id}"), &json!({"name":"Rotated key","api_key":"rotated-account-secret","priority":-1,"enabled":false}))).await.unwrap();
+        let invalid_policy = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/p-openai/accounts",
+                &json!({"name":"Invalid burst","api_key":"unused-secret","admission_burst":2}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_policy.status(), StatusCode::BAD_REQUEST);
+        let edited = app(state.clone()).oneshot(json_request("PUT", &format!("/api/providers/p-openai/accounts/{account_id}"), &json!({"name":"Rotated key","api_key":"rotated-account-secret","priority":-1,"enabled":false,"admission_requests_per_minute":120,"admission_burst":5}))).await.unwrap();
         assert_eq!(edited.status(), StatusCode::OK);
         let selection = app(state.clone())
             .oneshot(json_request(
@@ -9993,6 +10205,8 @@ mod tests {
         assert_eq!(edited_account["name"], "Rotated key");
         assert_eq!(edited_account["enabled"], false);
         assert_eq!(edited_account["has_api_key"], true);
+        assert_eq!(edited_account["admission_requests_per_minute"], 120);
+        assert_eq!(edited_account["admission_burst"], 5);
         let listed_text = listed.to_string();
         for secret in [
             "legacy-account-secret",

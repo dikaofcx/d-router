@@ -1546,7 +1546,10 @@
     const cooldown = Number(account.cooldown_remaining_seconds || 0);
     const auth = account.oauth_enabled ? 'OAuth credentials' : (account.oauth_configured ? 'OAuth setup' : (account.has_api_key ? 'API key saved' : 'No API key'));
     const state = cooldown > 0 ? `cooldown · ${cooldown}s` : (account.enabled ? 'enabled' : 'disabled');
-    return `<article class="account-row"><div class="account-row-copy"><strong>${escapeHtml(account.name)}</strong><small>${escapeHtml(auth)} · ${escapeHtml(state)} · priority ${Number(account.priority || 0)}</small>${quotaMarkup(account.quota_status)}</div><div class="account-row-actions"><button class="mini-button edit-account" type="button" data-id="${escapeHtml(account.id)}">Edit</button><button class="mini-button danger delete-account" type="button" data-id="${escapeHtml(account.id)}" aria-label="Delete account ${escapeHtml(account.name)}">Delete</button></div></article>`;
+    const admission = account.admission_requests_per_minute == null
+      ? 'no local limit'
+      : `local ${Number(account.admission_requests_per_minute)} rpm · burst ${Number(account.admission_burst || 1)}`;
+    return `<article class="account-row"><div class="account-row-copy"><strong>${escapeHtml(account.name)}</strong><small>${escapeHtml(auth)} · ${escapeHtml(state)} · priority ${Number(account.priority || 0)} · ${escapeHtml(admission)}</small>${quotaMarkup(account.quota_status)}</div><div class="account-row-actions"><button class="mini-button edit-account" type="button" data-id="${escapeHtml(account.id)}">Edit</button><button class="mini-button danger delete-account" type="button" data-id="${escapeHtml(account.id)}" aria-label="Delete account ${escapeHtml(account.name)}">Delete</button></div></article>`;
   }
 
   function resetAccountForm() {
@@ -1587,6 +1590,8 @@
     editingAccountId = id;
     accountForm.elements.name.value = account.name;
     accountForm.elements.priority.value = String(account.priority || 0);
+    accountForm.elements.admission_requests_per_minute.value = account.admission_requests_per_minute ?? '';
+    accountForm.elements.admission_burst.value = account.admission_burst ?? '';
     accountForm.elements.enabled.checked = Boolean(account.enabled);
     accountForm.elements.api_key.value = '';
     $('#account-form-title').textContent = `Edit · ${account.name}`;
@@ -1604,6 +1609,8 @@
       name: String(data.get('name') || '').trim(),
       enabled: accountForm.elements.enabled.checked,
       priority: Number(data.get('priority') || 0),
+      admission_requests_per_minute: String(data.get('admission_requests_per_minute') || '').trim() ? Number(data.get('admission_requests_per_minute')) : null,
+      admission_burst: String(data.get('admission_burst') || '').trim() ? Number(data.get('admission_burst')) : null,
     };
     const key = String(data.get('api_key') || '').trim();
     if (key) payload.api_key = key;

@@ -317,6 +317,8 @@
           <label>Account name<input name="name" required maxlength="80" placeholder="e.g. Personal key"></label>
           <label>Priority<input name="priority" type="number" value="0" min="-100" max="100"><small>Lower numbers are tried first in priority mode.</small></label>
           <label class="span-two">API key<input name="api_key" type="password" autocomplete="new-password" placeholder="Leave blank to keep the saved key"><small id="account-secret-note">Required when creating an API-key account. Never shown after saving.</small></label>
+          <label>Local requests / min <span class="optional">OPTIONAL</span><input name="admission_requests_per_minute" type="number" min="1" max="1000000" step="1" inputmode="numeric" placeholder="No local limit"><small>Shared by clients; enforced separately for each model on this account.</small></label>
+          <label>Local burst <span class="optional">OPTIONAL</span><input name="admission_burst" type="number" min="1" max="1000" step="1" inputmode="numeric" placeholder="1"><small>Immediate starts allowed; defaults to 1 when a limit is set.</small></label>
           <label class="account-enabled"><input name="enabled" type="checkbox" checked> Use this account for routing</label>
         </div>
         <div id="account-form-error" class="form-error" role="alert"></div>

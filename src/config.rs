@@ -100,6 +100,10 @@ pub struct CredentialAccount {
     pub name: String,
     pub enabled: bool,
     pub priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_requests_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_burst: Option<u32>,
     pub api_key: Option<String>,
     pub oauth: Option<OAuthConfig>,
 }
@@ -111,6 +115,8 @@ impl Default for CredentialAccount {
             name: "Account".to_owned(),
             enabled: true,
             priority: 0,
+            admission_requests_per_minute: None,
+            admission_burst: None,
             api_key: None,
             oauth: None,
         }
@@ -124,6 +130,8 @@ impl CredentialAccount {
             name: "Default account".to_owned(),
             enabled: true,
             priority: 0,
+            admission_requests_per_minute: None,
+            admission_burst: None,
             api_key,
             oauth,
         }
@@ -318,6 +326,8 @@ pub struct AccountSummary {
     pub name: String,
     pub enabled: bool,
     pub priority: i32,
+    pub admission_requests_per_minute: Option<u32>,
+    pub admission_burst: Option<u32>,
     pub has_api_key: bool,
     pub oauth_enabled: bool,
     pub oauth_configured: bool,
@@ -333,6 +343,8 @@ impl From<&CredentialAccount> for AccountSummary {
             name: account.name.clone(),
             enabled: account.enabled,
             priority: account.priority,
+            admission_requests_per_minute: account.admission_requests_per_minute,
+            admission_burst: account.admission_burst,
             has_api_key: account.api_key.as_deref().is_some_and(|v| !v.is_empty()),
             oauth_enabled: account.oauth.as_ref().is_some_and(|oauth| {
                 oauth.access_token.as_deref().is_some_and(|v| !v.is_empty())
@@ -438,6 +450,10 @@ pub struct AccountInput {
     pub enabled: bool,
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub admission_requests_per_minute: Option<u32>,
+    #[serde(default)]
+    pub admission_burst: Option<u32>,
     #[serde(default)]
     pub api_key: Option<String>,
     #[serde(default)]
