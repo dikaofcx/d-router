@@ -44,6 +44,18 @@ pub struct QuotaStatus {
     pub requests: Option<QuotaMetric>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<QuotaMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_tokens: Option<QuotaMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<QuotaMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<QuotaMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_input_tokens: Option<QuotaMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_output_tokens: Option<QuotaMetric>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(skip)]
     exhausted_until: Option<DateTime<Utc>>,
@@ -185,6 +197,47 @@ impl QuotaStatus {
                 now,
             )
         });
+        let project_tokens = parse_vendor_metric(
+            headers,
+            "x-ratelimit-limit-project-tokens",
+            "x-ratelimit-remaining-project-tokens",
+            "x-ratelimit-reset-project-tokens",
+            ResetFormat::Duration,
+            now,
+        );
+        let input_tokens = parse_vendor_metric(
+            headers,
+            "anthropic-ratelimit-input-tokens-limit",
+            "anthropic-ratelimit-input-tokens-remaining",
+            "anthropic-ratelimit-input-tokens-reset",
+            ResetFormat::Rfc3339,
+            now,
+        );
+        let output_tokens = parse_vendor_metric(
+            headers,
+            "anthropic-ratelimit-output-tokens-limit",
+            "anthropic-ratelimit-output-tokens-remaining",
+            "anthropic-ratelimit-output-tokens-reset",
+            ResetFormat::Rfc3339,
+            now,
+        );
+        let priority_input_tokens = parse_vendor_metric(
+            headers,
+            "anthropic-priority-input-tokens-limit",
+            "anthropic-priority-input-tokens-remaining",
+            "anthropic-priority-input-tokens-reset",
+            ResetFormat::Rfc3339,
+            now,
+        );
+        let priority_output_tokens = parse_vendor_metric(
+            headers,
+            "anthropic-priority-output-tokens-limit",
+            "anthropic-priority-output-tokens-remaining",
+            "anthropic-priority-output-tokens-reset",
+            ResetFormat::Rfc3339,
+            now,
+        );
+        let workspace_id = parse_workspace_id(headers);
 
         if let Some(metric) = requests {
             self.requests
@@ -196,6 +249,24 @@ impl QuotaStatus {
             self.tokens
                 .get_or_insert_with(QuotaMetric::default)
                 .merge(metric);
+            updated = true;
+        }
+        for (target, newer) in [
+            (&mut self.project_tokens, project_tokens),
+            (&mut self.input_tokens, input_tokens),
+            (&mut self.output_tokens, output_tokens),
+            (&mut self.priority_input_tokens, priority_input_tokens),
+            (&mut self.priority_output_tokens, priority_output_tokens),
+        ] {
+            if let Some(metric) = newer {
+                target
+                    .get_or_insert_with(QuotaMetric::default)
+                    .merge(metric);
+                updated = true;
+            }
+        }
+        if let Some(workspace_id) = workspace_id {
+            self.workspace_id = Some(workspace_id);
             updated = true;
         }
         if updated {
@@ -211,6 +282,24 @@ impl QuotaStatus {
             && self.retry_after_at.is_none()
             && self.requests.as_ref().is_none_or(QuotaMetric::is_empty)
             && self.tokens.as_ref().is_none_or(QuotaMetric::is_empty)
+            && self
+                .project_tokens
+                .as_ref()
+                .is_none_or(QuotaMetric::is_empty)
+            && self.input_tokens.as_ref().is_none_or(QuotaMetric::is_empty)
+            && self
+                .output_tokens
+                .as_ref()
+                .is_none_or(QuotaMetric::is_empty)
+            && self
+                .priority_input_tokens
+                .as_ref()
+                .is_none_or(QuotaMetric::is_empty)
+            && self
+                .priority_output_tokens
+                .as_ref()
+                .is_none_or(QuotaMetric::is_empty)
+            && self.workspace_id.is_none()
     }
 
     /// Vendor-specific dimensions are intentionally excluded: their scope may be model- or
@@ -249,6 +338,14 @@ fn parse_vendor_metric(
             .and_then(|value| parse_reset_at(value.trim(), reset_format, now)),
     };
     (!metric.is_empty()).then_some(metric)
+}
+
+fn parse_workspace_id(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get("anthropic-workspace-id")?.to_str().ok()?.trim();
+    (!value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)))
+    .then(|| value.to_owned())
 }
 
 fn parse_reset_at(value: &str, format: ResetFormat, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -456,6 +553,147 @@ mod tests {
             Some(now + ChronoDuration::minutes(2))
         );
         assert_eq!(status.exhaustion_retry_after(now), None);
+    }
+
+    #[test]
+    fn observes_project_input_output_and_priority_quota_scopes() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-ratelimit-limit-project-tokens",
+            HeaderValue::from_static("60000"),
+        );
+        headers.insert(
+            "x-ratelimit-remaining-project-tokens",
+            HeaderValue::from_static("57000"),
+        );
+        headers.insert(
+            "x-ratelimit-reset-project-tokens",
+            HeaderValue::from_static("3s"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-input-tokens-limit",
+            HeaderValue::from_static("40000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-input-tokens-remaining",
+            HeaderValue::from_static("12000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-input-tokens-reset",
+            HeaderValue::from_static("2026-12-06T10:02:00Z"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-output-tokens-limit",
+            HeaderValue::from_static("8000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-output-tokens-remaining",
+            HeaderValue::from_static("3000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-output-tokens-reset",
+            HeaderValue::from_static("2026-12-06T10:03:00Z"),
+        );
+        headers.insert(
+            "anthropic-priority-input-tokens-limit",
+            HeaderValue::from_static("20000"),
+        );
+        headers.insert(
+            "anthropic-priority-input-tokens-remaining",
+            HeaderValue::from_static("19000"),
+        );
+        headers.insert(
+            "anthropic-priority-input-tokens-reset",
+            HeaderValue::from_static("2026-12-06T10:01:00Z"),
+        );
+        headers.insert(
+            "anthropic-priority-output-tokens-remaining",
+            HeaderValue::from_static("750"),
+        );
+        headers.insert(
+            "anthropic-priority-output-tokens-reset",
+            HeaderValue::from_static("2026-12-06T10:04:00Z"),
+        );
+        headers.insert(
+            "anthropic-workspace-id",
+            HeaderValue::from_static("workspace-test-123"),
+        );
+
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&headers, now));
+        let project = status.project_tokens.as_ref().unwrap();
+        assert_eq!(project.limit, Some(60_000));
+        assert_eq!(project.remaining, Some(57_000));
+        assert_eq!(project.reset_at, Some(now + ChronoDuration::seconds(3)));
+        let input = status.input_tokens.as_ref().unwrap();
+        assert_eq!(input.remaining, Some(12_000));
+        assert_eq!(input.reset_at, Some(now + ChronoDuration::minutes(2)));
+        let output = status.output_tokens.as_ref().unwrap();
+        assert_eq!(output.limit, Some(8_000));
+        assert_eq!(output.reset_at, Some(now + ChronoDuration::minutes(3)));
+        let priority_input = status.priority_input_tokens.as_ref().unwrap();
+        assert_eq!(priority_input.remaining, Some(19_000));
+        assert_eq!(
+            priority_input.reset_at,
+            Some(now + ChronoDuration::minutes(1))
+        );
+        let priority_output = status.priority_output_tokens.as_ref().unwrap();
+        assert_eq!(priority_output.remaining, Some(750));
+        assert_eq!(
+            priority_output.reset_at,
+            Some(now + ChronoDuration::minutes(4))
+        );
+        assert_eq!(status.workspace_id.as_deref(), Some("workspace-test-123"));
+    }
+
+    #[test]
+    fn malformed_scoped_headers_do_not_erase_prior_values_or_accept_bad_workspace_ids() {
+        let now = Utc::now();
+        let mut valid = HeaderMap::new();
+        valid.insert(
+            "x-ratelimit-remaining-project-tokens",
+            HeaderValue::from_static("500"),
+        );
+        valid.insert(
+            "anthropic-workspace-id",
+            HeaderValue::from_static("workspace-valid"),
+        );
+        let mut status = QuotaStatus::default();
+        assert!(status.observe_headers(&valid, now));
+        let previous_update = status.updated_at;
+
+        let mut malformed = HeaderMap::new();
+        malformed.insert(
+            "x-ratelimit-remaining-project-tokens",
+            HeaderValue::from_static("0, 1"),
+        );
+        malformed.insert(
+            "anthropic-ratelimit-input-tokens-remaining",
+            HeaderValue::from_static("invalid"),
+        );
+        malformed.insert(
+            "anthropic-workspace-id",
+            HeaderValue::from_static("workspace bad"),
+        );
+        assert!(!status.observe_headers(&malformed, now + ChronoDuration::seconds(5)));
+        assert_eq!(status.project_tokens.as_ref().unwrap().remaining, Some(500));
+        assert_eq!(status.workspace_id.as_deref(), Some("workspace-valid"));
+        assert_eq!(status.updated_at, previous_update);
+    }
+
+    #[test]
+    fn older_persisted_quota_snapshots_deserialize_without_new_fields() {
+        let status: QuotaStatus = serde_json::from_str(
+            r#"{"limit":10,"remaining":5,"updated_at":"2026-12-06T10:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(status.remaining, Some(5));
+        assert!(status.project_tokens.is_none());
+        assert!(status.input_tokens.is_none());
+        assert!(status.workspace_id.is_none());
     }
 
     #[test]

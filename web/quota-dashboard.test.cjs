@@ -52,6 +52,34 @@ test('shows generic, request, and token windows without conflating their reset c
   assert.match(result.rows[0], /tokens reset 1m 30s/);
 });
 
+test('shows project, input/output, priority scopes, workspace identity, and separate reset clocks', () => {
+  const result = buildDashboard([{
+    name: 'Scoped quota lane', enabled: true,
+    quota_status: {
+      project_tokens: { remaining: 57_000, limit: 60_000, reset_at: new Date(now + 3_000).toISOString() },
+      input_tokens: { remaining: 12_000, limit: 40_000, reset_at: new Date(now + 120_000).toISOString() },
+      output_tokens: { remaining: 3_000, limit: 8_000, reset_at: new Date(now + 180_000).toISOString() },
+      priority_input_tokens: { remaining: 19_000, limit: 20_000, reset_at: new Date(now + 60_000).toISOString() },
+      priority_output_tokens: { remaining: 750, reset_at: new Date(now + 240_000).toISOString() },
+      workspace_id: '<workspace-123>',
+      updated_at: new Date(now - 1_000).toISOString(),
+    },
+  }], now);
+
+  assert.match(result.rows[0], /Project tokens 57,000 \/ 60,000/);
+  assert.match(result.rows[0], /Input tokens 12,000 \/ 40,000/);
+  assert.match(result.rows[0], /Output tokens 3,000 \/ 8,000/);
+  assert.match(result.rows[0], /Priority input tokens 19,000 \/ 20,000/);
+  assert.match(result.rows[0], /Priority output tokens 750 \/ —/);
+  assert.match(result.rows[0], /Workspace &lt;workspace-123&gt;/);
+  assert.match(result.rows[0], /project tokens reset 3s/);
+  assert.match(result.rows[0], /input tokens reset 2m/);
+  assert.match(result.rows[0], /output tokens reset 3m/);
+  assert.match(result.rows[0], /priority input tokens reset 1m/);
+  assert.match(result.rows[0], /priority output tokens reset 4m/);
+  assert.doesNotMatch(result.rows[0], /<workspace-123>/);
+});
+
 test('keeps providers without standard quota headers visible as no snapshot', () => {
   const result = buildDashboard([{ name: 'No headers', enabled: false, tier: 'free' }], now);
 

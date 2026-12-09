@@ -56,6 +56,18 @@
         status.tokens && (status.tokens.remaining != null || status.tokens.limit != null)
           ? `Tokens ${metricValue(status.tokens)}` : null,
       ].filter(Boolean);
+      for (const [label, metric] of [
+        ['Project tokens', status.project_tokens],
+        ['Input tokens', status.input_tokens],
+        ['Output tokens', status.output_tokens],
+        ['Priority input tokens', status.priority_input_tokens],
+        ['Priority output tokens', status.priority_output_tokens],
+      ]) {
+        if (metric && (metric.remaining != null || metric.limit != null)) {
+          dimensions.push(`${label} ${metricValue(metric)}`);
+        }
+      }
+      if (status.workspace_id) dimensions.push(`Workspace ${status.workspace_id}`);
       return dimensions.length
         ? dimensions.join(' · ')
         : '— / —';
@@ -75,7 +87,15 @@
       const deadlines = [];
       const reset = deadline(status.reset_at, now);
       if (reset) deadlines.push(`reset ${reset}`);
-      for (const [label, metric] of [['requests', status.requests], ['tokens', status.tokens]]) {
+      for (const [label, metric] of [
+        ['requests', status.requests],
+        ['tokens', status.tokens],
+        ['project tokens', status.project_tokens],
+        ['input tokens', status.input_tokens],
+        ['output tokens', status.output_tokens],
+        ['priority input tokens', status.priority_input_tokens],
+        ['priority output tokens', status.priority_output_tokens],
+      ]) {
         const metricReset = metric && deadline(metric.reset_at, now);
         if (metricReset) deadlines.push(`${label} reset ${metricReset}`);
       }

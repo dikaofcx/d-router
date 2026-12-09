@@ -3722,6 +3722,18 @@ mod tests {
             "ratelimit-reset",
             reqwest::header::HeaderValue::from_static("240"),
         );
+        account_headers.insert(
+            "x-ratelimit-remaining-project-tokens",
+            reqwest::header::HeaderValue::from_static("321"),
+        );
+        account_headers.insert(
+            "x-ratelimit-reset-project-tokens",
+            reqwest::header::HeaderValue::from_static("120s"),
+        );
+        account_headers.insert(
+            "anthropic-workspace-id",
+            reqwest::header::HeaderValue::from_static("workspace-restart-123"),
+        );
         state
             .observe_account_quota("provider-a", "account-a", &account_headers)
             .await;
@@ -3736,6 +3748,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(account_status.remaining, Some(0));
+        assert_eq!(
+            account_status.project_tokens.as_ref().unwrap().remaining,
+            Some(321)
+        );
+        assert_eq!(
+            account_status.workspace_id.as_deref(),
+            Some("workspace-restart-123")
+        );
         assert!(!account_status.stale);
         let provider = restarted.find_provider("provider-a").await.unwrap();
         let (eligible, retry_after) = restarted.account_candidates(&provider).await;
