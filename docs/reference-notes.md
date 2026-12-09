@@ -109,6 +109,12 @@ D-router menyimpan hasil `/models` yang sukses dan lengkap di memori selama pali
 
 [Changelog 9Router](https://raw.githubusercontent.com/decolua/9router/master/CHANGELOG.md) menjelaskan perpindahan combo ke model berikutnya setelah error 4xx yang scope-nya hanya request, sedangkan [accountFallback.js](https://raw.githubusercontent.com/decolua/9router/master/open-sse/services/accountFallback.js) membedakan penolakan request dari auth, quota, dan kegagalan transient per kredensial. D-router menerapkan pembedaan itu pada chat dan embeddings: setelah generic 4xx yang tidak retryable, sisa kredensial untuk pasangan provider/alias tersebut dilewati hanya pada request itu, tanpa cooldown; target combo berikutnya lalu dicoba, termasuk alias lain pada provider yang sama. Error auth/quota tetap memakai fallback akun, sedangkan error transient/provider tetap memakai cooldown yang sudah ada. Tes mock offline mencakup kedua endpoint, dua kredensial, dua alias di satu provider, serta batas classifier; tidak ada request live ke provider.
 
+## Pool akun untuk managed key
+
+Entri f029 pada roadmap adalah proposal yang diadaptasi dari [architecture overview 9Router](https://github.com/decolua/9router/blob/master/docs/ARCHITECTURE.md); sumber yang dibuka menjelaskan gateway dan account fallback, tetapi tidak membuktikan implementasi isolasi per-tenant yang persis. D-router sekarang menerima allowlist eksplisit pasangan provider/account pada managed client key. `null` menjaga konfigurasi legacy, sedangkan array kosong fail-closed. Kandidat akun pada seluruh endpoint inference dibatasi sebelum percobaan, termasuk retry/fallback; catalog `/v1/models` hanya menampilkan alias yang memiliki akun enabled dalam pool. Editor dashboard memakai provider/account aktual. Validasi admin menolak referensi yang tak dikenal, disabled, duplikat, malformed, atau di luar batas.
+
+Round-robin akun restricted key memakai cursor terpisah per managed key. Cooldown dan snapshot kuota tetap per provider/account, sehingga dua key yang sengaja berbagi akun tetap berbagi breaker/health. Menghapus atau menonaktifkan account/provider setelah policy disimpan dapat membuat pool tidak punya akun eligible sampai policy diperbarui atau akun diaktifkan lagi. Tes mock offline mencakup routing chat dan embeddings tanpa fallback lintas pool, catalog untuk scope kosong, validasi serta persistence API; tidak ada provider-live test.
+
 
 ## Normalisasi output terminal
 

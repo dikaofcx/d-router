@@ -471,6 +471,12 @@ pub struct ProviderBudgetInput {
     pub monthly_budget_usd: Option<f64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ClientApiAccountRef {
+    pub provider_id: String,
+    pub account_id: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ClientApiKey {
     pub id: String,
@@ -483,6 +489,8 @@ pub struct ClientApiKey {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub requests_per_minute: Option<u32>,
+    #[serde(default)]
+    pub allowed_accounts: Option<Vec<ClientApiAccountRef>>,
 }
 
 #[cfg(test)]
@@ -522,6 +530,7 @@ mod tests {
 
         assert!(config.client_api_keys[0].allowed_models.is_empty());
         assert_eq!(config.client_api_keys[0].requests_per_minute, None);
+        assert_eq!(config.client_api_keys[0].allowed_accounts, None);
     }
 
     #[test]

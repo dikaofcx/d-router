@@ -1,9 +1,9 @@
 use crate::{
     config::{
         AccountInput, AccountSelectionInput, AccountSummary, ApiFormat, AppConfig, BudgetInput,
-        ClientApiKey, ComboInput, ComboTarget, CredentialAccount, ModelCapability, ModelCombo,
-        ModelMapping, OAuthConfig, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary,
-        SettingsInput, Tier,
+        ClientApiAccountRef, ClientApiKey, ComboInput, ComboTarget, CredentialAccount,
+        ModelCapability, ModelCombo, ModelMapping, OAuthConfig, Provider, ProviderBudgetInput,
+        ProviderInput, ProviderSummary, SettingsInput, Tier,
     },
     images, json_schema, network,
     oauth::{
@@ -313,6 +313,8 @@ struct ClientApiKeyInput {
     allowed_models: Vec<String>,
     #[serde(default)]
     requests_per_minute: Option<u32>,
+    #[serde(default)]
+    allowed_accounts: Option<Vec<ClientApiAccountRef>>,
 }
 
 #[derive(Deserialize)]
@@ -336,6 +338,8 @@ struct ClientApiKeyAccessInput {
     allowed_models: Vec<String>,
     #[serde(default)]
     requests_per_minute: Option<u32>,
+    #[serde(default)]
+    allowed_accounts: Option<Vec<ClientApiAccountRef>>,
 }
 
 const MAX_CLIENT_REQUESTS_PER_MINUTE: u32 = 100_000;
@@ -373,6 +377,62 @@ fn validate_allowed_models(models: Vec<String>) -> Result<Vec<String>, String> {
     Ok(normalized)
 }
 
+fn validate_allowed_accounts(
+    accounts: Option<Vec<ClientApiAccountRef>>,
+    config: &AppConfig,
+) -> Result<Option<Vec<ClientApiAccountRef>>, String> {
+    let Some(accounts) = accounts else {
+        return Ok(None);
+    };
+    if accounts.len() > 100 {
+        return Err("A maximum of 100 provider accounts can be allowed per API key".to_owned());
+    }
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(accounts.len());
+    for mut entry in accounts {
+        entry.provider_id = entry.provider_id.trim().to_owned();
+        entry.account_id = entry.account_id.trim().to_owned();
+        if entry.provider_id.is_empty()
+            || entry.account_id.is_empty()
+            || entry.provider_id.len() > 128
+            || entry.account_id.len() > 128
+            || entry.provider_id.chars().any(char::is_control)
+            || entry.account_id.chars().any(char::is_control)
+        {
+            return Err("Provider and account IDs must be non-empty, at most 128 bytes, and contain no control characters".to_owned());
+        }
+        if !seen.insert((entry.provider_id.clone(), entry.account_id.clone())) {
+            return Err("Provider account entries must be unique".to_owned());
+        }
+        let provider = config
+            .providers
+            .iter()
+            .find(|provider| provider.id == entry.provider_id)
+            .ok_or_else(|| format!("Provider '{}' does not exist", entry.provider_id))?;
+        if !provider.enabled {
+            return Err(format!("Provider '{}' is disabled", provider.name));
+        }
+        let account = provider
+            .credential_accounts()
+            .into_iter()
+            .find(|account| account.id == entry.account_id)
+            .ok_or_else(|| {
+                format!(
+                    "Account '{}' does not exist for provider '{}'",
+                    entry.account_id, provider.name
+                )
+            })?;
+        if !account.enabled {
+            return Err(format!(
+                "Account '{}' is disabled for provider '{}'",
+                account.name, provider.name
+            ));
+        }
+        normalized.push(entry);
+    }
+    Ok(Some(normalized))
+}
+
 async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !admin_allowed(&state, &headers) {
         return unauthorized("Admin token required");
@@ -390,6 +450,7 @@ async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap)
                 "created_at": key.created_at,
                 "allowed_models": key.allowed_models,
                 "requests_per_minute": key.requests_per_minute,
+                "allowed_accounts": key.allowed_accounts,
             })
         })
         .collect::<Vec<_>>();
@@ -412,6 +473,11 @@ async fn create_client_api_key(
         Ok(limit) => limit,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    let config = state.config_snapshot().await;
+    let allowed_accounts = match validate_allowed_accounts(input.allowed_accounts, &config) {
+        Ok(accounts) => accounts,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     let name = input.name.trim();
     if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
         return error(
@@ -420,7 +486,6 @@ async fn create_client_api_key(
             "invalid_request_error",
         );
     }
-    let config = state.config_snapshot().await;
     if config
         .client_api_keys
         .iter()
@@ -450,6 +515,7 @@ async fn create_client_api_key(
         created_at: now_iso(),
         allowed_models,
         requests_per_minute,
+        allowed_accounts,
     };
     match state.add_client_api_key(key).await {
         Ok(()) => (
@@ -597,8 +663,13 @@ async fn update_client_api_key_access(
         Ok(limit) => limit,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    let config = state.config_snapshot().await;
+    let allowed_accounts = match validate_allowed_accounts(input.allowed_accounts, &config) {
+        Ok(accounts) => accounts,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     match state
-        .set_client_api_key_access(&id, allowed_models, requests_per_minute)
+        .set_client_api_key_access(&id, allowed_models, requests_per_minute, allowed_accounts)
         .await
     {
         Ok(true) => Json(json!({"ok":true})).into_response(),
@@ -1819,9 +1890,8 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
         return unauthorized("Provide a valid D-router API key");
     }
     let cfg = state.config_snapshot().await;
-    let list = active_model_ids(&cfg)
+    let list = active_model_ids_for_access(&cfg, &access)
         .into_iter()
-        .filter(|id| access.allows_model(id))
         .map(model_info)
         .collect::<Vec<_>>();
     Json(json!({"object":"list","data":list})).into_response()
@@ -1837,7 +1907,7 @@ async fn model_details(
         return unauthorized("Provide a valid D-router API key");
     }
     let cfg = state.config_snapshot().await;
-    if !access.allows_model(&model_id) || !active_model_ids(&cfg).contains(&model_id) {
+    if !active_model_ids_for_access(&cfg, &access).contains(&model_id) {
         return error(
             StatusCode::NOT_FOUND,
             format!("Model '{model_id}' not found"),
@@ -1868,6 +1938,46 @@ fn active_model_ids(config: &AppConfig) -> std::collections::BTreeSet<String> {
             found.insert(combo.name.clone());
         }
     }
+    found
+}
+
+fn active_model_ids_for_access(
+    config: &AppConfig,
+    access: &ApiRequestAccess,
+) -> std::collections::BTreeSet<String> {
+    let mut found = active_model_ids(config)
+        .into_iter()
+        .filter(|model| access.allows_model(model))
+        .collect::<std::collections::BTreeSet<_>>();
+    if !access.has_account_restriction() {
+        return found;
+    }
+    found.retain(|model| {
+        let supports = |provider: &crate::config::Provider, alias: &str| {
+            provider.enabled
+                && provider.models.iter().any(|mapping| mapping.alias == alias)
+                && provider.credential_accounts().iter().any(|account| {
+                    account.enabled && access.allows_account(&provider.id, &account.id)
+                })
+        };
+        if let Some(combo) = config.combos.iter().find(|combo| combo.name == *model) {
+            let targets = if combo.strategy == crate::config::ComboStrategy::Strict {
+                combo.targets.iter().take(1).collect::<Vec<_>>()
+            } else {
+                combo.targets.iter().collect::<Vec<_>>()
+            };
+            targets.iter().any(|target| {
+                config.providers.iter().any(|provider| {
+                    provider.id == target.provider_id && supports(provider, &target.model_alias)
+                })
+            })
+        } else {
+            config
+                .providers
+                .iter()
+                .any(|provider| supports(provider, model))
+        }
+    });
     found
 }
 
@@ -1907,7 +2017,7 @@ async fn chat_completions(
     if let Err(message) = images::normalize_openai_request(&mut body).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    execute_chat(state, body, false, None).await
+    execute_chat(state, body, false, None, access).await
 }
 
 async fn completions(
@@ -1945,7 +2055,7 @@ async fn completions(
     if streaming {
         body["stream_options"] = json!({"include_usage":true});
     }
-    let response = execute_chat(state, body, false, None).await;
+    let response = execute_chat(state, body, false, None, access).await;
     if streaming {
         legacy_completion_stream(response, requested_model)
     } else {
@@ -2087,6 +2197,7 @@ async fn responses(
         structured_validator
             .as_ref()
             .map(|_| MAX_STRUCTURED_RESPONSE_BYTES),
+        access,
     )
     .await;
     if streaming {
@@ -2268,7 +2379,7 @@ async fn anthropic_messages(
     if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    execute_chat(state, body, true, None).await
+    execute_chat(state, body, true, None, access).await
 }
 
 async fn embeddings(
@@ -2337,7 +2448,7 @@ async fn embeddings(
     if let Some(response) = enforce_client_rate_limit(&state, &access).await {
         return response;
     }
-    execute_embeddings(state, body, requested_model).await
+    execute_embeddings(state, body, requested_model, access).await
 }
 
 fn valid_embedding_input(input: &Value) -> bool {
@@ -2355,13 +2466,18 @@ fn valid_embedding_input(input: &Value) -> bool {
     }
 }
 
-async fn execute_embeddings(state: AppState, body: Value, requested_model: String) -> Response {
+async fn execute_embeddings(
+    state: AppState,
+    body: Value,
+    requested_model: String,
+    access: ApiRequestAccess,
+) -> Response {
     let deadline = request_deadline(&state.config_snapshot().await);
     let remaining = deadline.saturating_duration_since(Instant::now());
     let model = requested_model.clone();
     match tokio::time::timeout(
         remaining,
-        execute_embeddings_inner(state, body, requested_model),
+        execute_embeddings_inner(state, body, requested_model, access),
     )
     .await
     {
@@ -2377,6 +2493,7 @@ async fn execute_embeddings_inner(
     state: AppState,
     body: Value,
     requested_model: String,
+    access: ApiRequestAccess,
 ) -> Response {
     let config = state.config_snapshot().await;
     let route = state
@@ -2394,7 +2511,9 @@ async fn execute_embeddings_inner(
         if provider.format != ApiFormat::OpenAi {
             continue;
         }
-        let (accounts, account_retry) = state.account_candidates(&provider).await;
+        let (accounts, account_retry) = state
+            .account_candidates_for_access(&provider, &access)
+            .await;
         if accounts.is_empty() {
             if let Some(seconds) = account_retry {
                 retry_after_seconds =
@@ -2436,6 +2555,15 @@ async fn execute_embeddings_inner(
                     "unsupported_model_capability",
                 );
             }
+        }
+        if route_configured && route_had_candidates && access.has_account_restriction() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "No enabled OpenAI-compatible account in this API key's allowed pool can serve embeddings model '{requested_model}'"
+                ),
+                "provider_unavailable",
+            );
         }
         let message = if route_configured && route_had_candidates {
             format!(
@@ -2814,6 +2942,7 @@ async fn execute_chat(
     body: Value,
     caller_anthropic: bool,
     max_response_bytes: Option<usize>,
+    access: ApiRequestAccess,
 ) -> Response {
     let deadline = request_deadline(&state.config_snapshot().await);
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2824,7 +2953,7 @@ async fn execute_chat(
         .to_owned();
     match tokio::time::timeout(
         remaining,
-        execute_chat_inner(state, body, caller_anthropic, max_response_bytes),
+        execute_chat_inner(state, body, caller_anthropic, max_response_bytes, access),
     )
     .await
     {
@@ -2841,6 +2970,7 @@ async fn execute_chat_inner(
     body: Value,
     caller_anthropic: bool,
     max_response_bytes: Option<usize>,
+    access: ApiRequestAccess,
 ) -> Response {
     let requested_model = body
         .get("model")
@@ -2866,7 +2996,9 @@ async fn execute_chat_inner(
     let mut candidates = Vec::new();
     let mut retry_after_seconds = route.retry_after_seconds;
     for (provider, mapping) in route.candidates {
-        let (accounts, account_retry) = state.account_candidates(&provider).await;
+        let (accounts, account_retry) = state
+            .account_candidates_for_access(&provider, &access)
+            .await;
         if accounts.is_empty() {
             if let Some(seconds) = account_retry {
                 retry_after_seconds =
@@ -2907,6 +3039,15 @@ async fn execute_chat_inner(
                     "No provider mapping for '{requested_model}' declares all required request capabilities"
                 ),
                 "unsupported_model_capability",
+            );
+        }
+        if access.has_account_restriction() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "No enabled credential account in this API key's allowed pool can serve model '{requested_model}'"
+                ),
+                "provider_unavailable",
             );
         }
         return error(
@@ -5239,6 +5380,34 @@ mod tests {
         .into_response()
     }
 
+    async fn mock_account_embeddings(
+        State(mock): State<AccountMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        mock.calls.lock().unwrap().push(token.clone());
+        if mock.reject_all || token == "bad-account-secret" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":{"message":format!("rejected {token}")}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "object":"list",
+            "data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],
+            "model":body["model"],
+            "usage":{"prompt_tokens":1,"total_tokens":1}
+        }))
+        .into_response()
+    }
+
     async fn mock_quota_route_chat(
         State(mock): State<QuotaRouteMockState>,
         Json(body): Json<Value>,
@@ -6638,6 +6807,331 @@ mod tests {
             .unwrap();
         });
         (format!("http://{address}"), server)
+    }
+
+    #[test]
+    fn account_scope_validation_and_model_discovery_fail_closed() {
+        let config = multi_account_config("http://example.test/v1");
+        assert_eq!(validate_allowed_accounts(None, &config).unwrap(), None);
+        assert_eq!(
+            validate_allowed_accounts(Some(Vec::new()), &config).unwrap(),
+            Some(Vec::new())
+        );
+        let bad = ClientApiAccountRef {
+            provider_id: "account-provider".to_owned(),
+            account_id: "bad".to_owned(),
+        };
+        assert_eq!(
+            validate_allowed_accounts(Some(vec![bad.clone()]), &config).unwrap(),
+            Some(vec![bad.clone()])
+        );
+        assert!(
+            validate_allowed_accounts(Some(vec![bad.clone(), bad.clone()]), &config)
+                .unwrap_err()
+                .contains("unique")
+        );
+        assert!(
+            validate_allowed_accounts(
+                Some(vec![ClientApiAccountRef {
+                    provider_id: "account-provider".to_owned(),
+                    account_id: "missing".to_owned(),
+                }]),
+                &config,
+            )
+            .unwrap_err()
+            .contains("does not exist")
+        );
+        let mut disabled_config = config.clone();
+        disabled_config.providers[0].accounts[0].enabled = false;
+        assert!(
+            validate_allowed_accounts(
+                Some(vec![ClientApiAccountRef {
+                    provider_id: "account-provider".to_owned(),
+                    account_id: "bad".to_owned(),
+                }]),
+                &disabled_config
+            )
+            .unwrap_err()
+            .contains("disabled")
+        );
+
+        let scoped = ApiRequestAccess::Managed {
+            key_id: "scoped-key".to_owned(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: Some(vec![bad]),
+        };
+        assert_eq!(
+            active_model_ids_for_access(&config, &scoped),
+            std::collections::BTreeSet::from(["account-model".to_owned()])
+        );
+        let empty_scope = ApiRequestAccess::Managed {
+            key_id: "empty-key".to_owned(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: Some(Vec::new()),
+        };
+        assert!(active_model_ids_for_access(&config, &empty_scope).is_empty());
+        let legacy = ApiRequestAccess::Managed {
+            key_id: "legacy-key".to_owned(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: None,
+        };
+        assert_eq!(
+            active_model_ids_for_access(&config, &legacy),
+            active_model_ids(&config)
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_account_scope_blocks_unlisted_fallback_and_empty_scope() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream_calls = calls.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_account_chat))
+                    .with_state(AccountMockState {
+                        calls: upstream_calls,
+                        reject_all: false,
+                    }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let secret = "isolated-client-secret";
+        let mut config = multi_account_config(&format!("http://{address}/v1"));
+        config.require_api_key = true;
+        config.client_api_keys.push(ClientApiKey {
+            id: "isolated-key".to_owned(),
+            name: "Isolated client".to_owned(),
+            prefix: "drk_isolated".to_owned(),
+            key_hash: hash_client_api_key(secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: Some(vec![ClientApiAccountRef {
+                provider_id: "account-provider".to_owned(),
+                account_id: "bad".to_owned(),
+            }]),
+        });
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-account-scope-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(config, config_path.clone());
+
+        let models = app(state.clone())
+            .oneshot(bearer_json_request("GET", "/v1/models", &json!({}), secret))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(models).await["data"][0]["id"],
+            "account-model"
+        );
+
+        let failed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"account-model","messages":[{"role":"user","content":"hello"}]}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(*calls.lock().unwrap(), ["bad-account-secret"]);
+
+        assert!(
+            state
+                .set_client_api_key_access("isolated-key", Vec::new(), None, Some(Vec::new()))
+                .await
+                .unwrap()
+        );
+        let models = app(state.clone())
+            .oneshot(bearer_json_request("GET", "/v1/models", &json!({}), secret))
+            .await
+            .unwrap();
+        assert!(
+            response_json(models).await["data"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let empty_pool = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"account-model","messages":[{"role":"user","content":"hello"}]}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(empty_pool.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response_json(empty_pool).await["error"]["type"],
+            "provider_unavailable"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["bad-account-secret"]);
+
+        upstream.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn client_api_key_account_scope_is_validated_listed_and_persisted() {
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-client-account-policy-{}.json",
+            Uuid::new_v4()
+        ));
+        let mut state = AppState::test_with_config(
+            multi_account_config("http://example.test/v1"),
+            config_path.clone(),
+        );
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-account-policy".to_owned());
+
+        let invalid = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/client-keys",
+                &json!({
+                    "name":"Invalid client",
+                    "allowed_accounts":[{"provider_id":"account-provider","account_id":"missing"}]
+                }),
+                "admin-account-policy",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let created = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/client-keys",
+                &json!({
+                    "name":"Scoped client",
+                    "allowed_accounts":[{"provider_id":"account-provider","account_id":"bad"}]
+                }),
+                "admin-account-policy",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = response_json(created).await;
+        let key_id = created["id"].as_str().unwrap();
+
+        let update = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/access"),
+                &json!({
+                    "allowed_models":[],
+                    "requests_per_minute":null,
+                    "allowed_accounts":[{"provider_id":"account-provider","account_id":"good"}]
+                }),
+                "admin-account-policy",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(update.status(), StatusCode::OK);
+
+        let duplicate = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/access"),
+                &json!({
+                    "allowed_models":[],
+                    "allowed_accounts":[
+                        {"provider_id":"account-provider","account_id":"good"},
+                        {"provider_id":"account-provider","account_id":"good"}
+                    ]
+                }),
+                "admin-account-policy",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+
+        let listed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/api/client-keys",
+                &json!({}),
+                "admin-account-policy",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(listed).await["keys"][0]["allowed_accounts"],
+            json!([{"provider_id":"account-provider","account_id":"good"}])
+        );
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.client_api_keys[0].allowed_accounts,
+            Some(vec![ClientApiAccountRef {
+                provider_id: "account-provider".to_owned(),
+                account_id: "good".to_owned(),
+            }])
+        );
+
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn managed_account_scope_blocks_embeddings_fallback() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream_calls = calls.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/embeddings", post(mock_account_embeddings))
+                    .with_state(AccountMockState {
+                        calls: upstream_calls,
+                        reject_all: false,
+                    }),
+            )
+            .await
+            .unwrap();
+        });
+        let secret = "isolated-embeddings-secret";
+        let mut config = multi_account_config(&format!("http://{address}/v1"));
+        config.require_api_key = true;
+        config.client_api_keys.push(ClientApiKey {
+            id: "isolated-embeddings-key".to_owned(),
+            name: "Isolated embeddings client".to_owned(),
+            prefix: "drk_isolated_embed".to_owned(),
+            key_hash: hash_client_api_key(secret),
+            enabled: true,
+            created_at: now_iso(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: Some(vec![ClientApiAccountRef {
+                provider_id: "account-provider".to_owned(),
+                account_id: "bad".to_owned(),
+            }]),
+        });
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let response = app(state)
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"account-model","input":"hello"}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(*calls.lock().unwrap(), ["bad-account-secret"]);
+        upstream.abort();
     }
 
     #[tokio::test]
@@ -8267,6 +8761,7 @@ mod tests {
                 "vendor/model".to_owned(),
             ],
             requests_per_minute: None,
+            allowed_accounts: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -8343,6 +8838,7 @@ mod tests {
             created_at: now_iso(),
             allowed_models: Vec::new(),
             requests_per_minute: Some(1),
+            allowed_accounts: None,
         });
         let config_path = std::env::temp_dir().join(format!(
             "d-router-client-model-scope-{}.json",
@@ -8486,6 +8982,7 @@ mod tests {
                 created_at: now_iso(),
                 allowed_models: Vec::new(),
                 requests_per_minute: None,
+                allowed_accounts: None,
             },
             ClientApiKey {
                 id: "other-key".to_owned(),
@@ -8496,6 +8993,7 @@ mod tests {
                 created_at: now_iso(),
                 allowed_models: Vec::new(),
                 requests_per_minute: None,
+                allowed_accounts: None,
             },
         ];
         let config_path =
@@ -8676,6 +9174,7 @@ mod tests {
             created_at: now_iso(),
             allowed_models: vec!["primary".to_owned()],
             requests_per_minute: Some(2),
+            allowed_accounts: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -8831,6 +9330,7 @@ mod tests {
             created_at: now_iso(),
             allowed_models: vec!["primary".to_owned(), "backup".to_owned()],
             requests_per_minute: Some(8),
+            allowed_accounts: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 

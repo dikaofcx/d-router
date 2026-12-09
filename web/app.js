@@ -1189,7 +1189,10 @@
     const createdLabel = Number.isNaN(created.getTime()) ? '—' : created.toLocaleString();
     const action = key.enabled ? 'Disable' : 'Enable';
     const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
-    const scope = allowedModels.length ? `${allowedModels.length} model${allowedModels.length === 1 ? '' : 's'}` : 'All models';
+    const allowedAccounts = key.allowed_accounts === null || key.allowed_accounts === undefined ? null : (Array.isArray(key.allowed_accounts) ? key.allowed_accounts : []);
+    const modelScope = allowedModels.length ? `${allowedModels.length} model${allowedModels.length === 1 ? '' : 's'}` : 'All models';
+    const accountScope = allowedAccounts === null ? 'all accounts' : `${allowedAccounts.length} account${allowedAccounts.length === 1 ? '' : 's'}`;
+    const scope = `${modelScope} · ${accountScope}`;
     const rateLimit = key.requests_per_minute == null ? 'Unlimited' : `${escapeHtml(key.requests_per_minute)}`;
     return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td>${rateLimit}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit access controls for ${escapeHtml(key.name)}">Access</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
   }
@@ -1216,6 +1219,7 @@
   function openClientKeyDialog() {
     $('#client-key-form-error').textContent = '';
     clientKeyForm.reset();
+    renderClientKeyAccountChoices('#new-client-key-accounts', null);
     clientKeyDialog.showModal();
   }
 
@@ -1228,7 +1232,8 @@
     const rpmInput = $('#new-client-key-requests-per-minute').value.trim();
     const requests_per_minute = rpmInput ? Number(rpmInput) : null;
     try {
-      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, requests_per_minute }) });
+      const allowed_accounts = readAllowedAccounts('#new-client-key-accounts-enabled', '#new-client-key-accounts');
+      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, allowed_accounts, requests_per_minute }) });
       createdClientKeyId = result.id;
       $('#created-client-key-value').textContent = result.key;
       $('#client-key-created').hidden = false;
@@ -1242,12 +1247,73 @@
     return [...new Set(String(value || '').split(/\r?\n/).map((model) => model.trim()).filter(Boolean))];
   }
 
+  function availableClientKeyAccounts() {
+    return providersCache.flatMap((provider) => (Array.isArray(provider.accounts) ? provider.accounts : []).map((account) => ({
+      provider_id: provider.id,
+      provider_name: provider.name,
+      provider_enabled: provider.enabled,
+      account_id: account.id,
+      account_name: account.name,
+      account_enabled: account.enabled,
+      credential_status: account.has_api_key && account.oauth_enabled
+        ? 'API key and OAuth set'
+        : account.has_api_key
+          ? 'API key configured'
+          : account.oauth_enabled
+            ? 'OAuth credentials configured'
+            : account.oauth_configured
+              ? 'OAuth configured; not authorized'
+              : 'no credentials',
+    })));
+  }
+
+  function renderClientKeyAccountChoices(listSelector, allowedAccounts) {
+    const list = $(listSelector);
+    if (!list) return;
+    const accounts = availableClientKeyAccounts();
+    const selectedAccounts = Array.isArray(allowedAccounts) ? allowedAccounts : [];
+    const selected = new Set(selectedAccounts.map((item) => `${item.provider_id}\u0000${item.account_id}`));
+    const current = new Set(accounts.map((account) => `${account.provider_id}\u0000${account.account_id}`));
+    const rows = accounts.map((account) => {
+      const key = `${account.provider_id}\u0000${account.account_id}`;
+      const isSelected = selected.has(key);
+      const unavailable = !account.provider_enabled || !account.account_enabled;
+      const state = [!account.provider_enabled && 'provider disabled', !account.account_enabled && 'account disabled', account.credential_status].filter(Boolean).join(' · ');
+      const label = `${account.provider_name} · ${account.account_name}${state ? ` (${state})` : ''}`;
+      return `<label class="client-key-account-option${unavailable ? ' is-unavailable' : ''}"><input type="checkbox" value="${escapeHtml(JSON.stringify({ provider_id: account.provider_id, account_id: account.account_id }))}"${isSelected ? ' checked' : ''}${unavailable ? ' data-unavailable="true"' : ''}${unavailable && !isSelected ? ' disabled' : ''}><span>${escapeHtml(label)}</span></label>`;
+    });
+    selectedAccounts.filter((item) => !current.has(`${item.provider_id}\u0000${item.account_id}`)).forEach((item) => {
+      const label = `${item.provider_id} · ${item.account_id} (saved account unavailable; uncheck to remove)`;
+      rows.push(`<label class="client-key-account-option is-unavailable"><input type="checkbox" checked data-unavailable="true" value="${escapeHtml(JSON.stringify({ provider_id: item.provider_id, account_id: item.account_id }))}"><span>${escapeHtml(label)}</span></label>`);
+    });
+    list.innerHTML = rows.length
+      ? rows.join('')
+      : '<p class="client-key-account-empty">No provider accounts are available. Add an account under Providers to restrict a key by account.</p>';
+    list.querySelectorAll('input[data-unavailable="true"]').forEach((input) => input.addEventListener('change', () => {
+      if (!input.checked) input.disabled = true;
+    }));
+  }
+
+  function readAllowedAccounts(toggleSelector, listSelector) {
+    if (!$(toggleSelector).checked) return null;
+    const list = $(listSelector);
+    if (list.querySelector('input[data-unavailable="true"]:checked')) {
+      throw new Error('Uncheck disabled or unavailable saved accounts before saving this restricted scope.');
+    }
+    return [...list.querySelectorAll('input[type="checkbox"]:checked')].map((input) => {
+      try { return JSON.parse(input.value); } catch { return null; }
+    }).filter(Boolean);
+  }
+
   function openClientKeyModelsDialog(id) {
     const key = clientKeysCache.find((item) => item.id === id);
     if (!key) return;
     editingClientKeyId = id;
     $('#client-key-models-title').textContent = `Client access · ${key.name}`;
     $('#client-key-models-editor').value = (key.allowed_models || []).join('\n');
+    const accountRestricted = Array.isArray(key.allowed_accounts);
+    $('#client-key-accounts-enabled').checked = accountRestricted;
+    renderClientKeyAccountChoices('#client-key-accounts', accountRestricted ? key.allowed_accounts : null);
     $('#client-key-rpm-editor').value = key.requests_per_minute ?? '';
     $('#client-key-models-error').textContent = '';
     clientKeyModelsDialog.showModal();
@@ -1261,8 +1327,9 @@
     const rpmInput = $('#client-key-rpm-editor').value.trim();
     const requests_per_minute = rpmInput ? Number(rpmInput) : null;
     try {
+      const allowed_accounts = readAllowedAccounts('#client-key-accounts-enabled', '#client-key-accounts');
       await api(`/api/client-keys/${encodeURIComponent(editingClientKeyId)}/access`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, requests_per_minute }),
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, allowed_accounts, requests_per_minute }),
       });
       clientKeyModelsDialog.close();
       editingClientKeyId = null;

@@ -1,6 +1,6 @@
 use crate::config::{
-    AccountSelection, AppConfig, ClientApiKey, ComboStrategy, CredentialAccount, ModelCapability,
-    ModelCombo, ModelMapping, Provider, SettingsInput,
+    AccountSelection, AppConfig, ClientApiAccountRef, ClientApiKey, ComboStrategy,
+    CredentialAccount, ModelCapability, ModelCombo, ModelMapping, Provider, SettingsInput,
 };
 use crate::oauth::PendingOAuth;
 use crate::quota::QuotaStatus;
@@ -163,6 +163,7 @@ pub enum ApiRequestAccess {
         key_id: String,
         allowed_models: Vec<String>,
         requests_per_minute: Option<u32>,
+        allowed_accounts: Option<Vec<ClientApiAccountRef>>,
     },
 }
 
@@ -174,6 +175,44 @@ impl ApiRequestAccess {
                 allowed_models.is_empty() || allowed_models.iter().any(|allowed| allowed == model)
             }
             Self::Unauthorized => false,
+        }
+    }
+
+    pub fn allows_account(&self, provider_id: &str, account_id: &str) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Managed {
+                allowed_accounts: None,
+                ..
+            } => true,
+            Self::Managed {
+                allowed_accounts: Some(allowed),
+                ..
+            } => allowed
+                .iter()
+                .any(|entry| entry.provider_id == provider_id && entry.account_id == account_id),
+            Self::Unauthorized => false,
+        }
+    }
+
+    pub fn has_account_restriction(&self) -> bool {
+        matches!(
+            self,
+            Self::Managed {
+                allowed_accounts: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn account_scope_key(&self) -> Option<&str> {
+        match self {
+            Self::Managed {
+                key_id,
+                allowed_accounts: Some(_),
+                ..
+            } => Some(key_id),
+            _ => None,
         }
     }
 }
@@ -379,6 +418,7 @@ impl AppState {
         id: &str,
         allowed_models: Vec<String>,
         requests_per_minute: Option<u32>,
+        allowed_accounts: Option<Vec<ClientApiAccountRef>>,
     ) -> anyhow::Result<bool> {
         let mut config = self.config_snapshot().await;
         let Some(key) = config.client_api_keys.iter_mut().find(|key| key.id == id) else {
@@ -386,6 +426,7 @@ impl AppState {
         };
         key.allowed_models = allowed_models;
         key.requests_per_minute = requests_per_minute;
+        key.allowed_accounts = allowed_accounts;
         self.save_config(config).await?;
         self.clear_api_rate_limit(id).await;
         Ok(true)
@@ -434,6 +475,7 @@ impl AppState {
                     key_id: key.id.clone(),
                     allowed_models: key.allowed_models.clone(),
                     requests_per_minute: key.requests_per_minute,
+                    allowed_accounts: key.allowed_accounts.clone(),
                 };
             }
         }
@@ -933,6 +975,20 @@ impl AppState {
         &self,
         provider: &Provider,
     ) -> (Vec<CredentialAccount>, Option<u64>) {
+        self.account_candidates_scoped(provider, None).await
+    }
+    pub async fn account_candidates_for_access(
+        &self,
+        provider: &Provider,
+        access: &ApiRequestAccess,
+    ) -> (Vec<CredentialAccount>, Option<u64>) {
+        self.account_candidates_scoped(provider, Some(access)).await
+    }
+    async fn account_candidates_scoped(
+        &self,
+        provider: &Provider,
+        access: Option<&ApiRequestAccess>,
+    ) -> (Vec<CredentialAccount>, Option<u64>) {
         let now = Instant::now();
         let quota_now = Utc::now();
         let mut eligible = Vec::new();
@@ -942,7 +998,10 @@ impl AppState {
         for account in provider
             .credential_accounts()
             .into_iter()
-            .filter(|a| a.enabled)
+            .filter(|account| {
+                account.enabled
+                    && access.is_none_or(|access| access.allows_account(&provider.id, &account.id))
+            })
         {
             let key = (provider.id.clone(), account.id.clone());
             let quota_retry = quotas
@@ -974,7 +1033,12 @@ impl AppState {
             AccountSelection::RoundRobin => {
                 if eligible.len() > 1 {
                     let mut rotation = self.0.rotation.lock().await;
-                    let key = format!("accounts:{}", provider.id);
+                    let key = access
+                        .and_then(ApiRequestAccess::account_scope_key)
+                        .map_or_else(
+                            || format!("accounts:{}", provider.id),
+                            |key_id| format!("accounts:{}:key:{key_id}", provider.id),
+                        );
                     let start = *rotation.entry(key.clone()).or_insert(0) % eligible.len();
                     eligible.rotate_left(start);
                     let counter = rotation
