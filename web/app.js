@@ -1324,6 +1324,33 @@
     const failed = results.find((result) => result.status === 'rejected');
     if (failed) console.warn('D-router dashboard refresh failed:', failed.reason);
   }
+  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings']);
+  function parseModelMappings(value) {
+    return String(value || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+      const separator = line.indexOf('|');
+      const mappingText = (separator < 0 ? line : line.slice(0, separator)).trim();
+      const index = mappingText.indexOf('=');
+      const alias = (index < 0 ? mappingText : mappingText.slice(0, index)).trim();
+      const upstream = (index < 0 ? mappingText : mappingText.slice(index + 1)).trim();
+      const mapping = { alias, upstream };
+      if (separator >= 0) {
+        const declaration = line.slice(separator + 1).trim();
+        const capabilities = declaration === '-' ? [] : declaration.split(',').map((name) => name.trim()).filter(Boolean);
+        if (capabilities.some((name) => !modelCapabilityNames.has(name)) || new Set(capabilities).size !== capabilities.length) {
+          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings.');
+        }
+        mapping.capabilities = capabilities;
+      }
+      return mapping;
+    });
+  }
+  function formatModelMapping(model) {
+    const declaration = Array.isArray(model.capabilities)
+      ? ` | ${model.capabilities.length ? model.capabilities.join(', ') : '-'}`
+      : '';
+    return `${model.alias}=${model.upstream}${declaration}`;
+  }
+
   function openDialog(provider = null) {
     editingProviderId = provider?.id || null;
     $('#form-error').textContent = '';
@@ -1334,7 +1361,7 @@
     form.elements.base_url.value = provider?.base_url || '';
     form.elements.format.value = provider?.format || 'open_ai';
     form.elements.tier.value = provider?.tier || 'subscription';
-    form.elements.models.value = (provider?.models || []).map((model) => `${model.alias}=${model.upstream}`).join('\n');
+    form.elements.models.value = (provider?.models || []).map(formatModelMapping).join('\n');
     $('#provider-dialog-title').textContent = provider ? `Edit · ${provider.name}` : 'Add a provider lane';
     $('#provider-form-submit').textContent = provider ? 'Save changes' : 'Save provider';
     $('#provider-edit-note').hidden = !provider;
@@ -1349,10 +1376,9 @@
     $('#form-error').textContent = '';
     const isEditing = Boolean(editingProviderId);
     const data = new FormData(form);
-    const models = String(data.get('models') || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
-      const index = line.indexOf('=');
-      return index < 0 ? { alias: line, upstream: line } : { alias: line.slice(0, index).trim(), upstream: line.slice(index + 1).trim() };
-    });
+    let models;
+    try { models = parseModelMappings(data.get('models')); }
+    catch (error) { $('#form-error').textContent = error.message; return; }
     const payload = {
       name: data.get('name'), base_url: data.get('base_url'), format: data.get('format'),
       tier: data.get('tier'), priority: Number(data.get('priority') || 0),

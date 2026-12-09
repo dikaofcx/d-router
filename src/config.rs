@@ -37,10 +37,21 @@ pub enum ComboStrategy {
     Smart,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCapability {
+    Tools,
+    Streaming,
+    StructuredOutput,
+    Embeddings,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelMapping {
     pub alias: String,
     pub upstream: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<ModelCapability>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -524,6 +535,22 @@ mod tests {
 
         assert_eq!(combo.strategy, ComboStrategy::Sequential);
         assert_eq!(input.strategy, ComboStrategy::Sequential);
+    }
+
+    #[test]
+    fn model_capabilities_distinguish_legacy_unknown_from_explicit_empty() {
+        let legacy: ModelMapping =
+            serde_json::from_str(r#"{"alias":"m","upstream":"upstream-m"}"#).unwrap();
+        let declared: ModelMapping =
+            serde_json::from_str(r#"{"alias":"m","upstream":"upstream-m","capabilities":[]}"#)
+                .unwrap();
+
+        assert_eq!(legacy.capabilities, None);
+        assert_eq!(declared.capabilities, Some(Vec::new()));
+        assert_eq!(
+            serde_json::from_str::<ModelCapability>("\"structured_output\"").unwrap(),
+            ModelCapability::StructuredOutput
+        );
     }
 
     #[test]

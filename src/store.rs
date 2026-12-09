@@ -1,6 +1,6 @@
 use crate::config::{
-    AccountSelection, AppConfig, ClientApiKey, ComboStrategy, CredentialAccount, ModelCombo,
-    ModelMapping, Provider, SettingsInput,
+    AccountSelection, AppConfig, ClientApiKey, ComboStrategy, CredentialAccount, ModelCapability,
+    ModelCombo, ModelMapping, Provider, SettingsInput,
 };
 use crate::oauth::PendingOAuth;
 use crate::quota::QuotaStatus;
@@ -70,10 +70,28 @@ pub struct ProviderRuntimeStatus {
 pub struct RouteCandidates {
     pub candidates: Vec<(Provider, ModelMapping)>,
     pub configured: bool,
+    pub capability_excluded: usize,
     pub is_combo: bool,
     pub retry_after_seconds: Option<u64>,
     pub budget_limited: usize,
     pub budget_unknown: usize,
+}
+
+fn model_capability_rank(mapping: &ModelMapping, required: &[ModelCapability]) -> Option<u8> {
+    if required.is_empty() {
+        return Some(0);
+    }
+    match mapping.capabilities.as_deref() {
+        None => Some(1),
+        Some(capabilities)
+            if required
+                .iter()
+                .all(|required| capabilities.contains(required)) =>
+        {
+            Some(0)
+        }
+        Some(_) => None,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -629,6 +647,13 @@ impl AppState {
     }
 
     pub async fn candidates_for_model(&self, model: &str) -> RouteCandidates {
+        self.candidates_for_request(model, &[]).await
+    }
+    pub async fn candidates_for_request(
+        &self,
+        model: &str,
+        required_capabilities: &[ModelCapability],
+    ) -> RouteCandidates {
         let cfg = self.config_snapshot().await;
         let combo = cfg.combos.iter().find(|combo| combo.name == model).cloned();
         let is_combo = combo.is_some();
@@ -668,6 +693,17 @@ impl AppState {
                 .collect()
         };
         let configured = !all.is_empty();
+        let mut capability_excluded = 0;
+        if !required_capabilities.is_empty() {
+            let configured_candidates = all.len();
+            all.retain(|(_, mapping)| {
+                model_capability_rank(mapping, required_capabilities).is_some()
+            });
+            capability_excluded = configured_candidates - all.len();
+            all.sort_by_key(|(_, mapping)| {
+                model_capability_rank(mapping, required_capabilities).unwrap_or(0)
+            });
+        }
         let mut budget_limited = 0;
         let mut budget_unknown = 0;
         if all
@@ -720,10 +756,14 @@ impl AppState {
 
         if !is_combo {
             all.sort_by(|a, b| {
-                a.0.tier
-                    .cmp(&b.0.tier)
-                    .then(a.0.priority.cmp(&b.0.priority))
-                    .then(a.0.id.cmp(&b.0.id))
+                model_capability_rank(&a.1, required_capabilities)
+                    .cmp(&model_capability_rank(&b.1, required_capabilities))
+                    .then(
+                        a.0.tier
+                            .cmp(&b.0.tier)
+                            .then(a.0.priority.cmp(&b.0.priority))
+                            .then(a.0.id.cmp(&b.0.id)),
+                    )
             });
         }
 
@@ -734,8 +774,15 @@ impl AppState {
                 query_combo_route_metrics(&db, model, &cutoff)
             };
             match metrics {
-                Ok(metrics) => all.sort_by(|(left, _), (right, _)| {
-                    compare_combo_route_metrics(metrics.get(&left.id), metrics.get(&right.id))
+                Ok(metrics) => all.sort_by(|(left, left_mapping), (right, right_mapping)| {
+                    model_capability_rank(left_mapping, required_capabilities)
+                        .cmp(&model_capability_rank(right_mapping, required_capabilities))
+                        .then_with(|| {
+                            compare_combo_route_metrics(
+                                metrics.get(&left.id),
+                                metrics.get(&right.id),
+                            )
+                        })
                 }),
                 Err(db_error) => {
                     tracing::warn!(%db_error, model, "smart combo routing metrics unavailable; preserving configured target order");
@@ -745,16 +792,30 @@ impl AppState {
 
         if combo_strategy == ComboStrategy::RoundRobin
             && let Some(combo_id) = combo_id
-            && all.len() > 1
         {
             let mut rotation = self.0.rotation.lock().await;
-            let key = format!("combo:{combo_id}");
-            let start = *rotation.entry(key.clone()).or_insert(0) % all.len();
-            all.rotate_left(start);
-            let counter = rotation
-                .get_mut(&key)
-                .expect("rotation entry was just inserted");
-            *counter = (*counter + 1) % all.len();
+            let mut index = 0;
+            while index < all.len() {
+                let rank = model_capability_rank(&all[index].1, required_capabilities).unwrap_or(0);
+                let mut end = index + 1;
+                while end < all.len()
+                    && model_capability_rank(&all[end].1, required_capabilities).unwrap_or(0)
+                        == rank
+                {
+                    end += 1;
+                }
+                let group_len = end - index;
+                if group_len > 1 {
+                    let key = format!("combo:{combo_id}:capability:{rank}");
+                    let start = *rotation.entry(key.clone()).or_insert(0) % group_len;
+                    all[index..end].rotate_left(start);
+                    let counter = rotation
+                        .get_mut(&key)
+                        .expect("rotation entry was just inserted");
+                    *counter = (*counter + 1) % group_len;
+                }
+                index = end;
+            }
         }
 
         let now = Instant::now();
@@ -779,12 +840,16 @@ impl AppState {
             // Round-robin only among peers at the same tier/priority, preserving fallback order.
             let mut index = 0;
             while index < candidates.len() {
+                let capability_rank =
+                    model_capability_rank(&candidates[index].1, required_capabilities).unwrap_or(0);
                 let key = format!(
-                    "{model}:{:?}:{}",
-                    candidates[index].0.tier, candidates[index].0.priority
+                    "{model}:{capability_rank}:{:?}:{}",
+                    candidates[index].0.tier, candidates[index].0.priority,
                 );
                 let mut end = index + 1;
                 while end < candidates.len()
+                    && model_capability_rank(&candidates[end].1, required_capabilities).unwrap_or(0)
+                        == capability_rank
                     && candidates[end].0.tier == candidates[index].0.tier
                     && candidates[end].0.priority == candidates[index].0.priority
                 {
@@ -807,6 +872,7 @@ impl AppState {
             retry_after_seconds: candidates.is_empty().then_some(earliest_retry).flatten(),
             candidates,
             configured,
+            capability_excluded,
             is_combo,
             budget_limited,
             budget_unknown,
@@ -1925,6 +1991,7 @@ mod tests {
             models: vec![ModelMapping {
                 alias: "shared-model".to_owned(),
                 upstream: "upstream-model".to_owned(),
+                capabilities: None,
             }],
             api_key: None,
             oauth: None,
@@ -2316,6 +2383,60 @@ mod tests {
                 .candidates
                 .len(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn request_capabilities_skip_known_mismatches_and_keep_unknown_as_fallback() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].models[0].capabilities = Some(vec![ModelCapability::Streaming]);
+            config.providers[1].models[0].capabilities = Some(vec![ModelCapability::Tools]);
+            config.providers.push(test_provider("provider-unknown"));
+            config.combos.push(ModelCombo {
+                id: "capability-combo-id".to_owned(),
+                name: "capability-combo".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: vec![
+                    ComboTarget {
+                        provider_id: "provider-a".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                    },
+                    ComboTarget {
+                        provider_id: "provider-unknown".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                    },
+                    ComboTarget {
+                        provider_id: "provider-b".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                    },
+                ],
+            });
+        }
+
+        let tool_route = state
+            .candidates_for_request("capability-combo", &[ModelCapability::Tools])
+            .await;
+        assert_eq!(tool_route.capability_excluded, 1);
+        assert_eq!(
+            tool_route
+                .candidates
+                .iter()
+                .map(|(provider, _)| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["provider-b", "provider-unknown"]
+        );
+
+        let ordinary_route = state.candidates_for_model("capability-combo").await;
+        assert_eq!(ordinary_route.capability_excluded, 0);
+        assert_eq!(
+            ordinary_route
+                .candidates
+                .iter()
+                .map(|(provider, _)| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["provider-a", "provider-unknown", "provider-b"]
         );
     }
 

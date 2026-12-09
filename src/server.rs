@@ -1,9 +1,9 @@
 use crate::{
     config::{
         AccountInput, AccountSelectionInput, AccountSummary, ApiFormat, AppConfig, BudgetInput,
-        ClientApiKey, ComboInput, ComboTarget, CredentialAccount, ModelCombo, ModelMapping,
-        OAuthConfig, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput,
-        Tier,
+        ClientApiKey, ComboInput, ComboTarget, CredentialAccount, ModelCapability, ModelCombo,
+        ModelMapping, OAuthConfig, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary,
+        SettingsInput, Tier,
     },
     json_schema, network,
     oauth::{
@@ -1053,6 +1053,15 @@ async fn list_combos(State(state): State<AppState>, headers: HeaderMap) -> Respo
     Json(state.config_snapshot().await.combos).into_response()
 }
 
+fn model_capabilities_are_unique(mapping: &ModelMapping) -> bool {
+    mapping.capabilities.as_ref().is_none_or(|capabilities| {
+        let mut seen = HashSet::new();
+        capabilities
+            .iter()
+            .all(|capability| seen.insert(*capability))
+    })
+}
+
 async fn create_provider(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1070,14 +1079,14 @@ async fn create_provider(
             "invalid_request_error",
         );
     }
-    if input
-        .models
-        .iter()
-        .any(|m| m.alias.trim().is_empty() || m.upstream.trim().is_empty())
-    {
+    if input.models.iter().any(|m| {
+        m.alias.trim().is_empty()
+            || m.upstream.trim().is_empty()
+            || !model_capabilities_are_unique(m)
+    }) {
         return error(
             StatusCode::BAD_REQUEST,
-            "Each model mapping needs a public alias and upstream model",
+            "Each model mapping needs a public alias, upstream model, and unique capability declarations",
             "invalid_request_error",
         );
     }
@@ -1166,6 +1175,7 @@ async fn update_provider(
             || model.upstream.trim().is_empty()
             || model.alias.chars().any(char::is_control)
             || model.upstream.chars().any(char::is_control)
+            || !model_capabilities_are_unique(model)
     }) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1242,6 +1252,7 @@ async fn update_provider(
         .map(|model| ModelMapping {
             alias: model.alias.trim().to_owned(),
             upstream: model.upstream.trim().to_owned(),
+            capabilities: model.capabilities,
         })
         .collect();
     match state.replace_provider(provider).await {
@@ -2291,9 +2302,12 @@ async fn execute_embeddings_inner(
     requested_model: String,
 ) -> Response {
     let config = state.config_snapshot().await;
-    let route = state.candidates_for_model(&requested_model).await;
+    let route = state
+        .candidates_for_request(&requested_model, &[ModelCapability::Embeddings])
+        .await;
     let route_configured = route.configured;
     let route_had_candidates = !route.candidates.is_empty();
+    let capability_excluded = route.capability_excluded;
     let mut retry_after_seconds = route.retry_after_seconds;
     let budget_limited = route.budget_limited;
     let budget_unknown = route.budget_unknown;
@@ -2335,6 +2349,15 @@ async fn execute_embeddings_inner(
             }
             if let Some(seconds) = retry_after_seconds {
                 return cooldown_error(seconds);
+            }
+            if capability_excluded > 0 {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "No provider mapping for '{requested_model}' declares embeddings support"
+                    ),
+                    "unsupported_model_capability",
+                );
             }
         }
         let message = if route_configured && route_had_candidates {
@@ -2641,6 +2664,28 @@ async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), Str
     Ok(())
 }
 
+fn chat_request_capabilities(body: &Value) -> Vec<ModelCapability> {
+    let mut capabilities = Vec::new();
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        capabilities.push(ModelCapability::Streaming);
+    }
+    if ["tools", "functions"].iter().any(|field| {
+        body.get(field)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    }) {
+        capabilities.push(ModelCapability::Tools);
+    }
+    if matches!(
+        body.pointer("/response_format/type")
+            .and_then(Value::as_str),
+        Some("json_object" | "json_schema")
+    ) {
+        capabilities.push(ModelCapability::StructuredOutput);
+    }
+    capabilities
+}
+
 async fn execute_chat(
     state: AppState,
     body: Value,
@@ -2681,10 +2726,18 @@ async fn execute_chat_inner(
         .to_owned();
     let request_id = Uuid::new_v4().to_string();
     let cfg = state.config_snapshot().await;
-    let route = state.candidates_for_model(&requested_model).await;
+    let required_capabilities = chat_request_capabilities(&body);
+    let route = if required_capabilities.is_empty() {
+        state.candidates_for_model(&requested_model).await
+    } else {
+        state
+            .candidates_for_request(&requested_model, &required_capabilities)
+            .await
+    };
     let is_combo = route.is_combo;
     let route_configured = route.configured;
     let route_had_candidates = !route.candidates.is_empty();
+    let capability_excluded = route.capability_excluded;
     let budget_limited = route.budget_limited;
     let budget_unknown = route.budget_unknown;
     let mut candidates = Vec::new();
@@ -2723,6 +2776,15 @@ async fn execute_chat_inner(
         }
         if let Some(seconds) = retry_after_seconds {
             return cooldown_error(seconds);
+        }
+        if capability_excluded > 0 {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "No provider mapping for '{requested_model}' declares all required request capabilities"
+                ),
+                "unsupported_model_capability",
+            );
         }
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4055,6 +4117,7 @@ async fn import_provider_models(
             || model.upstream.is_empty()
             || model.upstream.len() > 512
             || model.upstream.chars().any(char::is_control)
+            || !model_capabilities_are_unique(&model)
             || !aliases.insert(alias.to_owned())
         {
             return error(
@@ -4066,6 +4129,7 @@ async fn import_provider_models(
         models.push(crate::config::ModelMapping {
             alias: alias.to_owned(),
             upstream: model.upstream,
+            capabilities: model.capabilities,
         });
     }
 
@@ -4098,6 +4162,9 @@ async fn import_provider_models(
             .find(|existing| existing.alias == model.alias)
         {
             existing.upstream = model.upstream.clone();
+            if model.capabilities.is_some() {
+                existing.capabilities = model.capabilities.clone();
+            }
         } else {
             provider.models.push(model.clone());
         }
@@ -4399,6 +4466,34 @@ mod tests {
     };
     use tower::ServiceExt;
     use url::Url;
+
+    #[test]
+    fn chat_request_classifies_only_supported_declared_capability_signals() {
+        assert_eq!(
+            chat_request_capabilities(&json!({
+                "stream":true,
+                "tools":[{"type":"function"}],
+                "response_format":{"type":"json_schema"}
+            })),
+            vec![
+                ModelCapability::Streaming,
+                ModelCapability::Tools,
+                ModelCapability::StructuredOutput,
+            ]
+        );
+        assert_eq!(
+            chat_request_capabilities(&json!({"functions":[{"name":"lookup"}]})),
+            vec![ModelCapability::Tools]
+        );
+        assert!(
+            chat_request_capabilities(&json!({
+                "stream":false,
+                "tools":[],
+                "response_format":{"type":"text"}
+            }))
+            .is_empty()
+        );
+    }
 
     async fn capture_webhook(
         State(seen): State<Arc<Mutex<Vec<Value>>>>,
@@ -4990,6 +5085,7 @@ mod tests {
             models: vec![ModelMapping {
                 alias: alias.to_owned(),
                 upstream: upstream.to_owned(),
+                capabilities: None,
             }],
             api_key: None,
             oauth: None,
@@ -5093,6 +5189,30 @@ mod tests {
         }))
         .into_response()
     }
+
+    async fn start_embeddings_mock(
+        status: StatusCode,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = EmbeddingsMockState {
+            status,
+            requests: requests.clone(),
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/embeddings", post(mock_embeddings))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}/v1"), server, requests)
+    }
+
     #[tokio::test]
     async fn embeddings_use_model_aliases_retry_and_record_usage() {
         let first_requests = Arc::new(Mutex::new(Vec::new()));
@@ -5196,6 +5316,97 @@ mod tests {
         assert_eq!(successful.output_tokens, 0);
         first_server.abort();
         second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn embeddings_route_prefers_declared_capability_and_rejects_known_mismatch() {
+        let (incompatible_url, incompatible_server, incompatible_requests) =
+            start_embeddings_mock(StatusCode::OK).await;
+        let (unknown_url, unknown_server, unknown_requests) =
+            start_embeddings_mock(StatusCode::OK).await;
+        let (capable_url, capable_server, capable_requests) =
+            start_embeddings_mock(StatusCode::OK).await;
+
+        let mut incompatible = combo_provider(
+            "p-incompatible",
+            "Known non-embedding provider",
+            &incompatible_url,
+            ApiFormat::OpenAi,
+            "embedder",
+            "upstream-incompatible",
+        );
+        incompatible.models[0].capabilities = Some(vec![ModelCapability::Tools]);
+        incompatible.priority = -100;
+        let mut unknown = combo_provider(
+            "p-unknown",
+            "Undeclared provider",
+            &unknown_url,
+            ApiFormat::OpenAi,
+            "embedder",
+            "upstream-unknown",
+        );
+        unknown.priority = -10;
+        let mut capable = combo_provider(
+            "p-capable",
+            "Declared embeddings provider",
+            &capable_url,
+            ApiFormat::OpenAi,
+            "embedder",
+            "upstream-capable",
+        );
+        capable.models[0].capabilities = Some(vec![ModelCapability::Embeddings]);
+        capable.priority = 10;
+
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![incompatible.clone(), unknown, capable],
+                max_attempts: 4,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"embedder","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(capable_requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            capable_requests.lock().unwrap()[0]["model"],
+            "upstream-capable"
+        );
+        assert!(unknown_requests.lock().unwrap().is_empty());
+        assert!(incompatible_requests.lock().unwrap().is_empty());
+
+        let unsupported_state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![incompatible],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let unsupported = app(unsupported_state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"embedder","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unsupported.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response_json(unsupported).await["error"]["type"],
+            "unsupported_model_capability"
+        );
+        assert!(incompatible_requests.lock().unwrap().is_empty());
+
+        incompatible_server.abort();
+        unknown_server.abort();
+        capable_server.abort();
     }
 
     #[test]
@@ -9093,6 +9304,7 @@ mod tests {
             models: vec![ModelMapping {
                 alias: "test-model".to_owned(),
                 upstream: "model-1".to_owned(),
+                capabilities: None,
             }],
             api_key: None,
             oauth: Some(OAuthConfig {
