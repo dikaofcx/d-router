@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 const MIN_TOOL_RESULT_BYTES_FOR_COMPACTION: usize = 1024;
+const MAX_GREP_MATCHES_PER_FILE: usize = 10;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ToolCompactionStats {
@@ -16,6 +17,7 @@ enum CommandAwareFilter {
     GitStatus,
     GitLog,
     GitDiff,
+    Grep,
 }
 
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
@@ -50,10 +52,14 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
                 CommandAwareFilter::GitStatus => compact_git_status_hints(&compacted),
                 CommandAwareFilter::GitLog => compact_git_log_message_indentation(&compacted),
                 CommandAwareFilter::GitDiff => compact_git_diff_context(&compacted),
+                CommandAwareFilter::Grep => compact_grep_output(&compacted),
             };
             if let Some(filtered) = filtered {
                 compacted = filtered;
-            } else if matches!(filter, CommandAwareFilter::GitDiff) {
+            } else if matches!(
+                filter,
+                CommandAwareFilter::GitDiff | CommandAwareFilter::Grep
+            ) {
                 preserve_raw = true;
             }
         }
@@ -131,7 +137,37 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
         return None;
     }
     let mut parts = command.split_whitespace();
-    match (parts.next(), parts.next()) {
+    let program = parts.next()?;
+    if program == "grep" {
+        let (mut line_numbers, mut filenames) = (false, false);
+        for option in parts {
+            match option {
+                "--" => break,
+                "--line-number" => line_numbers = true,
+                "--with-filename" => filenames = true,
+                "--no-filename" => return None,
+                option if option.starts_with("--") => return None,
+                option if option.starts_with('-') => {
+                    let flags = &option[1..];
+                    if flags.is_empty()
+                        || !flags.chars().all(|flag| {
+                            matches!(
+                                flag,
+                                'n' | 'H' | 'i' | 'r' | 'R' | 'w' | 'v' | 'E' | 'F' | 'G' | 'P'
+                            )
+                        })
+                    {
+                        return None;
+                    }
+                    line_numbers |= flags.contains('n');
+                    filenames |= flags.contains('H');
+                }
+                _ => break,
+            }
+        }
+        return (line_numbers && filenames).then_some(CommandAwareFilter::Grep);
+    }
+    match (Some(program), parts.next()) {
         (Some("cargo"), Some("test")) if is_plain_cargo_test_command(command) => {
             Some(CommandAwareFilter::CargoTest)
         }
@@ -532,6 +568,99 @@ fn flush_git_diff_context(
     pending_context.clear();
 }
 
+fn compact_grep_output(text: &str) -> Option<String> {
+    struct Group {
+        path: String,
+        count: usize,
+        last_line_number: Option<usize>,
+        matches: Vec<(usize, String)>,
+    }
+
+    if !text.ends_with('\n') {
+        return None;
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_indexes = HashMap::new();
+    let mut newline = None;
+
+    for raw_line in text.split_inclusive('\n') {
+        let (line, line_ending) = if let Some(line) = raw_line.strip_suffix("\r\n") {
+            (line, "\r\n")
+        } else if let Some(line) = raw_line.strip_suffix('\n') {
+            (line, "\n")
+        } else {
+            (raw_line, "")
+        };
+        if !line_ending.is_empty() {
+            if newline.is_some_and(|observed| observed != line_ending) {
+                return None;
+            }
+            newline = Some(line_ending);
+        }
+
+        let (path, remainder) = line.split_once(':')?;
+        let (line_number, content) = remainder.split_once(':')?;
+        let line_number = line_number.parse::<usize>().ok()?;
+        if path.is_empty() || path.chars().any(char::is_control) || line_number == 0 {
+            return None;
+        }
+        if content
+            .split_once(':')
+            .is_some_and(|(prefix, _)| prefix.parse::<usize>().is_ok())
+        {
+            return None;
+        }
+
+        let group_index = if let Some(index) = group_indexes.get(path) {
+            *index
+        } else {
+            let index = groups.len();
+            group_indexes.insert(path.to_owned(), index);
+            groups.push(Group {
+                path: path.to_owned(),
+                count: 0,
+                last_line_number: None,
+                matches: Vec::new(),
+            });
+            index
+        };
+        let group = &mut groups[group_index];
+        if group
+            .last_line_number
+            .is_some_and(|previous| line_number <= previous)
+        {
+            return None;
+        }
+        group.last_line_number = Some(line_number);
+        group.count += 1;
+        if group.matches.len() < MAX_GREP_MATCHES_PER_FILE {
+            group.matches.push((line_number, content.to_owned()));
+        }
+    }
+
+    if groups.is_empty() {
+        return None;
+    }
+    let newline = newline.unwrap_or("\n");
+    let mut output = String::with_capacity(text.len());
+    for group in groups {
+        let omitted = group.count - group.matches.len();
+        output.push_str(&format!(
+            "{} ({} matches):{newline}",
+            group.path, group.count
+        ));
+        for (line_number, content) in group.matches {
+            output.push_str(&format!("  {line_number}:{content}{newline}"));
+        }
+        if omitted > 0 {
+            output.push_str(&format!(
+                "  ... {omitted} more matches omitted ...{newline}"
+            ));
+        }
+    }
+    (output.len() < text.len()).then_some(output)
+}
+
 fn collapse_repeated_blank_lines(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut previous_blank_line = false;
@@ -827,6 +956,86 @@ mod tests {
         let mut body = git_request("git status", output.clone());
         let stats = compact_tool_results(&mut body, false);
         assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn grep_groups_numbered_matches_and_limits_each_file_to_ten() {
+        assert!(matches!(
+            classify_command("grep -rnH needle src"),
+            Some(CommandAwareFilter::Grep)
+        ));
+        assert!(matches!(
+            classify_command("grep --line-number --with-filename needle src"),
+            Some(CommandAwareFilter::Grep)
+        ));
+        assert!(classify_command("grep -n needle src").is_none());
+        assert!(classify_command("grep -H needle src").is_none());
+        assert!(classify_command("grep -nHh needle src").is_none());
+        assert!(classify_command("grep needle src").is_none());
+        assert!(classify_command("grep -n needle src | head").is_none());
+
+        let mut output = String::new();
+        for line in 1..=24 {
+            output.push_str(&format!(
+                "src/results.rs:{line}:needle {}\n",
+                "x".repeat(90)
+            ));
+        }
+        for line in 1..=12 {
+            output.push_str(&format!("src/other.rs:{line}:needle {}\n", "x".repeat(90)));
+        }
+        let mut body = git_request("grep -nH needle src/results.rs", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.starts_with("src/results.rs (24 matches):\n"));
+        assert!(compacted.contains("  1:needle "));
+        assert!(compacted.contains("  10:needle "));
+        assert!(!compacted.contains("  11:needle "));
+        assert!(compacted.contains("  ... 14 more matches omitted ...\n"));
+        assert!(compacted.contains("src/other.rs (12 matches):\n"));
+        assert!(compacted.contains("  ... 2 more matches omitted ...\n"));
+        assert!(compacted.len() < output.len());
+        assert_eq!(stats.compacted_results, 1);
+
+        let mut body = git_request("grep -nH needle src/results.rs", output.clone());
+        let stats = compact_tool_results(&mut body, false);
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn grep_malformed_or_mixed_error_output_remains_raw() {
+        let output = format!(
+            "{}grep: missing.txt: No such file or directory\n\n\n",
+            (1..=30)
+                .map(|line| format!("src/results.rs:{line}:{}\n", "x".repeat(60)))
+                .collect::<String>()
+        );
+        let mut body = git_request("grep -nH needle src/results.rs", output.clone());
+
+        let stats = compact_tool_results(&mut body, true);
+
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+
+        let colon_path_output = (1..=30)
+            .map(|line| format!("src/file:12:{line}:{}\n", "x".repeat(60)))
+            .collect::<String>();
+        let mut body = git_request("grep -nH needle src", colon_path_output.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], colon_path_output);
+        assert_eq!(stats.compacted_results, 0);
+
+        let mut unterminated_output = (1..=30)
+            .map(|line| format!("src/results.rs:{line}:{}\n", "x".repeat(60)))
+            .collect::<String>();
+        unterminated_output.pop();
+        let mut body = git_request("grep -nH needle src", unterminated_output.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], unterminated_output);
         assert_eq!(stats.compacted_results, 0);
     }
 
