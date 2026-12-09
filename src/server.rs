@@ -6171,6 +6171,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smart_combo_routes_to_the_more_reliable_recent_target() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .route("/v1/messages", post(mock_combo_anthropic))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let state = AppState::test_with_config(
+            combo_config(
+                &base_url,
+                vec![ModelCombo {
+                    id: "smart-combo-id".to_owned(),
+                    name: "smart-combo".to_owned(),
+                    strategy: ComboStrategy::Smart,
+                    targets: combo_targets(),
+                }],
+            ),
+            std::path::PathBuf::new(),
+        );
+        for index in 0..10 {
+            for (provider_id, provider, upstream_model, success) in [
+                ("p-openai", "OpenAI test", "first-upstream", index == 0),
+                (
+                    "p-anthropic",
+                    "Anthropic test",
+                    "backup-upstream",
+                    index < 9,
+                ),
+            ] {
+                state
+                    .record(UsageEvent {
+                        request_id: format!("smart-history-{provider_id}-{index}"),
+                        attempt_index: 1,
+                        at: now_iso(),
+                        model: "smart-combo".to_owned(),
+                        provider: provider.to_owned(),
+                        provider_id: provider_id.to_owned(),
+                        account_name: "Default account".to_owned(),
+                        upstream_model: upstream_model.to_owned(),
+                        outcome: if success { "success" } else { "failure" }.to_owned(),
+                        http_status: Some(if success { 200 } else { 503 }),
+                        failure_kind: (!success).then(|| "http_error".to_owned()),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        input_tokens_reported: false,
+                        output_tokens_reported: false,
+                        duration_ms: if provider_id == "p-openai" { 50 } else { 300 },
+                    })
+                    .await;
+            }
+        }
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"smart-combo","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "anthropic fallback"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["anthropic:backup-upstream"]);
+        upstream.abort();
+    }
+
+    #[tokio::test]
     async fn round_robin_combo_falls_through_errors_and_skips_cooling_accounts() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let first_status = Arc::new(Mutex::new(StatusCode::TOO_MANY_REQUESTS));
@@ -7731,6 +7815,31 @@ mod tests {
         assert_eq!(persisted.combos[0].name, "renamed-combo");
         assert_eq!(persisted.combos[0].strategy, ComboStrategy::RoundRobin);
         assert_eq!(persisted.combos[0].targets[0].provider_id, "p-anthropic");
+        let smart_update = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                &format!("/api/combos/{id}"),
+                &json!({"name":"renamed-combo","strategy":"smart","targets":[combo_targets()[1].clone(),combo_targets()[0].clone()]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(smart_update.status(), StatusCode::OK);
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(persisted.combos[0].strategy, ComboStrategy::Smart);
+        let dashboard_combos = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/combos")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(dashboard_combos).await[0]["strategy"],
+            "smart"
+        );
         let listed = app(state.clone())
             .oneshot(
                 axum::http::Request::builder()

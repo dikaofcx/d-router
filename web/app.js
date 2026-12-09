@@ -613,7 +613,9 @@
 
   function comboMarkup(combo) {
     const targets = combo.targets.map((target, index) => `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
-    const strategyLabel = combo.strategy === 'round_robin' ? 'round-robin start rotation' : 'sequential fallback';
+    const strategyLabel = combo.strategy === 'round_robin'
+      ? 'round-robin start rotation'
+      : combo.strategy === 'smart' ? 'smart · recent performance' : 'sequential fallback';
     return `<article class="combo-row" data-id="${escapeHtml(combo.id)}">
       <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${combo.targets.length} targets · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
       <ol class="combo-sequence">${targets}</ol>
@@ -676,7 +678,9 @@
       : '<li>Choose provider/model targets to preview the route.</li>';
     const strategyNote = strategy === 'round_robin'
       ? 'This preview starts at target 1; later requests rotate the starting target before falling through.'
-      : 'Each request starts at target 1 and follows the listed order.';
+      : strategy === 'smart'
+        ? 'This preview shows configured candidates. At runtime, smart routing ranks targets by seven-day success history, then successful-response p95 latency; without recent data it keeps this order.'
+        : 'Each request starts at target 1 and follows the listed order.';
     const runtimeNote = 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
     $('#combo-preview-note').textContent = `${strategyNote} ${runtimeNote}`;
   }

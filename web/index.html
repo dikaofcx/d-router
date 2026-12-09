@@ -338,12 +338,12 @@
       <div class="dialog-head"><div><h2 id="combo-dialog-title">Create a model combo</h2><p>The public combo name is sent as the client's <code>model</code> value.</p></div><button class="icon-button close-combo-dialog" type="button" aria-label="Close dialog">×</button></div>
       <div class="form-grid">
         <label class="span-two">Public model name<input id="combo-name" name="name" required maxlength="80" placeholder="e.g. reliable-chat"><small>Must be unique and cannot match an existing provider model alias.</small></label>
-        <label class="span-two">Execution strategy<select id="combo-strategy" name="strategy"><option value="sequential">Sequential fallback</option><option value="round_robin">Round-robin start</option><option value="smart" disabled>Smart routing · unsupported</option></select><small>Round-robin rotates the starting target per request, then falls through in cycle order. Smart routing needs reliable routing signals that are not available yet.</small></label>
+        <label class="span-two">Execution strategy<select id="combo-strategy" name="strategy"><option value="sequential">Sequential fallback</option><option value="round_robin">Round-robin start</option><option value="smart">Smart · recent performance</option></select><small>Smart ranks targets using the last seven days of outcomes, then successful-response p95 latency. With no recent history, it keeps your configured order.</small></label>
       </div>
       <div class="target-editor-head"><div><strong>Target order</strong><small>At least 2, at most 12 existing targets</small></div><button class="mini-button" id="add-combo-target" type="button">＋ Add target</button></div>
       <ol id="combo-target-editor" class="combo-target-editor"></ol>
       <aside id="combo-preview" class="combo-preview" aria-labelledby="combo-preview-title" aria-live="polite"><div class="combo-preview-head"><strong id="combo-preview-title">Route preview</strong><span id="combo-preview-cap"></span></div><ol id="combo-preview-steps"></ol><p id="combo-preview-note"></p></aside>
-      <p class="helper-note">Sequential starts at the first target each time; round-robin starts at the next target and wraps through this order after upstream errors. The global maximum-attempts setting still caps attempts per request.</p>
+      <p class="helper-note">Sequential starts at the first target; round-robin rotates the starting target; smart ranks targets from recent history. Each strategy falls through after upstream errors, and the global maximum-attempts setting caps attempts per request.</p>
       <div id="combo-form-error" class="form-error" role="alert"></div>
       <div class="dialog-actions"><button class="button button-quiet close-combo-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Save combo</button></div>
     </form>

@@ -34,6 +34,7 @@ pub enum ComboStrategy {
     #[default]
     Sequential,
     RoundRobin,
+    Smart,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

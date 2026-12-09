@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque},
     env,
     fs::{self, OpenOptions},
@@ -79,6 +80,13 @@ pub struct RouteCandidates {
 struct ProviderSpend {
     requests: u64,
     estimated_cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ComboRouteMetric {
+    attempts: u64,
+    successes: u64,
+    p95_success_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -716,6 +724,22 @@ impl AppState {
             });
         }
 
+        if combo_strategy == ComboStrategy::Smart && all.len() > 1 {
+            let cutoff = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+            let metrics = {
+                let db = self.0.usage_db.lock().await;
+                query_combo_route_metrics(&db, model, &cutoff)
+            };
+            match metrics {
+                Ok(metrics) => all.sort_by(|(left, _), (right, _)| {
+                    compare_combo_route_metrics(metrics.get(&left.id), metrics.get(&right.id))
+                }),
+                Err(db_error) => {
+                    tracing::warn!(%db_error, model, "smart combo routing metrics unavailable; preserving configured target order");
+                }
+            }
+        }
+
         if combo_strategy == ComboStrategy::RoundRobin
             && let Some(combo_id) = combo_id
             && all.len() > 1
@@ -1166,6 +1190,87 @@ impl AppState {
             .get(&(provider_id.to_owned(), account_id.to_owned()))
             .cloned()
     }
+}
+
+fn query_combo_route_metrics(
+    connection: &Connection,
+    model: &str,
+    cutoff: &str,
+) -> rusqlite::Result<HashMap<String, ComboRouteMetric>> {
+    let mut statement = connection.prepare(
+        "WITH filtered AS (
+             SELECT provider_id, outcome, duration_ms
+             FROM usage_events
+             WHERE model = ?1 AND at >= ?2 AND provider_id <> ''
+         ),
+         summary AS (
+             SELECT provider_id, COUNT(*) AS attempts,
+                    SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END) AS successes
+             FROM filtered GROUP BY provider_id
+         ),
+         ranked AS (
+             SELECT provider_id, duration_ms,
+                    ROW_NUMBER() OVER (PARTITION BY provider_id ORDER BY duration_ms) AS sample_rank,
+                    COUNT(*) OVER (PARTITION BY provider_id) AS sample_count
+             FROM filtered WHERE outcome = 'success' AND duration_ms > 0
+         ),
+         percentiles AS (
+             SELECT provider_id,
+                    MAX(CASE WHEN sample_rank = ((sample_count * 95 + 99) / 100)
+                             THEN duration_ms END) AS p95_success_ms
+             FROM ranked GROUP BY provider_id
+         )
+         SELECT summary.provider_id, summary.attempts, summary.successes,
+                percentiles.p95_success_ms
+         FROM summary LEFT JOIN percentiles USING (provider_id)",
+    )?;
+    statement
+        .query_map(params![model, cutoff], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                ComboRouteMetric {
+                    attempts: from_db_integer(row.get(1)?),
+                    successes: from_db_integer(row.get(2)?),
+                    p95_success_ms: row.get::<_, Option<i64>>(3)?.map(from_db_integer),
+                },
+            ))
+        })?
+        .collect()
+}
+
+fn compare_combo_route_metrics(
+    left: Option<&ComboRouteMetric>,
+    right: Option<&ComboRouteMetric>,
+) -> Ordering {
+    let left_confidence = left.map_or(0.0, |metric| {
+        wilson_lower_bound(metric.successes, metric.attempts)
+    });
+    let right_confidence = right.map_or(0.0, |metric| {
+        wilson_lower_bound(metric.successes, metric.attempts)
+    });
+    right_confidence.total_cmp(&left_confidence).then_with(|| {
+        match (
+            left.and_then(|metric| metric.p95_success_ms),
+            right.and_then(|metric| metric.p95_success_ms),
+        ) {
+            (Some(left_ms), Some(right_ms)) => left_ms.cmp(&right_ms),
+            _ => Ordering::Equal,
+        }
+    })
+}
+
+fn wilson_lower_bound(successes: u64, attempts: u64) -> f64 {
+    if attempts == 0 {
+        return 0.0;
+    }
+    let z = 1.96;
+    let z_squared = z * z;
+    let count = attempts as f64;
+    let rate = successes as f64 / count;
+    let denominator = 1.0 + z_squared / count;
+    let center = rate + z_squared / (2.0 * count);
+    let margin = z * (rate * (1.0 - rate) / count + z_squared / (4.0 * count * count)).sqrt();
+    ((center - margin) / denominator).max(0.0)
 }
 
 pub fn hash_client_api_key(secret: &str) -> String {
@@ -1877,6 +1982,34 @@ mod tests {
         }
     }
 
+    fn route_history_event(
+        request_id: &str,
+        model: &str,
+        provider_id: &str,
+        outcome: &str,
+        duration_ms: u64,
+        at: String,
+    ) -> UsageEvent {
+        UsageEvent {
+            request_id: request_id.to_owned(),
+            attempt_index: 1,
+            at,
+            model: model.to_owned(),
+            provider: provider_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            account_name: "test-account".to_owned(),
+            upstream_model: model.to_owned(),
+            outcome: outcome.to_owned(),
+            http_status: Some(if outcome == "success" { 200 } else { 503 }),
+            failure_kind: (outcome != "success").then(|| "http_error".to_owned()),
+            input_tokens: 0,
+            output_tokens: 0,
+            input_tokens_reported: false,
+            output_tokens_reported: false,
+            duration_ms,
+        }
+    }
+
     #[tokio::test]
     async fn provider_cap_spend_aggregates_all_attempts_and_falls_back_at_limit() {
         let state = test_state();
@@ -2145,6 +2278,117 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn smart_combo_uses_recent_reliability_then_success_latency_and_keeps_cold_order() {
+        let state = test_state();
+        let target_b = ComboTarget {
+            provider_id: "provider-b".to_owned(),
+            model_alias: "shared-model".to_owned(),
+        };
+        let target_a = ComboTarget {
+            provider_id: "provider-a".to_owned(),
+            model_alias: "shared-model".to_owned(),
+        };
+        state.0.config.write().await.combos = vec![
+            ModelCombo {
+                id: "smart-reliable".to_owned(),
+                name: "smart-reliable".to_owned(),
+                strategy: ComboStrategy::Smart,
+                targets: vec![target_b.clone(), target_a.clone()],
+            },
+            ModelCombo {
+                id: "smart-fast".to_owned(),
+                name: "smart-fast".to_owned(),
+                strategy: ComboStrategy::Smart,
+                targets: vec![target_b.clone(), target_a.clone()],
+            },
+            ModelCombo {
+                id: "smart-cold".to_owned(),
+                name: "smart-cold".to_owned(),
+                strategy: ComboStrategy::Smart,
+                targets: vec![target_b, target_a],
+            },
+        ];
+        let now = Utc::now().to_rfc3339();
+        for index in 0..10 {
+            let a_outcome = if index < 8 { "success" } else { "failure" };
+            let b_outcome = if index < 2 { "success" } else { "failure" };
+            state
+                .record(route_history_event(
+                    &format!("reliable-a-{index}"),
+                    "smart-reliable",
+                    "provider-a",
+                    a_outcome,
+                    250,
+                    now.clone(),
+                ))
+                .await;
+            state
+                .record(route_history_event(
+                    &format!("reliable-b-{index}"),
+                    "smart-reliable",
+                    "provider-b",
+                    b_outcome,
+                    40,
+                    now.clone(),
+                ))
+                .await;
+        }
+        for index in 0..4 {
+            state
+                .record(route_history_event(
+                    &format!("fast-a-{index}"),
+                    "smart-fast",
+                    "provider-a",
+                    "success",
+                    100,
+                    now.clone(),
+                ))
+                .await;
+            state
+                .record(route_history_event(
+                    &format!("fast-b-{index}"),
+                    "smart-fast",
+                    "provider-b",
+                    "success",
+                    800,
+                    now.clone(),
+                ))
+                .await;
+        }
+        let old = (Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+        state
+            .record(route_history_event(
+                "cold-old-success",
+                "smart-cold",
+                "provider-a",
+                "success",
+                5,
+                old,
+            ))
+            .await;
+
+        let reliable = state.candidates_for_model("smart-reliable").await;
+        assert_eq!(reliable.candidates[0].0.id, "provider-a");
+        let fast = state.candidates_for_model("smart-fast").await;
+        assert_eq!(fast.candidates[0].0.id, "provider-a");
+        let cold = state.candidates_for_model("smart-cold").await;
+        assert_eq!(cold.candidates[0].0.id, "provider-b");
+        let no_latency = ComboRouteMetric {
+            attempts: 2,
+            successes: 1,
+            p95_success_ms: None,
+        };
+        let known_latency = ComboRouteMetric {
+            p95_success_ms: Some(100),
+            ..no_latency
+        };
+        assert_eq!(
+            compare_combo_route_metrics(Some(&no_latency), Some(&known_latency)),
+            Ordering::Equal
+        );
     }
 
     #[tokio::test]
