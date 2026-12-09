@@ -2593,7 +2593,16 @@ async fn execute_embeddings_inner(
                     Some("http_error"),
                 ))
                 .await;
-            if !retryable(status) && !is_combo {
+            if quota_error_from_response(status, &message) && !account_cooldown_status(status) {
+                state
+                    .mark_account_failure(&provider.id, &account.id, None)
+                    .await;
+                last_retry_after_seconds = state
+                    .account_runtime_status(&provider.id, &account.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            }
+            if !retryable_response(status, &message) && !is_combo {
                 break;
             }
             continue;
@@ -3043,7 +3052,16 @@ async fn execute_chat_inner(
                     Some("http_error"),
                 ))
                 .await;
-            if !retryable(status) && !is_combo {
+            if quota_error_from_response(status, &message) && !account_cooldown_status(status) {
+                state
+                    .mark_account_failure(&provider.id, &account.id, None)
+                    .await;
+                last_retry_after_seconds = state
+                    .account_runtime_status(&provider.id, &account.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            }
+            if !retryable_response(status, &message) && !is_combo {
                 break;
             }
             continue;
@@ -3329,6 +3347,30 @@ fn account_cooldown_status(status: StatusCode) -> bool {
             | StatusCode::FORBIDDEN
             | StatusCode::TOO_MANY_REQUESTS
     )
+}
+
+fn quota_error_from_response(status: StatusCode, message: &str) -> bool {
+    if !status.is_client_error() || account_cooldown_status(status) || cooldown_status(status) {
+        return false;
+    }
+    let message = message.to_ascii_lowercase();
+    [
+        "rate limit",
+        "rate_limit_exceeded",
+        "too many requests",
+        "tokens per minute",
+        "requests per minute",
+        "exceeded your current quota",
+        "quota exceeded",
+        "insufficient credit",
+        "credit balance is too low",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+}
+
+fn retryable_response(status: StatusCode, message: &str) -> bool {
+    retryable(status) || quota_error_from_response(status, message)
 }
 
 fn cooldown_error(retry_after_seconds: u64) -> Response {
@@ -4876,6 +4918,7 @@ mod tests {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         content: &'static str,
         exhausted: bool,
+        error: Option<(StatusCode, &'static str)>,
     }
 
     #[derive(Clone)]
@@ -5120,6 +5163,9 @@ mod tests {
         Json(body): Json<Value>,
     ) -> Response {
         mock.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some((status, message)) = mock.error {
+            return (status, Json(json!({"error":{"message":message}}))).into_response();
+        }
         let mut response = Json(json!({
             "id":"quota-route-test",
             "object":"chat.completion",
@@ -5321,6 +5367,7 @@ mod tests {
     struct EmbeddingsMockState {
         status: StatusCode,
         requests: Arc<Mutex<Vec<Value>>>,
+        error_message: &'static str,
     }
     async fn mock_embeddings(
         State(mock): State<EmbeddingsMockState>,
@@ -5330,7 +5377,7 @@ mod tests {
         if !mock.status.is_success() {
             return (
                 mock.status,
-                Json(json!({"error":{"message":"temporary embedding failure"}})),
+                Json(json!({"error":{"message":mock.error_message}})),
             )
                 .into_response();
         }
@@ -5352,6 +5399,7 @@ mod tests {
         let mock = EmbeddingsMockState {
             status,
             requests: requests.clone(),
+            error_message: "temporary embedding failure",
         };
         let server = tokio::spawn(async move {
             axum::serve(
@@ -5374,6 +5422,7 @@ mod tests {
         let first_mock = EmbeddingsMockState {
             status: StatusCode::SERVICE_UNAVAILABLE,
             requests: first_requests.clone(),
+            error_message: "temporary embedding failure",
         };
         let first_server = tokio::spawn(async move {
             axum::serve(
@@ -5391,6 +5440,7 @@ mod tests {
         let second_mock = EmbeddingsMockState {
             status: StatusCode::OK,
             requests: second_requests.clone(),
+            error_message: "",
         };
         let second_server = tokio::spawn(async move {
             axum::serve(
@@ -5467,6 +5517,99 @@ mod tests {
         assert_eq!(successful.model, "embedder");
         assert_eq!(successful.input_tokens, 3);
         assert_eq!(successful.output_tokens, 0);
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn embeddings_quota_text_on_http_413_falls_back_and_cools_only_the_account() {
+        let first_requests = Arc::new(Mutex::new(Vec::new()));
+        let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_address = first_listener.local_addr().unwrap();
+        let first_mock = EmbeddingsMockState {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            requests: first_requests.clone(),
+            error_message: "rate_limit_exceeded: tokens per minute quota exceeded",
+        };
+        let first_server = tokio::spawn(async move {
+            axum::serve(
+                first_listener,
+                Router::new()
+                    .route("/v1/embeddings", post(mock_embeddings))
+                    .with_state(first_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let second_requests = Arc::new(Mutex::new(Vec::new()));
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_address = second_listener.local_addr().unwrap();
+        let second_mock = EmbeddingsMockState {
+            status: StatusCode::OK,
+            requests: second_requests.clone(),
+            error_message: "",
+        };
+        let second_server = tokio::spawn(async move {
+            axum::serve(
+                second_listener,
+                Router::new()
+                    .route("/v1/embeddings", post(mock_embeddings))
+                    .with_state(second_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let first_provider = combo_provider(
+            "p-embedding-quota-first",
+            "Quota embeddings provider",
+            &format!("http://{first_address}/v1"),
+            ApiFormat::OpenAi,
+            "embedder",
+            "upstream-embedder-first",
+        );
+        let mut second_provider = combo_provider(
+            "p-embedding-quota-second",
+            "Fallback embeddings provider",
+            &format!("http://{second_address}/v1"),
+            ApiFormat::OpenAi,
+            "embedder",
+            "upstream-embedder-second",
+        );
+        second_provider.priority = 1;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![first_provider, second_provider],
+                max_attempts: 4,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"embedder","input":"hello world"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_json(response).await["model"], "embedder");
+        assert_eq!(first_requests.lock().unwrap().len(), 1);
+        assert_eq!(second_requests.lock().unwrap().len(), 1);
+        assert!(
+            state
+                .account_runtime_status("p-embedding-quota-first", "default")
+                .await
+                .cooldown_remaining_seconds
+                .is_some()
+        );
+        assert!(
+            state
+                .provider_runtime_status("p-embedding-quota-first")
+                .await
+                .cooldown_remaining_seconds
+                .is_none()
+        );
         first_server.abort();
         second_server.abort();
     }
@@ -6793,6 +6936,7 @@ mod tests {
                             calls,
                             content: "first provider",
                             exhausted: true,
+                            error: None,
                         }),
                 )
                 .await
@@ -6814,6 +6958,7 @@ mod tests {
                             calls,
                             content: "fallback provider",
                             exhausted: false,
+                            error: None,
                         }),
                 )
                 .await
@@ -6881,6 +7026,148 @@ mod tests {
 
         first_server.abort();
         second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn quota_text_on_http_413_falls_back_and_cools_only_the_account() {
+        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_address = first_listener.local_addr().unwrap();
+        let first_server = tokio::spawn({
+            let calls = first_calls.clone();
+            async move {
+                axum::serve(
+                    first_listener,
+                    Router::new()
+                        .route("/v1/chat/completions", post(mock_quota_route_chat))
+                        .with_state(QuotaRouteMockState {
+                            calls,
+                            content: "unreachable",
+                            exhausted: false,
+                            error: Some((
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "rate_limit_exceeded: tokens per minute quota exceeded",
+                            )),
+                        }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_address = second_listener.local_addr().unwrap();
+        let second_server = tokio::spawn({
+            let calls = second_calls.clone();
+            async move {
+                axum::serve(
+                    second_listener,
+                    Router::new()
+                        .route("/v1/chat/completions", post(mock_quota_route_chat))
+                        .with_state(QuotaRouteMockState {
+                            calls,
+                            content: "fallback provider",
+                            exhausted: false,
+                            error: None,
+                        }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let mut first_provider = combo_provider(
+            "quota-text-first",
+            "Quota text first",
+            &format!("http://{first_address}/v1"),
+            ApiFormat::OpenAi,
+            "quota-model",
+            "upstream-first",
+        );
+        first_provider.priority = 0;
+        let mut second_provider = combo_provider(
+            "quota-text-second",
+            "Quota text fallback",
+            &format!("http://{second_address}/v1"),
+            ApiFormat::OpenAi,
+            "quota-model",
+            "upstream-second",
+        );
+        second_provider.priority = 1;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![first_provider, second_provider],
+                max_attempts: 4,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let request = || {
+            json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"quota-model","messages":[{"role":"user","content":"hello"}]}),
+            )
+        };
+
+        let first_response = app(state.clone()).oneshot(request()).await.unwrap();
+        assert_eq!(first_response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(first_response).await["choices"][0]["message"]["content"],
+            "fallback provider"
+        );
+        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let account_status = state
+            .account_runtime_status("quota-text-first", "default")
+            .await;
+        assert!(account_status.cooldown_remaining_seconds.is_some());
+        assert_eq!(account_status.consecutive_failures, 1);
+        assert!(
+            state
+                .provider_runtime_status("quota-text-first")
+                .await
+                .cooldown_remaining_seconds
+                .is_none()
+        );
+
+        let second_response = app(state.clone()).oneshot(request()).await.unwrap();
+        assert_eq!(second_response.status(), StatusCode::OK);
+        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        first_server.abort();
+        second_server.abort();
+    }
+
+    #[test]
+    fn quota_text_classifier_is_limited_to_known_client_error_phrases() {
+        assert!(quota_error_from_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "rate_limit_exceeded: tokens per minute"
+        ));
+        assert!(quota_error_from_response(
+            StatusCode::BAD_REQUEST,
+            "You exceeded your current quota"
+        ));
+        assert!(!quota_error_from_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request payload is too large"
+        ));
+        assert!(!quota_error_from_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "quota exceeded"
+        ));
+        assert!(!quota_error_from_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "rate limit"
+        ));
+        assert!(!quota_error_from_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit"
+        ));
+        assert!(!retryable_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request payload is too large"
+        ));
     }
 
     #[tokio::test]
