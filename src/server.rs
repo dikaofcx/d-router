@@ -2585,7 +2585,7 @@ async fn execute_embeddings_inner(
             continue;
         }
         let (accounts, account_retry) = state
-            .account_candidates_for_access(&provider, &access)
+            .account_candidates_for_model_and_access(&provider, &mapping.alias, &access)
             .await;
         if accounts.is_empty() {
             if let Some(seconds) = account_retry {
@@ -2801,13 +2801,23 @@ async fn execute_embeddings_inner(
             .observe_account_quota(&provider.id, &account_id, upstream.headers())
             .await;
         if !status.is_success() {
-            if account_cooldown_status(status) {
+            let response_retry_after = retry_after_delay(upstream.headers());
+            let message = upstream.text().await.unwrap_or_default();
+            let model_cooldown = nvidia_model_degraded_cooldown(&provider.id, &message);
+            if let Some(cooldown) = model_cooldown {
                 state
-                    .mark_account_failure(
+                    .mark_account_model_failure(&provider.id, &account.id, &mapping.alias, cooldown)
+                    .await;
+                last_retry_after_seconds = state
+                    .account_model_cooldown_remaining_seconds(
                         &provider.id,
                         &account.id,
-                        retry_after_delay(upstream.headers()),
+                        &mapping.alias,
                     )
+                    .await;
+            } else if account_cooldown_status(status) {
+                state
+                    .mark_account_failure(&provider.id, &account.id, response_retry_after)
                     .await;
                 last_retry_after_seconds = state
                     .account_runtime_status(&provider.id, &account.id)
@@ -2815,7 +2825,7 @@ async fn execute_embeddings_inner(
                     .cooldown_remaining_seconds;
             } else if cooldown_status(status) {
                 state
-                    .mark_provider_failure(&provider.id, retry_after_delay(upstream.headers()))
+                    .mark_provider_failure(&provider.id, response_retry_after)
                     .await;
                 blocked_providers.insert(provider.id.clone());
                 last_retry_after_seconds = state
@@ -2825,7 +2835,6 @@ async fn execute_embeddings_inner(
             } else {
                 last_retry_after_seconds = None;
             }
-            let message = upstream.text().await.unwrap_or_default();
             last_error = format!(
                 "Provider '{}' returned HTTP {}: {}",
                 provider.name,
@@ -2844,7 +2853,10 @@ async fn execute_embeddings_inner(
                     Some("http_error"),
                 ))
                 .await;
-            if quota_error_from_response(status, &message) && !account_cooldown_status(status) {
+            if model_cooldown.is_none()
+                && quota_error_from_response(status, &message)
+                && !account_cooldown_status(status)
+            {
                 state
                     .mark_account_failure(&provider.id, &account.id, None)
                     .await;
@@ -2853,10 +2865,11 @@ async fn execute_embeddings_inner(
                     .await
                     .cooldown_remaining_seconds;
             }
-            if is_combo && request_scoped_client_error(status, &message) {
+            if model_cooldown.is_none() && is_combo && request_scoped_client_error(status, &message)
+            {
                 blocked_members.insert((provider.id.clone(), mapping.alias.clone()));
             }
-            if !retryable_response(status, &message) && !is_combo {
+            if !retryable_response(status, &message) && !is_combo && model_cooldown.is_none() {
                 break;
             }
             continue;
@@ -2921,6 +2934,9 @@ async fn execute_embeddings_inner(
             .and_then(Value::as_u64);
         response_body["model"] = json!(requested_model);
         state.mark_account_success(&provider.id, &account.id).await;
+        state
+            .mark_account_model_success(&provider.id, &account.id, &mapping.alias)
+            .await;
         state.mark_provider_success(&provider.id).await;
         state
             .record(event(
@@ -3095,17 +3111,10 @@ async fn execute_fusion(
         requested_model,
     } = context;
     let panel_limit = max_attempts.saturating_sub(1);
-    let mut panel = Vec::with_capacity(panel_limit);
-    let mut selected_targets = HashSet::new();
+    let mut panel: Vec<(Provider, ModelMapping, Vec<CredentialAccount>)> =
+        Vec::with_capacity(panel_limit);
     let mut local_admission_retry = None;
     for (provider, mapping, account) in candidates {
-        if panel.len() >= panel_limit {
-            break;
-        }
-        let target_key = (provider.id.clone(), mapping.alias.clone());
-        if selected_targets.contains(&target_key) {
-            continue;
-        }
         if let Some(seconds) = state
             .local_admission_delay(&provider.id, &account, &mapping.alias)
             .await
@@ -3114,8 +3123,22 @@ async fn execute_fusion(
                 Some(local_admission_retry.map_or(seconds, |old: u64| old.min(seconds)));
             continue;
         }
-        selected_targets.insert(target_key);
-        panel.push((provider, mapping, account));
+        if let Some((_, _, accounts)) =
+            panel
+                .iter_mut()
+                .find(|(selected_provider, selected_mapping, _)| {
+                    selected_provider.id == provider.id && selected_mapping.alias == mapping.alias
+                })
+        {
+            if !accounts.iter().any(|existing| existing.id == account.id) {
+                accounts.push(account);
+            }
+            continue;
+        }
+        if panel.len() >= panel_limit {
+            continue;
+        }
+        panel.push((provider, mapping, vec![account]));
     }
     if panel.is_empty() {
         if let Some(seconds) = local_admission_retry {
@@ -3131,7 +3154,7 @@ async fn execute_fusion(
     let panel_count = panel.len();
     let quorum = panel_count / 2 + 1;
     let mut tasks = tokio::task::JoinSet::new();
-    for (offset, (provider, mapping, account)) in panel.into_iter().enumerate() {
+    for (offset, (provider, mapping, accounts)) in panel.into_iter().enumerate() {
         let context = FusionContext {
             state: state.clone(),
             access: access.clone(),
@@ -3140,8 +3163,13 @@ async fn execute_fusion(
         };
         let body = body.clone();
         tasks.spawn(async move {
-            let result =
-                fusion_provider_call(context, body, (provider, mapping, account), offset + 1).await;
+            let result = fusion_provider_call_with_model_fallback(
+                context,
+                body,
+                (provider, mapping, accounts),
+                offset + 1,
+            )
+            .await;
             (offset + 1, result)
         });
     }
@@ -3199,26 +3227,29 @@ async fn execute_fusion(
                 })
         {
             let (accounts, _) = state
-                .account_candidates_for_access(&provider, &access)
+                .account_candidates_for_model_and_access(&provider, &mapping.alias, &access)
                 .await;
-            accounts
-                .into_iter()
-                .next()
-                .map(|account| (provider, mapping, account))
+            let mut eligible_accounts = Vec::new();
+            for account in accounts {
+                if state
+                    .local_admission_delay(&provider.id, &account, &mapping.alias)
+                    .await
+                    .is_none()
+                {
+                    eligible_accounts.push(account);
+                }
+            }
+            Some((provider, mapping, eligible_accounts))
         } else {
             None
         }
     } else {
         None
     };
-    let Some((provider, mapping, account)) = judge_candidate else {
+    let Some((provider, mapping, accounts)) = judge_candidate else {
         return Json(first_panel_response).into_response();
     };
-    if state
-        .local_admission_delay(&provider.id, &account, &mapping.alias)
-        .await
-        .is_some()
-    {
+    if accounts.is_empty() {
         return Json(first_panel_response).into_response();
     }
 
@@ -3247,15 +3278,15 @@ async fn execute_fusion(
         "content":format!("Synthesize the candidate answers below into one accurate response to the original conversation. The panel reached a majority quorum of {quorum} out of {panel_count} launched targets when available; fewer may be present because of failures or the grace window.\n{candidate_text}")
     }));
     judge_body["messages"] = Value::Array(judge_messages);
-    match fusion_provider_call(
+    match fusion_provider_call_with_model_fallback(
         FusionContext {
-            state,
-            access,
-            request_id,
-            requested_model,
+            state: state.clone(),
+            access: access.clone(),
+            request_id: request_id.clone(),
+            requested_model: requested_model.clone(),
         },
         judge_body,
-        (provider, mapping, account),
+        (provider, mapping, accounts),
         panel_count + 1,
     )
     .await
@@ -3263,6 +3294,50 @@ async fn execute_fusion(
         Ok(response) => Json(response).into_response(),
         Err(_) => Json(first_panel_response).into_response(),
     }
+}
+
+async fn fusion_provider_call_with_model_fallback(
+    context: FusionContext,
+    body: Value,
+    target: (Provider, ModelMapping, Vec<CredentialAccount>),
+    attempt_index: usize,
+) -> Result<Value, FusionCallError> {
+    let (provider, mapping, accounts) = target;
+    let mut last_model_failure = None;
+    for account in accounts {
+        let account_id = account.id.clone();
+        match fusion_provider_call(
+            context.clone(),
+            body.clone(),
+            (provider.clone(), mapping.clone(), account),
+            attempt_index,
+        )
+        .await
+        {
+            Ok(response) => return Ok(response),
+            Err(failure) => {
+                let model_cooldown_active = context
+                    .state
+                    .account_model_cooldown_remaining_seconds(
+                        &provider.id,
+                        &account_id,
+                        &mapping.alias,
+                    )
+                    .await
+                    .is_some();
+                if model_cooldown_active {
+                    last_model_failure = Some(failure);
+                    continue;
+                }
+                return Err(failure);
+            }
+        }
+    }
+    Err(last_model_failure.unwrap_or(FusionCallError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "No eligible credential account is available for this Fusion target".to_owned(),
+        retry_after_seconds: None,
+    }))
 }
 
 async fn fusion_provider_call(
@@ -3419,7 +3494,16 @@ async fn fusion_provider_call(
         .await;
     if !status.is_success() {
         let retry_after = retry_after_delay(upstream.headers());
-        let retry_after_seconds = if account_cooldown_status(status) {
+        let message = upstream.text().await.unwrap_or_default();
+        let model_cooldown = nvidia_model_degraded_cooldown(&provider.id, &message);
+        let retry_after_seconds = if let Some(cooldown) = model_cooldown {
+            state
+                .mark_account_model_failure(&provider.id, &account.id, &mapping.alias, cooldown)
+                .await;
+            state
+                .account_model_cooldown_remaining_seconds(&provider.id, &account.id, &mapping.alias)
+                .await
+        } else if account_cooldown_status(status) {
             state
                 .mark_account_failure(&provider.id, &account.id, retry_after)
                 .await;
@@ -3436,7 +3520,6 @@ async fn fusion_provider_call(
         } else {
             None
         };
-        let message = upstream.text().await.unwrap_or_default();
         let safe_message = safe_upstream_text(&message, 450, &provider);
         state
             .record(event(
@@ -3449,7 +3532,10 @@ async fn fusion_provider_call(
                 Some("http_error"),
             ))
             .await;
-        if quota_error_from_response(status, &message) && !account_cooldown_status(status) {
+        if model_cooldown.is_none()
+            && quota_error_from_response(status, &message)
+            && !account_cooldown_status(status)
+        {
             state
                 .mark_account_failure(&provider.id, &account.id, None)
                 .await;
@@ -3497,6 +3583,9 @@ async fn fusion_provider_call(
     };
     response["model"] = json!(requested_model);
     state.mark_account_success(&provider.id, &account.id).await;
+    state
+        .mark_account_model_success(&provider.id, &account.id, &mapping.alias)
+        .await;
     state.mark_provider_success(&provider.id).await;
     state
         .record(event(
@@ -3597,7 +3686,7 @@ async fn execute_chat_inner(
     let mut retry_after_seconds = route.retry_after_seconds;
     for (provider, mapping) in route.candidates {
         let (accounts, account_retry) = state
-            .account_candidates_for_access(&provider, &access)
+            .account_candidates_for_model_and_access(&provider, &mapping.alias, &access)
             .await;
         if accounts.is_empty() {
             if let Some(seconds) = account_retry {
@@ -3848,8 +3937,22 @@ async fn execute_chat_inner(
             .await;
         if !status.is_success() {
             let status_code = status.as_u16();
-            if account_cooldown_status(status) {
-                let retry_after = retry_after_delay(upstream.headers());
+            let response_retry_after = retry_after_delay(upstream.headers());
+            let message = upstream.text().await.unwrap_or_default();
+            let model_cooldown = nvidia_model_degraded_cooldown(&provider.id, &message);
+            if let Some(cooldown) = model_cooldown {
+                state
+                    .mark_account_model_failure(&provider.id, &account.id, &mapping.alias, cooldown)
+                    .await;
+                last_retry_after_seconds = state
+                    .account_model_cooldown_remaining_seconds(
+                        &provider.id,
+                        &account.id,
+                        &mapping.alias,
+                    )
+                    .await;
+            } else if account_cooldown_status(status) {
+                let retry_after = response_retry_after;
                 state
                     .mark_account_failure(&provider.id, &account.id, retry_after)
                     .await;
@@ -3858,7 +3961,7 @@ async fn execute_chat_inner(
                     .await
                     .cooldown_remaining_seconds;
             } else if cooldown_status(status) {
-                let retry_after = retry_after_delay(upstream.headers());
+                let retry_after = response_retry_after;
                 state.mark_provider_failure(&provider.id, retry_after).await;
                 blocked_providers.insert(provider.id.clone());
                 last_retry_after_seconds = state
@@ -3868,7 +3971,6 @@ async fn execute_chat_inner(
             } else {
                 last_retry_after_seconds = None;
             }
-            let message = upstream.text().await.unwrap_or_default();
             last_error = format!(
                 "Provider '{}' returned HTTP {}: {}",
                 provider.name,
@@ -3887,7 +3989,10 @@ async fn execute_chat_inner(
                     Some("http_error"),
                 ))
                 .await;
-            if quota_error_from_response(status, &message) && !account_cooldown_status(status) {
+            if model_cooldown.is_none()
+                && quota_error_from_response(status, &message)
+                && !account_cooldown_status(status)
+            {
                 state
                     .mark_account_failure(&provider.id, &account.id, None)
                     .await;
@@ -3896,18 +4001,21 @@ async fn execute_chat_inner(
                     .await
                     .cooldown_remaining_seconds;
             }
-            if is_combo && request_scoped_client_error(status, &message) {
+            if model_cooldown.is_none() && is_combo && request_scoped_client_error(status, &message)
+            {
                 blocked_members.insert((provider.id.clone(), mapping.alias.clone()));
             }
-            if !retryable_response(status, &message) && !is_combo {
+            if !retryable_response(status, &message) && !is_combo && model_cooldown.is_none() {
                 break;
             }
             continue;
         }
-
         if stream {
             let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
             state.mark_account_success(&provider.id, &account.id).await;
+            state
+                .mark_account_model_success(&provider.id, &account.id, &mapping.alias)
+                .await;
             state.mark_provider_success(&provider.id).await;
             state
                 .record(event(
@@ -4067,6 +4175,9 @@ async fn execute_chat_inner(
             openai_response.clone()
         };
         state.mark_account_success(&provider.id, &account.id).await;
+        state
+            .mark_account_model_success(&provider.id, &account.id, &mapping.alias)
+            .await;
         state.mark_provider_success(&provider.id).await;
         state
             .record(event(
@@ -4188,6 +4299,11 @@ fn account_cooldown_status(status: StatusCode) -> bool {
             | StatusCode::FORBIDDEN
             | StatusCode::TOO_MANY_REQUESTS
     )
+}
+
+fn nvidia_model_degraded_cooldown(provider_id: &str, message: &str) -> Option<Duration> {
+    (provider_id == "nvidia" && message.to_ascii_lowercase().contains("degraded"))
+        .then_some(Duration::from_secs(15 * 60))
 }
 
 fn quota_error_from_response(status: StatusCode, message: &str) -> bool {
@@ -5827,6 +5943,11 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct FusionAccountFallbackMockState {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[derive(Clone)]
     struct RequestScopedComboMockState {
         calls: Arc<Mutex<Vec<(String, String)>>>,
     }
@@ -6214,6 +6335,45 @@ mod tests {
         };
         Json(json!({
             "id":"chatcmpl-fusion-mock",
+            "object":"chat.completion",
+            "created":1,
+            "model":model,
+            "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}
+        }))
+        .into_response()
+    }
+
+    async fn mock_fusion_account_fallback(
+        State(mock): State<FusionAccountFallbackMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        mock.calls
+            .lock()
+            .unwrap()
+            .push((model.clone(), token.clone()));
+        if token == "Bearer first-account-secret" && ["panel-a", "judge"].contains(&model.as_str())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":"NVIDIA degraded"}})),
+            )
+                .into_response();
+        }
+        let content = if model == "judge" {
+            "judge synthesized".to_owned()
+        } else {
+            format!("{model} answer")
+        };
+        Json(json!({
+            "id":"chatcmpl-fusion-account-fallback",
             "object":"chat.completion",
             "created":1,
             "model":model,
@@ -7519,6 +7679,176 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_degraded_error_classifier_is_provider_specific_and_case_insensitive() {
+        assert_eq!(
+            nvidia_model_degraded_cooldown("nvidia", "Model cluster DEGRADED"),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(
+            nvidia_model_degraded_cooldown("openai", "model degraded"),
+            None
+        );
+        assert_eq!(
+            nvidia_model_degraded_cooldown("NVIDIA", "model degraded"),
+            None
+        );
+        assert_eq!(
+            nvidia_model_degraded_cooldown("nvidia", "unavailable"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn nvidia_degraded_falls_back_by_model_without_blocking_other_alias() {
+        #[derive(Clone)]
+        struct MockState {
+            calls: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        async fn mock_nvidia_request(
+            axum::extract::State(state): axum::extract::State<MockState>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> Response {
+            let authorization = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let model = body["model"].as_str().unwrap_or_default().to_owned();
+            state
+                .calls
+                .lock()
+                .unwrap()
+                .push((authorization.clone(), model.clone()));
+            if authorization == "Bearer first-secret" && model == "degraded-upstream" {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error":{"message":"NVIDIA model cluster degraded"}})),
+                )
+                    .into_response();
+            }
+            axum::Json(json!({
+                "id":"mock-completion",
+                "object":"chat.completion",
+                "created":1,
+                "model":model,
+                "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+            }))
+            .into_response()
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mock = MockState {
+            calls: calls.clone(),
+        };
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_nvidia_request))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut provider = combo_provider(
+            "nvidia",
+            "NVIDIA test",
+            &base_url,
+            ApiFormat::OpenAi,
+            "degraded",
+            "degraded-upstream",
+        );
+        provider.models.push(ModelMapping {
+            alias: "healthy".to_owned(),
+            upstream: "healthy-upstream".to_owned(),
+            capabilities: None,
+        });
+        provider.accounts = vec![
+            crate::config::CredentialAccount {
+                id: "first".to_owned(),
+                name: "First account".to_owned(),
+                priority: 0,
+                api_key: Some("first-secret".to_owned()),
+                ..crate::config::CredentialAccount::default()
+            },
+            crate::config::CredentialAccount {
+                id: "second".to_owned(),
+                name: "Second account".to_owned(),
+                priority: 1,
+                api_key: Some("second-secret".to_owned()),
+                ..crate::config::CredentialAccount::default()
+            },
+        ];
+        provider.account_selection = crate::config::AccountSelection::Priority;
+        let backup_provider = combo_provider(
+            "backup",
+            "Backup test",
+            &base_url,
+            ApiFormat::OpenAi,
+            "fallback",
+            "fallback-upstream",
+        );
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider, backup_provider],
+                combos: vec![ModelCombo {
+                    id: "degraded-combo-id".to_owned(),
+                    name: "degraded-combo".to_owned(),
+                    strategy: ComboStrategy::Sequential,
+                    targets: vec![
+                        ComboTarget {
+                            provider_id: "nvidia".to_owned(),
+                            model_alias: "degraded".to_owned(),
+                        },
+                        ComboTarget {
+                            provider_id: "backup".to_owned(),
+                            model_alias: "fallback".to_owned(),
+                        },
+                    ],
+                }],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        for model in ["degraded-combo", "healthy"] {
+            let response = app(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    &json!({"model":model,"messages":[{"role":"user","content":"hello"}]}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "model={model}");
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                (
+                    "Bearer first-secret".to_owned(),
+                    "degraded-upstream".to_owned()
+                ),
+                (
+                    "Bearer second-secret".to_owned(),
+                    "degraded-upstream".to_owned()
+                ),
+                (
+                    "Bearer first-secret".to_owned(),
+                    "healthy-upstream".to_owned()
+                ),
+            ]
+        );
+        upstream.abort();
+    }
+
+    #[test]
     fn retry_after_is_parsed_and_capped() {
         let mut headers = HeaderMap::new();
         headers.insert(header::RETRY_AFTER, HeaderValue::from_static("45"));
@@ -8613,6 +8943,164 @@ mod tests {
             .unwrap();
         assert_eq!(embeddings_response.status(), StatusCode::BAD_REQUEST);
         assert!(mock.calls.lock().unwrap().is_empty());
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn fusion_retries_degraded_panel_and_judge_aliases_with_next_account() {
+        let mock = FusionAccountFallbackMockState {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn({
+            let mock = mock.clone();
+            async move {
+                axum::serve(
+                    listener,
+                    Router::new()
+                        .route("/v1/chat/completions", post(mock_fusion_account_fallback))
+                        .with_state(mock),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let base_url = format!("http://{address}/v1");
+        let mut nvidia = combo_provider(
+            "nvidia",
+            "NVIDIA Fusion provider",
+            &base_url,
+            ApiFormat::OpenAi,
+            "fusion-panel-a",
+            "panel-a",
+        );
+        nvidia.models.push(ModelMapping {
+            alias: "fusion-judge".to_owned(),
+            upstream: "judge".to_owned(),
+            capabilities: None,
+        });
+        nvidia.accounts = vec![
+            crate::config::CredentialAccount {
+                id: "first-account".to_owned(),
+                name: "First account".to_owned(),
+                priority: 0,
+                api_key: Some("first-account-secret".to_owned()),
+                ..crate::config::CredentialAccount::default()
+            },
+            crate::config::CredentialAccount {
+                id: "second-account".to_owned(),
+                name: "Second account".to_owned(),
+                priority: 1,
+                api_key: Some("second-account-secret".to_owned()),
+                ..crate::config::CredentialAccount::default()
+            },
+        ];
+        nvidia.account_selection = crate::config::AccountSelection::Priority;
+        let panel_b = combo_provider(
+            "p-fusion-panel-b",
+            "Fusion panel B",
+            &base_url,
+            ApiFormat::OpenAi,
+            "fusion-panel-b",
+            "panel-b",
+        );
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![nvidia, panel_b],
+                combos: vec![ModelCombo {
+                    id: "fusion-account-fallback-id".to_owned(),
+                    name: "fusion-account-fallback".to_owned(),
+                    strategy: ComboStrategy::Fusion,
+                    targets: vec![
+                        ComboTarget {
+                            provider_id: "nvidia".to_owned(),
+                            model_alias: "fusion-panel-a".to_owned(),
+                        },
+                        ComboTarget {
+                            provider_id: "p-fusion-panel-b".to_owned(),
+                            model_alias: "fusion-panel-b".to_owned(),
+                        },
+                        ComboTarget {
+                            provider_id: "nvidia".to_owned(),
+                            model_alias: "fusion-judge".to_owned(),
+                        },
+                    ],
+                }],
+                max_attempts: 3,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"fusion-account-fallback","messages":[{"role":"user","content":"compare options"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "judge synthesized"
+        );
+        let calls = mock.calls.lock().unwrap().clone();
+        let panel_account_calls = calls
+            .iter()
+            .filter(|(model, _)| model == "panel-a")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            panel_account_calls,
+            [
+                (
+                    "panel-a".to_owned(),
+                    "Bearer first-account-secret".to_owned()
+                ),
+                (
+                    "panel-a".to_owned(),
+                    "Bearer second-account-secret".to_owned()
+                ),
+            ]
+        );
+        let judge_account_calls = calls
+            .iter()
+            .filter(|(model, _)| model == "judge")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            judge_account_calls,
+            [
+                ("judge".to_owned(), "Bearer first-account-secret".to_owned()),
+                (
+                    "judge".to_owned(),
+                    "Bearer second-account-secret".to_owned()
+                ),
+            ]
+        );
+        assert!(
+            state
+                .account_model_cooldown_remaining_seconds(
+                    "nvidia",
+                    "first-account",
+                    "fusion-panel-a",
+                )
+                .await
+                .is_some()
+        );
+        assert!(
+            state
+                .account_model_cooldown_remaining_seconds(
+                    "nvidia",
+                    "first-account",
+                    "fusion-judge",
+                )
+                .await
+                .is_some()
+        );
         upstream.abort();
     }
 

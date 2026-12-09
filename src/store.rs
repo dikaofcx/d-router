@@ -25,6 +25,8 @@ use tokio::sync::{Mutex, RwLock};
 type OAuthRefreshLockMap = HashMap<(String, String), Weak<Mutex<()>>>;
 const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MODEL_DISCOVERY_CACHE_LIMIT: usize = 256;
+const ACCOUNT_MODEL_COOLDOWN_LIMIT: usize = 4096;
+const ACCOUNT_MODEL_COOLDOWN_MAX: Duration = Duration::from_secs(900);
 const QUOTA_PROVIDER_SCOPE: &str = "provider";
 const QUOTA_ACCOUNT_SCOPE: &str = "account";
 const LOCAL_ADMISSION_STATE_TTL: Duration = Duration::from_secs(600);
@@ -287,6 +289,7 @@ pub struct InnerState {
     rotation: Mutex<HashMap<String, usize>>,
     cooldowns: Mutex<HashMap<String, ProviderCooldown>>,
     account_cooldowns: Mutex<HashMap<(String, String), ProviderCooldown>>,
+    account_model_cooldowns: Mutex<HashMap<(String, String, String), Instant>>,
     quota_status: Mutex<HashMap<String, QuotaStatus>>,
     account_quota_status: Mutex<HashMap<(String, String), QuotaStatus>>,
     api_rate_limiter: Mutex<ApiRateLimiter>,
@@ -344,6 +347,7 @@ impl AppState {
             rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
+            account_model_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(quota_status),
             account_quota_status: Mutex::new(account_quota_status),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
@@ -369,6 +373,7 @@ impl AppState {
             rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
+            account_model_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
@@ -617,6 +622,11 @@ impl AppState {
         }
         self.save_config(cfg).await?;
         self.0.cooldowns.lock().await.remove(id);
+        self.0
+            .account_model_cooldowns
+            .lock()
+            .await
+            .retain(|(provider_id, _, _), _| provider_id != id);
         self.0.quota_status.lock().await.remove(id);
         self.0
             .local_admission_limiter
@@ -682,6 +692,11 @@ impl AppState {
             .await
             .remove(&(provider_id.to_owned(), account_id.clone()));
         self.0
+            .account_model_cooldowns
+            .lock()
+            .await
+            .retain(|(provider, account, _), _| provider != provider_id || account != &account_id);
+        self.0
             .account_quota_status
             .lock()
             .await
@@ -717,6 +732,11 @@ impl AppState {
             .lock()
             .await
             .remove(&(provider_id.to_owned(), account_id.to_owned()));
+        self.0
+            .account_model_cooldowns
+            .lock()
+            .await
+            .retain(|(provider, account, _), _| provider != provider_id || account != account_id);
         self.0
             .account_quota_status
             .lock()
@@ -1137,18 +1157,21 @@ impl AppState {
         &self,
         provider: &Provider,
     ) -> (Vec<CredentialAccount>, Option<u64>) {
-        self.account_candidates_scoped(provider, None).await
+        self.account_candidates_scoped(provider, None, None).await
     }
-    pub async fn account_candidates_for_access(
+    pub async fn account_candidates_for_model_and_access(
         &self,
         provider: &Provider,
+        model_alias: &str,
         access: &ApiRequestAccess,
     ) -> (Vec<CredentialAccount>, Option<u64>) {
-        self.account_candidates_scoped(provider, Some(access)).await
+        self.account_candidates_scoped(provider, Some(model_alias), Some(access))
+            .await
     }
     async fn account_candidates_scoped(
         &self,
         provider: &Provider,
+        model_alias: Option<&str>,
         access: Option<&ApiRequestAccess>,
     ) -> (Vec<CredentialAccount>, Option<u64>) {
         let now = Instant::now();
@@ -1156,6 +1179,8 @@ impl AppState {
         let mut eligible = Vec::new();
         let mut earliest_retry = None;
         let quotas = self.0.account_quota_status.lock().await.clone();
+        let mut model_cooldowns = self.0.account_model_cooldowns.lock().await;
+        model_cooldowns.retain(|_, until| *until > now);
         let cooldowns = self.0.account_cooldowns.lock().await;
         for account in provider
             .credential_accounts()
@@ -1175,11 +1200,15 @@ impl AppState {
                 .get(&key)
                 .filter(|cooldown| cooldown.until > now)
                 .map(|cooldown| ceil_seconds(cooldown.until.saturating_duration_since(now)));
-            let retry = match (quota_retry, cooldown_retry) {
-                (Some(quota), Some(cooldown)) => Some(quota.max(cooldown)),
-                (Some(quota), None) | (None, Some(quota)) => Some(quota),
-                (None, None) => None,
-            };
+            let model_retry = model_alias.and_then(|alias| {
+                model_cooldowns
+                    .get(&(provider.id.clone(), account.id.clone(), alias.to_owned()))
+                    .map(|until| ceil_seconds(until.saturating_duration_since(now)).max(1))
+            });
+            let retry = [quota_retry, cooldown_retry, model_retry]
+                .into_iter()
+                .flatten()
+                .max();
             if let Some(seconds) = retry {
                 earliest_retry =
                     Some(earliest_retry.map_or(seconds, |current: u64| current.min(seconds)));
@@ -1188,6 +1217,7 @@ impl AppState {
             }
         }
         drop(cooldowns);
+        drop(model_cooldowns);
 
         match provider.account_selection {
             AccountSelection::Priority => {
@@ -1476,6 +1506,68 @@ impl AppState {
         let requested = retry_after.unwrap_or_else(|| cooldown_backoff(cooldown.failures));
         let delay = requested.clamp(Duration::from_secs(1), Duration::from_secs(300));
         cooldown.until = Instant::now() + delay;
+    }
+
+    pub async fn mark_account_model_failure(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        model_alias: &str,
+        cooldown: Duration,
+    ) {
+        if model_alias.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let delay = cooldown.clamp(Duration::from_secs(1), ACCOUNT_MODEL_COOLDOWN_MAX);
+        let key = (
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            model_alias.to_owned(),
+        );
+        let mut locks = self.0.account_model_cooldowns.lock().await;
+        locks.retain(|_, until| *until > now);
+        if !locks.contains_key(&key)
+            && locks.len() >= ACCOUNT_MODEL_COOLDOWN_LIMIT
+            && let Some(earliest) = locks
+                .iter()
+                .min_by_key(|(_, until)| *until)
+                .map(|(key, _)| key.clone())
+        {
+            locks.remove(&earliest);
+        }
+        locks.insert(key, now + delay);
+    }
+
+    pub async fn mark_account_model_success(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        model_alias: &str,
+    ) {
+        self.0.account_model_cooldowns.lock().await.remove(&(
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            model_alias.to_owned(),
+        ));
+    }
+
+    pub async fn account_model_cooldown_remaining_seconds(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        model_alias: &str,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let mut locks = self.0.account_model_cooldowns.lock().await;
+        locks.retain(|_, until| *until > now);
+        locks
+            .get(&(
+                provider_id.to_owned(),
+                account_id.to_owned(),
+                model_alias.to_owned(),
+            ))
+            .map(|until| ceil_seconds(until.saturating_duration_since(now)).max(1))
     }
 
     pub async fn mark_account_success(&self, provider_id: &str, account_id: &str) {
@@ -2599,6 +2691,7 @@ mod tests {
             rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
+            account_model_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(HashMap::new()),
             account_quota_status: Mutex::new(HashMap::new()),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
@@ -2627,6 +2720,7 @@ mod tests {
             rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
+            account_model_cooldowns: Mutex::new(HashMap::new()),
             quota_status: Mutex::new(quota_status),
             account_quota_status: Mutex::new(account_quota_status),
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
@@ -2931,6 +3025,138 @@ mod tests {
             ["c", "a"]
         );
         assert_eq!(retry, Some(30));
+    }
+
+    #[tokio::test]
+    async fn model_cooldown_is_scoped_to_provider_account_and_alias() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].accounts = vec![account("a", 0), account("b", 1)];
+            config.providers[0].account_selection = AccountSelection::Priority;
+            config.providers[1].accounts = vec![account("a", 0)];
+        }
+        state
+            .mark_account_model_failure("provider-a", "a", "shared-model", Duration::from_secs(900))
+            .await;
+
+        let provider_a = state.find_provider("provider-a").await.unwrap();
+        let (shared_model, _) = state
+            .account_candidates_scoped(&provider_a, Some("shared-model"), None)
+            .await;
+        assert_eq!(
+            shared_model
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+        let (other_model, _) = state
+            .account_candidates_scoped(&provider_a, Some("other-model"), None)
+            .await;
+        assert_eq!(
+            other_model
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        let provider_b = state.find_provider("provider-b").await.unwrap();
+        let (other_provider, _) = state
+            .account_candidates_scoped(&provider_b, Some("shared-model"), None)
+            .await;
+        assert_eq!(other_provider.len(), 1);
+
+        state
+            .mark_account_model_failure("provider-a", "a", "other-model", Duration::from_secs(900))
+            .await;
+        state
+            .mark_account_model_success("provider-a", "a", "shared-model")
+            .await;
+        let (shared_after_success, _) = state
+            .account_candidates_scoped(&provider_a, Some("shared-model"), None)
+            .await;
+        assert_eq!(shared_after_success.len(), 2);
+        let (other_after_success, _) = state
+            .account_candidates_scoped(&provider_a, Some("other-model"), None)
+            .await;
+        assert_eq!(
+            other_after_success
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn model_cooldown_expiry_is_pruned_and_duration_is_capped() {
+        let state = test_state();
+        state
+            .mark_account_model_failure("provider-a", "a", "long-model", Duration::from_secs(3600))
+            .await;
+        let remaining = state
+            .account_model_cooldown_remaining_seconds("provider-a", "a", "long-model")
+            .await
+            .unwrap();
+        assert!(remaining <= ACCOUNT_MODEL_COOLDOWN_MAX.as_secs());
+        {
+            let key = (
+                "provider-a".to_owned(),
+                "a".to_owned(),
+                "long-model".to_owned(),
+            );
+            let mut locks = state.0.account_model_cooldowns.lock().await;
+            *locks.get_mut(&key).unwrap() = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            state
+                .account_model_cooldown_remaining_seconds("provider-a", "a", "long-model")
+                .await,
+            None
+        );
+        assert!(state.0.account_model_cooldowns.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_cooldown_map_evicts_earliest_entry_at_capacity() {
+        let state = test_state();
+        let now = Instant::now();
+        {
+            let mut locks = state.0.account_model_cooldowns.lock().await;
+            for index in 0..ACCOUNT_MODEL_COOLDOWN_LIMIT {
+                let expiry = now + Duration::from_secs(if index == 0 { 60 } else { 120 });
+                locks.insert(
+                    (
+                        "provider-a".to_owned(),
+                        "account-a".to_owned(),
+                        format!("model-{index}"),
+                    ),
+                    expiry,
+                );
+            }
+        }
+        state
+            .mark_account_model_failure(
+                "provider-a",
+                "account-a",
+                "new-model",
+                Duration::from_secs(30),
+            )
+            .await;
+        let locks = state.0.account_model_cooldowns.lock().await;
+        assert_eq!(locks.len(), ACCOUNT_MODEL_COOLDOWN_LIMIT);
+        assert!(!locks.contains_key(&(
+            "provider-a".to_owned(),
+            "account-a".to_owned(),
+            "model-0".to_owned(),
+        )));
+        assert!(locks.contains_key(&(
+            "provider-a".to_owned(),
+            "account-a".to_owned(),
+            "new-model".to_owned(),
+        )));
     }
 
     #[tokio::test]
@@ -4398,6 +4624,14 @@ mod tests {
                 .await
                 .is_some()
         );
+        state
+            .mark_account_model_failure(
+                "provider-a",
+                "account-a",
+                "shared-model",
+                Duration::from_secs(60),
+            )
+            .await;
         assert!(
             state
                 .replace_account("provider-a", account("account-a", 1))
@@ -4411,11 +4645,29 @@ mod tests {
                 .await
                 .is_none()
         );
+        assert_eq!(
+            state
+                .account_model_cooldown_remaining_seconds(
+                    "provider-a",
+                    "account-a",
+                    "shared-model",
+                )
+                .await,
+            None
+        );
 
         state
             .observe_account_quota("provider-a", "account-a", &headers)
             .await;
         assert_eq!(quota_snapshot_row_count(&state).await, 1);
+        state
+            .mark_account_model_failure(
+                "provider-a",
+                "account-a",
+                "shared-model",
+                Duration::from_secs(60),
+            )
+            .await;
         assert!(
             state
                 .delete_account("provider-a", "account-a")
@@ -4428,10 +4680,28 @@ mod tests {
                 .await
                 .is_none()
         );
+        assert_eq!(
+            state
+                .account_model_cooldown_remaining_seconds(
+                    "provider-a",
+                    "account-a",
+                    "shared-model",
+                )
+                .await,
+            None
+        );
         assert_eq!(quota_snapshot_row_count(&state).await, 0);
 
         state
             .observe_account_quota("provider-a", "stale-account", &headers)
+            .await;
+        state
+            .mark_account_model_failure(
+                "provider-a",
+                "stale-account",
+                "shared-model",
+                Duration::from_secs(60),
+            )
             .await;
         state.observe_provider_quota("provider-a", &headers).await;
         assert_eq!(quota_snapshot_row_count(&state).await, 2);
@@ -4442,6 +4712,7 @@ mod tests {
                 .await
                 .is_none()
         );
+        assert!(state.0.account_model_cooldowns.lock().await.is_empty());
         assert_eq!(quota_snapshot_row_count(&state).await, 0);
         let _ = std::fs::remove_file(config_path);
     }
