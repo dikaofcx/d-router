@@ -1,3 +1,4 @@
+use crate::images;
 use serde_json::{Value, json};
 
 fn as_text(value: &Value) -> String {
@@ -13,7 +14,7 @@ fn as_text(value: &Value) -> String {
     }
 }
 
-pub fn anthropic_to_openai(input: &Value) -> Value {
+pub fn anthropic_to_openai(input: &Value) -> Result<Value, String> {
     let mut messages = Vec::<Value>::new();
     if let Some(system) = input.get("system")
         && !as_text(system).is_empty()
@@ -24,13 +25,28 @@ pub fn anthropic_to_openai(input: &Value) -> Value {
         for item in items {
             let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
             let mut text = Vec::<String>::new();
+            let mut content_parts = Vec::<Value>::new();
+            let mut has_image = false;
             let mut calls = Vec::<Value>::new();
             let mut tool_results = Vec::<Value>::new();
             match item.get("content") {
                 Some(Value::Array(blocks)) => {
                     for block in blocks {
                         match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "text" => text.push(block.get("text").and_then(Value::as_str).unwrap_or("").to_owned()),
+                        "text" => {
+                            let value = block.get("text").and_then(Value::as_str).unwrap_or("").to_owned();
+                            if !value.is_empty() {
+                                content_parts.push(json!({"type":"text","text":value}));
+                            }
+                            text.push(value);
+                        }
+                        "image" => {
+                            let part = images::anthropic_source_to_openai_part(
+                                block.get("source").unwrap_or(&Value::Null),
+                            ).map_err(str::to_owned)?;
+                            content_parts.push(part);
+                            has_image = true;
+                        }
                         "tool_use" => calls.push(json!({
                             "id": block.get("id").and_then(Value::as_str).unwrap_or("tool_call"),
                             "type":"function",
@@ -39,11 +55,17 @@ pub fn anthropic_to_openai(input: &Value) -> Value {
                                 "arguments":block.get("input").cloned().unwrap_or_else(|| json!({})).to_string()
                             }
                         })),
-                        "tool_result" => tool_results.push(json!({
-                            "role":"tool",
-                            "tool_call_id":block.get("tool_use_id").and_then(Value::as_str).unwrap_or("tool_call"),
-                            "content":block.get("content").map(as_text).unwrap_or_default()
-                        })),
+                        "tool_result" => {
+                            let content = match block.get("content") {
+                                Some(content) => anthropic_content_to_openai(content)?,
+                                None => json!(""),
+                            };
+                            tool_results.push(json!({
+                                "role":"tool",
+                                "tool_call_id":block.get("tool_use_id").and_then(Value::as_str).unwrap_or("tool_call"),
+                                "content":content
+                            }));
+                        }
                         _ => {}
                     }
                     }
@@ -52,8 +74,15 @@ pub fn anthropic_to_openai(input: &Value) -> Value {
                 None => {}
             }
             let joined = text.join("\n");
-            if !joined.is_empty() || !calls.is_empty() {
-                let mut message = json!({"role":role, "content": if joined.is_empty() { Value::Null } else { json!(joined) }});
+            if !joined.is_empty() || !calls.is_empty() || has_image {
+                let content = if has_image {
+                    json!(content_parts)
+                } else if joined.is_empty() {
+                    Value::Null
+                } else {
+                    json!(joined)
+                };
+                let mut message = json!({"role":role, "content":content});
                 if !calls.is_empty() {
                     message["tool_calls"] = json!(calls);
                 }
@@ -87,7 +116,39 @@ pub fn anthropic_to_openai(input: &Value) -> Value {
     if let Some(tools) = tools {
         output["tools"] = json!(tools);
     }
-    output
+    Ok(output)
+}
+
+fn anthropic_content_to_openai(content: &Value) -> Result<Value, String> {
+    let Some(blocks) = content.as_array() else {
+        return Ok(json!(as_text(content)));
+    };
+    let mut text = Vec::new();
+    let mut parts = Vec::new();
+    let mut has_image = false;
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                let value = block.get("text").and_then(Value::as_str).unwrap_or("");
+                text.push(value.to_owned());
+                parts.push(json!({"type":"text","text":value}));
+            }
+            "image" => {
+                let part = images::anthropic_source_to_openai_part(
+                    block.get("source").unwrap_or(&Value::Null),
+                )
+                .map_err(str::to_owned)?;
+                parts.push(part);
+                has_image = true;
+            }
+            _ => {}
+        }
+    }
+    if has_image {
+        Ok(json!(parts))
+    } else {
+        Ok(json!(text.join("\n")))
+    }
 }
 
 pub fn legacy_completion_to_chat(input: &Value) -> Result<Value, String> {
@@ -242,17 +303,24 @@ pub fn chat_completion_to_legacy(input: &Value) -> Result<Value, String> {
     Ok(output)
 }
 
-pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Value {
+pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, String> {
     let mut system = Vec::<String>::new();
     let mut messages = Vec::<Value>::new();
     if let Some(items) = input.get("messages").and_then(Value::as_array) {
         for item in items {
             let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
-            let content = item.get("content").map(as_text).unwrap_or_default();
+            let content = match item.get("content") {
+                Some(content) => openai_content_to_anthropic(content)?,
+                None => json!(""),
+            };
             match role {
                 "system" | "developer" => {
-                    if !content.is_empty() {
-                        system.push(content);
+                    if let Some(text) = content.as_str().filter(|text| !text.is_empty()) {
+                        system.push(text.to_owned());
+                    } else if content.is_array() {
+                        return Err(
+                            "Images are not supported in system or developer messages".to_owned()
+                        );
                     }
                 }
                 "tool" => {
@@ -264,8 +332,12 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Value {
                 }
                 "assistant" => {
                     let mut blocks = Vec::<Value>::new();
-                    if !content.is_empty() {
-                        blocks.push(json!({"type":"text","text":content}));
+                    match content {
+                        Value::String(text) if !text.is_empty() => {
+                            blocks.push(json!({"type":"text","text":text}));
+                        }
+                        Value::Array(parts) => blocks.extend(parts),
+                        _ => {}
                     }
                     if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
                         for call in calls {
@@ -319,7 +391,53 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Value {
     if let Some(tools) = tools {
         output["tools"] = json!(tools);
     }
-    output
+    Ok(output)
+}
+
+fn openai_content_to_anthropic(content: &Value) -> Result<Value, String> {
+    match content {
+        Value::String(_) | Value::Null => Ok(content.clone()),
+        Value::Array(parts) => {
+            let mut text = Vec::new();
+            let mut translated = Vec::new();
+            let mut has_image = false;
+            for part in parts {
+                match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => {
+                        let value = part.get("text").and_then(Value::as_str).ok_or_else(|| {
+                            "Text content parts require a string text field".to_owned()
+                        })?;
+                        text.push(value.to_owned());
+                        translated.push(json!({"type":"text","text":value}));
+                    }
+                    "image_url" => {
+                        let url = part
+                            .pointer("/image_url/url")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                "image_url parts require an image_url.url string".to_owned()
+                            })?;
+                        let image = images::parse_data_url(url).map_err(str::to_owned)?;
+                        translated.push(image.anthropic_block());
+                        has_image = true;
+                    }
+                    other => {
+                        return Err(format!(
+                            "OpenAI content part type '{other}' is not supported for Anthropic providers"
+                        ));
+                    }
+                }
+            }
+            if has_image {
+                Ok(json!(translated))
+            } else {
+                Ok(json!(text.join("\n")))
+            }
+        }
+        _ => Err(
+            "Message content must be a string or an array of supported text/image parts".to_owned(),
+        ),
+    }
 }
 
 pub fn anthropic_to_openai_response(input: &Value, public_model: &str) -> Value {
@@ -670,23 +788,43 @@ fn responses_text_content(value: &Value) -> Result<Value, String> {
         Value::Null => Ok(Value::Null),
         Value::Array(parts) => {
             let mut text = String::new();
+            let mut converted = Vec::new();
+            let mut has_image = false;
             for part in parts {
                 let part_type = part
                     .get("type")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "Text content parts require a type".to_owned())?;
-                if !matches!(part_type, "input_text" | "output_text") {
-                    return Err(format!(
-                        "Text content part type '{part_type}' is not supported"
-                    ));
+                match part_type {
+                    "input_text" | "output_text" => {
+                        let part_text =
+                            part.get("text").and_then(Value::as_str).ok_or_else(|| {
+                                "Text content parts require a string text field".to_owned()
+                            })?;
+                        text.push_str(part_text);
+                        converted.push(json!({"type":"text","text":part_text}));
+                    }
+                    "input_image" => {
+                        let url =
+                            part.get("image_url")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    "input_image requires an inline image_url data URI".to_owned()
+                                })?;
+                        let image = images::parse_data_url(url).map_err(str::to_owned)?;
+                        converted.push(image.openai_part());
+                        has_image = true;
+                    }
+                    other => {
+                        return Err(format!("Text content part type '{other}' is not supported"));
+                    }
                 }
-                let part_text = part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Text content parts require a string text field".to_owned())?;
-                text.push_str(part_text);
             }
-            Ok(json!(text))
+            if has_image {
+                Ok(json!(converted))
+            } else {
+                Ok(json!(text))
+            }
         }
         _ => Err("Message content must be a string or an array of text parts".to_owned()),
     }
@@ -851,7 +989,7 @@ mod tests {
             "max_tokens":500,
             "stream":true
         });
-        let converted = anthropic_to_openai(&source);
+        let converted = anthropic_to_openai(&source).unwrap();
         assert_eq!(converted["messages"][0]["role"], "system");
         assert_eq!(
             converted["messages"][1]["tool_calls"][0]["function"]["name"],
@@ -874,8 +1012,78 @@ mod tests {
     #[test]
     fn openai_request_conversion_preserves_stream_flag() {
         let source = json!({"messages":[{"role":"user","content":"hello"}],"stream":true});
-        let converted = openai_to_anthropic_request(&source, "upstream-model");
+        let converted = openai_to_anthropic_request(&source, "upstream-model").unwrap();
         assert!(converted["stream"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn converts_inline_images_in_both_chat_directions_without_losing_order() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let openai = json!({
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"Look"},
+                {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}},
+                {"type":"text","text":"closely"}
+            ]}]
+        });
+        let anthropic = openai_to_anthropic_request(&openai, "claude-model").unwrap();
+        assert_eq!(
+            anthropic["messages"][0]["content"][0],
+            json!({"type":"text","text":"Look"})
+        );
+        assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            anthropic["messages"][0]["content"][1]["source"]["data"],
+            PNG
+        );
+        assert_eq!(
+            anthropic["messages"][0]["content"][2],
+            json!({"type":"text","text":"closely"})
+        );
+
+        let back = anthropic_to_openai(&json!({
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"Look"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}},
+                {"type":"text","text":"closely"}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            back["messages"][0]["content"][0],
+            json!({"type":"text","text":"Look"})
+        );
+        assert_eq!(back["messages"][0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            back["messages"][0]["content"][1]["image_url"]["url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+        assert_eq!(
+            back["messages"][0]["content"][2],
+            json!({"type":"text","text":"closely"})
+        );
+    }
+
+    #[test]
+    fn responses_adapter_accepts_only_validated_inline_input_images() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let converted = responses_request_to_chat(&json!({
+            "model":"vision",
+            "input":[{"role":"user","content":[
+                {"type":"input_text","text":"Describe"},
+                {"type":"input_image","image_url":format!("data:image/png;base64,{PNG}")}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            converted["messages"][0]["content"][0],
+            json!({"type":"text","text":"Describe"})
+        );
+        assert_eq!(converted["messages"][0]["content"][1]["type"], "image_url");
+        assert!(responses_request_to_chat(&json!({
+            "model":"vision",
+            "input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/image.png"}]}]
+        })).is_err());
     }
 
     #[test]

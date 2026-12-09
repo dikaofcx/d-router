@@ -5,7 +5,7 @@ use crate::{
         ModelMapping, OAuthConfig, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary,
         SettingsInput, Tier,
     },
-    json_schema, network,
+    images, json_schema, network,
     oauth::{
         CALLBACK_PATH, FLOW_TTL, PendingOAuth, build_authorization_url, parse_callback_query,
         pkce_challenge, validate_callback_host, validate_endpoint, validate_redirect_uri,
@@ -1884,6 +1884,9 @@ async fn chat_completions(
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
+    if let Err(message) = images::validate_openai_request(&body) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -2027,6 +2030,9 @@ async fn responses(
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    if let Err(message) = images::validate_openai_request(&body) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     let has_structured_schema = body
         .pointer("/response_format/json_schema/schema")
         .is_some();
@@ -2215,7 +2221,13 @@ async fn anthropic_messages(
     if access == ApiRequestAccess::Unauthorized {
         return unauthorized("Provide a valid D-router API key");
     }
-    let mut body = anthropic_to_openai(&input);
+    let mut body = match anthropic_to_openai(&input) {
+        Ok(body) => body,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    if let Err(message) = images::validate_openai_request(&body) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -2733,6 +2745,24 @@ fn chat_request_capabilities(body: &Value) -> Vec<ModelCapability> {
     if body.get("stream").and_then(Value::as_bool) == Some(true) {
         capabilities.push(ModelCapability::Streaming);
     }
+    if body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(Value::as_str) == Some("image_url")
+                        })
+                    })
+            })
+        })
+    {
+        capabilities.push(ModelCapability::Images);
+    }
     if ["tools", "functions"].iter().any(|field| {
         body.get(field)
             .and_then(Value::as_array)
@@ -2918,7 +2948,12 @@ async fn execute_chat_inner(
             };
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         let upstream_body = if provider.format == ApiFormat::Anthropic {
-            openai_to_anthropic_request(&body, &mapping.upstream)
+            match openai_to_anthropic_request(&body, &mapping.upstream) {
+                Ok(body) => body,
+                Err(message) => {
+                    return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+                }
+            }
         } else {
             let mut cloned = body.clone();
             cloned["model"] = json!(mapping.upstream);
@@ -4668,10 +4703,12 @@ mod tests {
             chat_request_capabilities(&json!({
                 "stream":true,
                 "tools":[{"type":"function"}],
-                "response_format":{"type":"json_schema"}
+                "response_format":{"type":"json_schema"},
+                "messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]
             })),
             vec![
                 ModelCapability::Streaming,
+                ModelCapability::Images,
                 ModelCapability::Tools,
                 ModelCapability::StructuredOutput,
             ]
@@ -8445,6 +8482,7 @@ mod tests {
         });
 
         let client_secret = "responses-client-key";
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let mut config = combo_config(&format!("http://{upstream_address}/v1"), Vec::new());
         config.require_api_key = true;
         config.client_api_keys.push(ClientApiKey {
@@ -8455,7 +8493,7 @@ mod tests {
             enabled: true,
             created_at: now_iso(),
             allowed_models: vec!["primary".to_owned(), "backup".to_owned()],
-            requests_per_minute: Some(4),
+            requests_per_minute: Some(6),
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -8490,6 +8528,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unsupported_input.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream_requests.lock().unwrap().is_empty());
+
+        let too_many_images = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({
+                    "model":"primary",
+                    "input":[{"role":"user","content":vec![json!({
+                        "type":"input_image",
+                        "image_url":format!("data:image/png;base64,{PNG}")
+                    }); 9]}]
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(too_many_images.status(), StatusCode::BAD_REQUEST);
         assert!(upstream_requests.lock().unwrap().is_empty());
 
         let completed = app(state.clone())
@@ -8588,6 +8644,35 @@ mod tests {
             assert_eq!(captured[1]["stream_options"]["include_usage"], true);
         }
 
+        let image_response = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({
+                    "model":"primary",
+                    "input":[{"role":"user","content":[{
+                        "type":"input_image",
+                        "image_url":format!("data:image/png;base64,{PNG}")
+                    }]}]
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(image_response.status(), StatusCode::OK);
+        {
+            let captured = upstream_requests.lock().unwrap();
+            assert_eq!(captured.len(), 3);
+            assert_eq!(
+                captured[2]["messages"][0]["content"][0]["type"],
+                "image_url"
+            );
+            assert_eq!(
+                captured[2]["messages"][0]["content"][0]["image_url"]["url"],
+                format!("data:image/png;base64,{PNG}")
+            );
+        }
+
         let anthropic = app(state.clone())
             .oneshot(bearer_json_request(
                 "POST",
@@ -8625,10 +8710,38 @@ mod tests {
         assert!(anthropic_stream_body.contains("event: response.completed"));
         {
             let captured = upstream_requests.lock().unwrap();
-            assert_eq!(captured.len(), 4);
-            assert_eq!(captured[2]["model"], "backup-upstream");
-            assert_eq!(captured[2]["max_tokens"], 24);
-            assert_eq!(captured[3]["stream"], true);
+            assert_eq!(captured.len(), 5);
+            assert_eq!(captured[3]["model"], "backup-upstream");
+            assert_eq!(captured[3]["max_tokens"], 24);
+            assert_eq!(captured[4]["stream"], true);
+        }
+
+        let anthropic_image = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages",
+                &json!({
+                    "model":"backup",
+                    "max_tokens":24,
+                    "messages":[{"role":"user","content":[{
+                        "type":"image",
+                        "source":{"type":"base64","media_type":"image/png","data":PNG}
+                    }]}]
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anthropic_image.status(), StatusCode::OK);
+        {
+            let captured = upstream_requests.lock().unwrap();
+            assert_eq!(captured.len(), 6);
+            assert_eq!(captured[5]["model"], "backup-upstream");
+            assert_eq!(captured[5]["messages"][0]["content"][0]["type"], "image");
+            assert_eq!(
+                captured[5]["messages"][0]["content"][0]["source"]["data"],
+                PNG
+            );
         }
 
         let limited = app(state)
@@ -8642,7 +8755,7 @@ mod tests {
             .unwrap();
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(limited.headers().contains_key(header::RETRY_AFTER));
-        assert_eq!(upstream_requests.lock().unwrap().len(), 4);
+        assert_eq!(upstream_requests.lock().unwrap().len(), 6);
         upstream.abort();
     }
 

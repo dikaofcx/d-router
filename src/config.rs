@@ -44,6 +44,7 @@ pub enum ModelCapability {
     Streaming,
     StructuredOutput,
     Embeddings,
+    Images,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

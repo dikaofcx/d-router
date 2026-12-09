@@ -1324,7 +1324,7 @@
     const failed = results.find((result) => result.status === 'rejected');
     if (failed) console.warn('D-router dashboard refresh failed:', failed.reason);
   }
-  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings']);
+  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings', 'images']);
   function parseModelMappings(value) {
     return String(value || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
       const separator = line.indexOf('|');
@@ -1337,7 +1337,7 @@
         const declaration = line.slice(separator + 1).trim();
         const capabilities = declaration === '-' ? [] : declaration.split(',').map((name) => name.trim()).filter(Boolean);
         if (capabilities.some((name) => !modelCapabilityNames.has(name)) || new Set(capabilities).size !== capabilities.length) {
-          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings.');
+          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings, images.');
         }
         mapping.capabilities = capabilities;
       }

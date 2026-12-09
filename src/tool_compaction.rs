@@ -2668,7 +2668,8 @@ mod tests {
             "messages":[{"role":"user","content":[
                 {"type":"tool_result","tool_use_id":"call-1","content":tool_text}
             ]}]
-        }));
+        }))
+        .unwrap();
 
         let stats = compact_tool_results(&mut body, false);
 

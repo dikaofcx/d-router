@@ -2479,7 +2479,7 @@ mod tests {
         let state = test_state();
         {
             let mut config = state.0.config.write().await;
-            config.providers[0].models[0].capabilities = Some(vec![ModelCapability::Streaming]);
+            config.providers[0].models[0].capabilities = Some(vec![ModelCapability::Images]);
             config.providers[1].models[0].capabilities = Some(vec![ModelCapability::Tools]);
             config.providers.push(test_provider("provider-unknown"));
             config.combos.push(ModelCombo {
@@ -2514,6 +2514,19 @@ mod tests {
                 .map(|(provider, _)| provider.id.as_str())
                 .collect::<Vec<_>>(),
             ["provider-b", "provider-unknown"]
+        );
+
+        let image_route = state
+            .candidates_for_request("capability-combo", &[ModelCapability::Images])
+            .await;
+        assert_eq!(image_route.capability_excluded, 1);
+        assert_eq!(
+            image_route
+                .candidates
+                .iter()
+                .map(|(provider, _)| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["provider-a", "provider-unknown"]
         );
 
         let ordinary_route = state.candidates_for_model("capability-combo").await;
