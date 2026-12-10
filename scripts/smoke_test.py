@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -36,6 +37,20 @@ def check_dashboard_routes(port: int) -> None:
             raise RuntimeError(f"unknown dashboard route returned HTTP {error.code}") from error
     else:
         raise RuntimeError("unknown dashboard route unexpectedly returned HTTP 200")
+
+
+def check_health_routes(port: int) -> None:
+    expected = {
+        "/livez": {"ok": True, "service": "d-router", "status": "live"},
+        "/readyz": {"ok": True, "service": "d-router", "status": "ready"},
+        "/healthz": {"ok": True, "service": "d-router"},
+    }
+    base = f"http://127.0.0.1:{port}"
+    for route, payload in expected.items():
+        with urlopen(f"{base}{route}", timeout=2) as response:
+            actual = json.loads(response.read())
+            if response.status != 200 or actual != payload:
+                raise RuntimeError(f"{route} returned unexpected health response: {actual!r}")
 
 
 def free_port() -> int:
@@ -80,20 +95,18 @@ def main() -> int:
                     output = process.stdout.read() if process.stdout else ""
                     raise RuntimeError(f"D-router exited with {process.returncode}:\n{output}")
                 try:
-                    with urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as response:
-                        if response.status != 200:
-                            raise RuntimeError(f"health endpoint returned HTTP {response.status}")
-                        check_dashboard_routes(port)
-                        process.terminate()
-                        try:
-                            output, _ = process.communicate(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            output, _ = process.communicate(timeout=5)
-                        if "Action [s/d/u/q]" in output:
-                            raise RuntimeError("interactive menu appeared without terminal stdin/stdout")
-                        print(f"PASS: {binary.name} started; /healthz and all {len(UI_ROUTES)} dashboard routes passed")
-                        return 0
+                    check_health_routes(port)
+                    check_dashboard_routes(port)
+                    process.terminate()
+                    try:
+                        output, _ = process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        output, _ = process.communicate(timeout=5)
+                    if "Action [s/d/u/q]" in output:
+                        raise RuntimeError("interactive menu appeared without terminal stdin/stdout")
+                    print(f"PASS: {binary.name} started; all 3 health endpoints and {len(UI_ROUTES)} dashboard routes passed")
+                    return 0
                 except (OSError, URLError) as error:
                     last_error = error
                     time.sleep(0.2)

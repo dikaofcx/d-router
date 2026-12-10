@@ -60,11 +60,15 @@ pub fn anthropic_to_openai(input: &Value) -> Result<Value, String> {
                                 Some(content) => anthropic_content_to_openai(content)?,
                                 None => json!(""),
                             };
-                            tool_results.push(json!({
+                            let mut tool_result = json!({
                                 "role":"tool",
                                 "tool_call_id":block.get("tool_use_id").and_then(Value::as_str).unwrap_or("tool_call"),
                                 "content":content
-                            }));
+                            });
+                            if let Some(is_error) = block.get("is_error") {
+                                tool_result["__d_router_internal_tool_error"] = is_error.clone();
+                            }
+                            tool_results.push(tool_result);
                         }
                         _ => {}
                     }
@@ -1007,6 +1011,26 @@ mod tests {
         assert_eq!(converted["tools"][0]["function"]["name"], "read");
         assert_eq!(converted["max_tokens"], 500);
         assert!(converted["stream"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn anthropic_tool_result_error_marker_survives_translation_for_compaction_gate() {
+        let converted = anthropic_to_openai(&json!({
+            "model":"sonnet",
+            "messages":[{"role":"user","content":[{
+                "type":"tool_result",
+                "tool_use_id":"call-failed",
+                "is_error":true,
+                "content":"provider returned a failure"
+            }]}]
+        }))
+        .unwrap();
+
+        assert_eq!(converted["messages"][0]["role"], "tool");
+        assert_eq!(
+            converted["messages"][0]["__d_router_internal_tool_error"],
+            true
+        );
     }
 
     #[test]

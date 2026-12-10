@@ -30,6 +30,7 @@ const ACCOUNT_MODEL_COOLDOWN_LIMIT: usize = 4096;
 const ACCOUNT_MODEL_COOLDOWN_MAX: Duration = Duration::from_secs(900);
 const ACCOUNT_MODEL_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const ACCOUNT_MODEL_BACKOFF_MAX: Duration = Duration::from_secs(300);
+const ACCOUNT_MODEL_PROVIDER_RESET_MAX: Duration = Duration::from_secs(1800);
 const ACCOUNT_MODEL_BACKOFF_MAX_LEVEL: u32 = 15;
 const ACCOUNT_MODEL_BACKOFF_RETENTION: Duration = Duration::from_secs(1800);
 const QUOTA_PROVIDER_SCOPE: &str = "provider";
@@ -418,6 +419,15 @@ impl AppState {
 
     pub async fn config_snapshot(&self) -> AppConfig {
         self.0.config.read().await.clone()
+    }
+
+    pub fn database_readiness(&self) -> Result<(), &'static str> {
+        let db = self.0.usage_db.try_lock().map_err(|_| "storage_busy")?;
+        db.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|_| ())
+        .map_err(|_| "storage_unavailable")
     }
 
     pub async fn cached_discovered_models(&self, key: &str) -> Option<(Vec<String>, u64)> {
@@ -1647,6 +1657,41 @@ impl AppState {
         model_alias: &str,
         retry_after: Option<Duration>,
     ) -> Duration {
+        self.mark_account_model_quota_failure_with_cap(
+            provider_id,
+            account_id,
+            model_alias,
+            retry_after,
+            ACCOUNT_MODEL_BACKOFF_MAX,
+        )
+        .await
+    }
+
+    pub async fn mark_account_model_quota_reset(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        model_alias: &str,
+        reset_after: Duration,
+    ) -> Duration {
+        self.mark_account_model_quota_failure_with_cap(
+            provider_id,
+            account_id,
+            model_alias,
+            Some(reset_after),
+            ACCOUNT_MODEL_PROVIDER_RESET_MAX,
+        )
+        .await
+    }
+
+    async fn mark_account_model_quota_failure_with_cap(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        model_alias: &str,
+        retry_after: Option<Duration>,
+        max_delay: Duration,
+    ) -> Duration {
         if model_alias.is_empty() {
             return Duration::ZERO;
         }
@@ -1687,7 +1732,7 @@ impl AppState {
                 .checked_mul(1_u32 << exponent)
                 .unwrap_or(ACCOUNT_MODEL_BACKOFF_MAX)
         });
-        let delay = requested.clamp(Duration::from_secs(1), ACCOUNT_MODEL_BACKOFF_MAX);
+        let delay = requested.clamp(Duration::from_secs(1), max_delay);
         entry.until = now + delay;
         entry.last_failure = now;
         delay
@@ -2682,6 +2727,18 @@ mod tests {
     use super::*;
     use crate::config::{ApiFormat, ComboTarget, Tier};
 
+    #[tokio::test]
+    async fn database_readiness_is_read_only_and_fails_fast_when_database_is_busy() {
+        let state = AppState::test_with_config(AppConfig::default(), PathBuf::new());
+        assert_eq!(state.database_readiness(), Ok(()));
+
+        let guard = state.0.usage_db.lock().await;
+        assert_eq!(state.database_readiness(), Err("storage_busy"));
+        drop(guard);
+
+        assert_eq!(state.database_readiness(), Ok(()));
+    }
+
     #[test]
     fn api_rate_limiter_uses_a_sliding_window_per_client_key() {
         let mut limiter = ApiRateLimiter::default();
@@ -3294,6 +3351,17 @@ mod tests {
                 )
                 .await,
             ACCOUNT_MODEL_BACKOFF_MAX
+        );
+        assert_eq!(
+            state
+                .mark_account_model_quota_reset(
+                    "provider-a",
+                    "a",
+                    "reset-model",
+                    Duration::from_secs(3600),
+                )
+                .await,
+            ACCOUNT_MODEL_PROVIDER_RESET_MAX
         );
         let provider = state.find_provider("provider-a").await.unwrap();
         let (quota_model, _) = state

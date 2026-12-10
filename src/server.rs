@@ -93,6 +93,8 @@ pub fn app(state: AppState) -> Router {
             get(request_playground_script),
         )
         .route("/healthz", get(health))
+        .route("/livez", get(livez))
+        .route("/readyz", get(readyz))
         .route("/api/overview", get(overview))
         .route("/api/analytics", get(analytics))
         .route("/api/latency", get(latency))
@@ -279,6 +281,30 @@ async fn request_playground_script() -> impl IntoResponse {
 }
 async fn health() -> Json<Value> {
     Json(json!({"ok":true,"service":"d-router"}))
+}
+
+async fn livez() -> Json<Value> {
+    Json(json!({"ok":true,"service":"d-router","status":"live"}))
+}
+
+async fn readyz(State(state): State<AppState>) -> Response {
+    match state.database_readiness() {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({"ok":true,"service":"d-router","status":"ready"})),
+        )
+            .into_response(),
+        Err(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok":false,
+                "service":"d-router",
+                "status":"not_ready",
+                "reason":reason
+            })),
+        )
+            .into_response(),
+    }
 }
 
 fn unauthorized(message: &str) -> Response {
@@ -3139,6 +3165,14 @@ async fn execute_embeddings_inner(
         if !status.is_success() {
             let response_retry_after = retry_after_delay(upstream.headers());
             let message = upstream.text().await.unwrap_or_default();
+            let provider_reset_after = provider_reset_after_quota_failure(
+                &state,
+                &provider.id,
+                &account.id,
+                status,
+                &message,
+            )
+            .await;
             let model_cooldown = mark_model_scoped_failure(
                 &state,
                 &provider.id,
@@ -3146,7 +3180,10 @@ async fn execute_embeddings_inner(
                 &mapping.alias,
                 status,
                 &message,
-                response_retry_after,
+                ModelCooldownHint {
+                    retry_after: response_retry_after,
+                    provider_reset_after,
+                },
             )
             .await;
             if model_cooldown.is_some() {
@@ -3332,6 +3369,13 @@ async fn normalize_request(
                 bytes_removed = stats.input_bytes - stats.output_bytes,
                 "compacted textual tool results"
             );
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("__d_router_internal_tool_error");
+            }
         }
     }
     Ok(())
@@ -3837,6 +3881,9 @@ async fn fusion_provider_call(
     if !status.is_success() {
         let retry_after = retry_after_delay(upstream.headers());
         let message = upstream.text().await.unwrap_or_default();
+        let provider_reset_after =
+            provider_reset_after_quota_failure(&state, &provider.id, &account.id, status, &message)
+                .await;
         let model_cooldown = mark_model_scoped_failure(
             &state,
             &provider.id,
@@ -3844,7 +3891,10 @@ async fn fusion_provider_call(
             &mapping.alias,
             status,
             &message,
-            retry_after,
+            ModelCooldownHint {
+                retry_after,
+                provider_reset_after,
+            },
         )
         .await;
         let retry_after_seconds = if model_cooldown.is_some() {
@@ -4299,6 +4349,14 @@ async fn execute_chat_inner(
             let status_code = status.as_u16();
             let response_retry_after = retry_after_delay(upstream.headers());
             let message = upstream.text().await.unwrap_or_default();
+            let provider_reset_after = provider_reset_after_quota_failure(
+                &state,
+                &provider.id,
+                &account.id,
+                status,
+                &message,
+            )
+            .await;
             let model_cooldown = mark_model_scoped_failure(
                 &state,
                 &provider.id,
@@ -4306,7 +4364,10 @@ async fn execute_chat_inner(
                 &mapping.alias,
                 status,
                 &message,
-                response_retry_after,
+                ModelCooldownHint {
+                    retry_after: response_retry_after,
+                    provider_reset_after,
+                },
             )
             .await;
             if model_cooldown.is_some() {
@@ -4666,6 +4727,28 @@ fn nvidia_model_degraded_cooldown(provider_id: &str, message: &str) -> Option<Du
         .then_some(Duration::from_secs(15 * 60))
 }
 
+#[derive(Clone, Copy, Default)]
+struct ModelCooldownHint {
+    retry_after: Option<Duration>,
+    provider_reset_after: Option<Duration>,
+}
+
+async fn provider_reset_after_quota_failure(
+    state: &AppState,
+    provider_id: &str,
+    account_id: &str,
+    status: StatusCode,
+    message: &str,
+) -> Option<Duration> {
+    if !quota_model_scoped_response(status, message) {
+        return None;
+    }
+    state
+        .account_quota_status(provider_id, account_id)
+        .await
+        .and_then(|quota| quota.provider_reset_delay(Utc::now()))
+}
+
 async fn mark_model_scoped_failure(
     state: &AppState,
     provider_id: &str,
@@ -4673,16 +4756,27 @@ async fn mark_model_scoped_failure(
     model_alias: &str,
     status: StatusCode,
     message: &str,
-    retry_after: Option<Duration>,
+    cooldown_hint: ModelCooldownHint,
 ) -> Option<u64> {
     if let Some(cooldown) = nvidia_model_degraded_cooldown(provider_id, message) {
         state
             .mark_account_model_failure(provider_id, account_id, model_alias, cooldown)
             .await;
     } else if quota_model_scoped_response(status, message) {
-        let _ = state
-            .mark_account_model_quota_failure(provider_id, account_id, model_alias, retry_after)
-            .await;
+        if let Some(reset_after) = cooldown_hint.provider_reset_after {
+            let _ = state
+                .mark_account_model_quota_reset(provider_id, account_id, model_alias, reset_after)
+                .await;
+        } else {
+            let _ = state
+                .mark_account_model_quota_failure(
+                    provider_id,
+                    account_id,
+                    model_alias,
+                    cooldown_hint.retry_after,
+                )
+                .await;
+        }
     } else {
         return None;
     }
@@ -6576,6 +6670,20 @@ mod tests {
             .unwrap();
         assert!(compacted["messages"][0]["content"].as_str().unwrap().len() < content.len());
 
+        let mut failed_tool = json!({
+            "model":"test-model",
+            "messages":[{"role":"tool","content":content.clone(),"__d_router_internal_tool_error":true}]
+        });
+        normalize_request(&mut failed_tool, &state, &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(failed_tool["messages"][0]["content"], content);
+        assert!(
+            failed_tool["messages"][0]
+                .get("__d_router_internal_tool_error")
+                .is_none()
+        );
+
         let disabled_state =
             AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
         let mut globally_disabled = json!({
@@ -7778,6 +7886,40 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_endpoints_separate_liveness_from_database_readiness() {
+        let state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+
+        let live = app(state.clone())
+            .oneshot(json_request("GET", "/livez", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(live).await,
+            json!({"ok":true,"service":"d-router","status":"live"})
+        );
+
+        let ready = app(state.clone())
+            .oneshot(json_request("GET", "/readyz", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(ready).await,
+            json!({"ok":true,"service":"d-router","status":"ready"})
+        );
+
+        let legacy = app(state)
+            .oneshot(json_request("GET", "/healthz", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(legacy).await,
+            json!({"ok":true,"service":"d-router"})
+        );
     }
 
     #[derive(Clone)]

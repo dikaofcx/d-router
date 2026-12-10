@@ -25,6 +25,21 @@ pub struct ToolCompactionStats {
     pub output_bytes: usize,
 }
 
+fn is_error_tool_result(message: &Value) -> bool {
+    for field in ["is_error", "__d_router_internal_tool_error"] {
+        match message.get(field) {
+            Some(Value::Bool(false)) | None => {}
+            Some(_) => return true,
+        }
+    }
+    match message.get("status") {
+        Some(Value::String(status)) if status == "error" => true,
+        Some(Value::String(status)) if status == "success" || status == "ok" => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CommandAwareFilter {
     CargoTest,
@@ -66,6 +81,9 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
 
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        if is_error_tool_result(message) {
             continue;
         }
         let call_id = message.get("tool_call_id").and_then(Value::as_str);
@@ -2120,6 +2138,33 @@ mod tests {
             }
         }
         output
+    }
+
+    #[test]
+    fn error_and_ambiguous_tool_results_are_never_compacted() {
+        let line = "2026-12-10T00:00:00Z worker[42]: failed request with useful diagnostics\n";
+        let output = line.repeat(80);
+        for (field, marker) in [
+            ("is_error", json!(true)),
+            ("status", json!("error")),
+            ("is_error", json!("false")),
+            ("status", json!("unknown")),
+        ] {
+            let mut body = log_request("journalctl -u d-router", output.clone());
+            body["messages"][1][field] = marker;
+
+            let stats = compact_tool_results(&mut body, true);
+
+            assert_eq!(body["messages"][1]["content"], output);
+            assert_eq!(stats, ToolCompactionStats::default());
+        }
+
+        let mut successful = log_request("journalctl -u d-router", output.clone());
+        successful["messages"][1]["is_error"] = json!(false);
+        successful["messages"][1]["status"] = json!("success");
+        let stats = compact_tool_results(&mut successful, true);
+        assert_eq!(stats.compacted_results, 1);
+        assert!(successful["messages"][1]["content"].as_str().unwrap().len() < output.len());
     }
 
     #[test]

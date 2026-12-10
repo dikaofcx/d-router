@@ -163,4 +163,15 @@ Terdapat **105 ID unik** di **7 domain** (masing-masing 15): provider-auth, rout
 
 - Hitungan target adalah **105 ID unik** (7 × 15); `pa001` hanya subset/partial native D-router dan tidak berarti 105/100+ fitur native selesai. Prefix `rtk001`–`rtk015` adalah ID resmi; tabel menggunakan bentuk yang tetap dapat dibaca renderer Markdown.
 - Sumber dokumentasi/changelog/issue membuktikan kontrak atau feature claim upstream, bukan runtime parity D-router. Item yang bersumber dari Headroom adalah inspirasi desain publik, bukan klaim 9Router runtime.
-- Tidak ada provider-live request. Verifikasi saat ini: 291 tes Rust, Clippy `-D warnings`, `cargo fmt --check`, `git diff --check`, dan 61 tes JavaScript lulus. Ini bukan bukti provider-live atau parity upstream. Untuk implementasi berikutnya, pin upstream commit, gunakan mock transport, tambah property/fuzz serta redaction/migration tests yang relevan, dan review SSRF/secret boundaries.
+- Tidak ada provider-live request. Verifikasi saat ini: 296 tes Rust, 61 tes JavaScript, Clippy `-D warnings`, `cargo fmt --check`, release build `cargo build --release --locked`, `git diff --check`, dan smoke test release binary untuk tiga health endpoint serta 16 route dashboard lulus. Ini bukan bukti provider-live atau parity upstream. Untuk implementasi berikutnya, pin upstream commit, gunakan mock transport, tambah property/fuzz serta redaction/migration tests yang relevan, dan review SSRF/secret boundaries.
+
+
+## Hardening native di luar 105 proposal
+
+Perubahan runtime berikut ditambahkan terpisah dari ledger `pa001`–`opssec-015`; jumlah 105 tetap jumlah proposal, bukan jumlah implementasi atau klaim 100+ fitur native selesai:
+
+- `/livez` menandakan proses hidup, `/readyz` memeriksa SQLite secara lokal dan non-blocking, sedangkan `/healthz` lama tetap kompatibel. Readiness tidak melakukan provider probe.
+- Tool-result error dengan `is_error: true`, `status: "error"`, atau status tak dikenal dipertahankan mentah oleh compaction. Flag Anthropic dibawa internal lalu dibuang sebelum request diteruskan ke provider.
+- Cooldown model-scoped untuk error kuota memilih reset `RateLimit-Reset` generik yang fresh hingga cap 30 menit; fallback exponential dan `Retry-After` generik tetap memiliki cap 5 menit. Reset vendor-specific tidak dipakai.
+
+Tes yang berjalan tetap offline/mock, tanpa provider-live request. Rincian perilaku dan sumber ada di [catatan referensi](reference-notes.md#preservation-hasil-tool-yang-error).

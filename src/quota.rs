@@ -76,6 +76,18 @@ impl Deref for QuotaStatusView {
     }
 }
 
+impl QuotaStatusView {
+    pub fn provider_reset_delay(&self, now: DateTime<Utc>) -> Option<Duration> {
+        if self.stale {
+            return None;
+        }
+        self.status
+            .reset_at
+            .filter(|reset_at| *reset_at > now)
+            .and_then(|reset_at| (reset_at - now).to_std().ok())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct StoredQuotaStatus {
     status: QuotaStatus,
@@ -797,6 +809,37 @@ mod tests {
             HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
         );
         assert_eq!(retry_after_delay(&headers), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn provider_reset_delay_uses_generic_rate_limit_reset_only() {
+        let now = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut status = QuotaStatus {
+            reset_at: Some(now + ChronoDuration::minutes(20)),
+            retry_after_at: Some(now + ChronoDuration::seconds(30)),
+            updated_at: Some(now),
+            ..QuotaStatus::default()
+        };
+        status.requests = Some(QuotaMetric {
+            reset_at: Some(now + ChronoDuration::minutes(2)),
+            ..QuotaMetric::default()
+        });
+
+        assert_eq!(
+            status.view(now).provider_reset_delay(now),
+            Some(Duration::from_secs(20 * 60))
+        );
+
+        assert_eq!(
+            status
+                .view(now + ChronoDuration::seconds(301))
+                .provider_reset_delay(now + ChronoDuration::seconds(301)),
+            None
+        );
+        status.reset_at = None;
+        assert_eq!(status.view(now).provider_reset_delay(now), None);
     }
 
     #[test]
