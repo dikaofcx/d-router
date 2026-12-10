@@ -267,8 +267,9 @@ Rujukan detail perilaku, batasan, dan test ada pada [catatan cooldown quota mode
 - Verifikasi lokal/offline: `cargo fmt --all -- --check`; `cargo test --locked --all-targets --quiet` (**101** tes library + **345** tes binary = **446** lulus); `cargo test --locked --doc --quiet` (**0** doc-tests); `cargo clippy --locked --all-targets -- -D warnings`; **63** tes frontend lulus; sintaks seluruh `web/*.js` dan `web/*.test.cjs` lolos; audit HTML menemukan **219 ID unik** dan **161 selector ID statis** semuanya terhubung; `git diff --check` lulus. Tes offline/mock; tidak ada provider-live test.
 - Status saat catatan ini ditulis: CI rilis dan tujuh paket/checksum v0.1.6 belum diverifikasi. Perbarui bagian ini hanya setelah tag, workflow, dan seluruh aset rilis diperiksa.
 
-### Verifikasi lokal v0.1.7 (pra-rilis)
+### Verifikasi rilis v0.1.7
 
 - Ledger saat ini: **23 dari 117 ID** memiliki implementasi native D-router yang terverifikasi; f117 adalah subset receipt preflight. Bukan klaim bahwa 100+ fitur native selesai.
 - Verifikasi lokal setelah versi manifest/lockfile dinaikkan: `cargo fmt --all -- --check`; `cargo test --locked --all-targets --quiet` (**101** tes library + **348** tes binary = **449** lulus); `cargo clippy --locked --all-targets -- -D warnings`; **63** tes frontend; `node --check web/app.js`; `git diff --check`; `cargo metadata --locked` mengonfirmasi versi `0.1.7`. Seluruh provider checks mock/offline; tidak ada provider-live request.
-- Menunggu CI tag dan pemeriksaan tujuh paket/checksum sebelum menyatakan rilis terverifikasi.
+- CI tag [v0.1.7 (run 48546248920)](https://github.com/dikaofcx/d-router/actions/runs/48546248920) sukses: ketujuh job target build lulus, termasuk Windows x86_64 setelah batas tunggu test updater diselaraskan dengan retry helper. [Rilis GitHub v0.1.7](https://github.com/dikaofcx/d-router/releases/tag/v0.1.7) terbit dari commit `da166f45e0ed629c9e01c6c3cfdf5f8053ff58af`.
+- Rilis menyediakan tujuh paket untuk Linux x86_64/aarch64, macOS x86_64/aarch64, Windows x86_64/aarch64, dan Termux ARM64, masing-masing beserta `.sha256`. Semua tujuh paket berhasil diunduh dan lolos verifikasi `sha256sum -c`. Paket Termux ARM64 dicross-build dan checksum-nya diverifikasi, tetapi binary tidak dijalankan di perangkat Termux fisik.
