@@ -4,6 +4,8 @@
 
 **Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 118 ID unik (`f001`–`f118`), P1 14, P2 54, P3 50. Saat ini 27 ID memiliki implementasi native D-router yang terverifikasi, termasuk bounded subsets; angka itu bukan klaim 100+ fitur native yang selesai.
 
+**Rilis v0.1.13:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.13) berhasil diterbitkan; [tag workflow](https://github.com/dikaofcx/d-router/actions/runs/48597035824) sukses setelah job macOS ARM64 yang sempat kehabisan runner di-rerun. Ketujuh arsip platform beserta tujuh file `.sha256` diunduh dan diverifikasi; hash cocok dengan sidecar dan digest aset GitHub. Termux ARM64 hanya dibangun silang, bukan dijalankan di perangkat; tidak ada provider-live test.
+
 **Rilis v0.1.10:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.10) berhasil diterbitkan setelah tag workflow lulus. Ketujuh arsip platform dan tujuh file `.sha256` tersedia; checksum tiap arsip dicocokkan dengan file checksum dan digest aset GitHub. Termux ARM64 hanya dibangun silang, bukan dijalankan di perangkat; tidak ada provider-live test.
 
 | ID | Fitur / inti | Fase | Status | Sumber primer |

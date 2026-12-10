@@ -4,6 +4,7 @@
 
 - Coalesce adjacent same-role user/assistant turns into ordered Anthropic content blocks during OpenAI→Anthropic request translation.
 - Preserve `tool_use` and `tool_result` message boundaries; verified with offline translator unit tests. No provider-live request was made.
+- Published at [GitHub Release v0.1.13](https://github.com/dikaofcx/d-router/releases/tag/v0.1.13); [tag workflow](https://github.com/dikaofcx/d-router/actions/runs/48597035824) succeeded. All seven platform archives and seven SHA-256 sidecars were verified against each other and the GitHub asset digests; Termux ARM64 was cross-built, not run on a physical device.
 
 ## v0.1.12
 

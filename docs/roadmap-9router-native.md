@@ -6,6 +6,8 @@ Terdapat **107 ID unik** di **7 domain**: enam domain (provider-auth, routing-po
 
 **Rilis v0.1.10:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.10) dan tag workflow berhasil. Enam build native dan Termux ARM64 cross-build lulus; tujuh arsip paket dan checksum SHA-256 masing-masing telah diverifikasi. Tidak ada provider-live test atau eksekusi binary Termux pada perangkat target.
 
+**Rilis v0.1.13:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.13) terbit dari commit `3d9ad067ad2a07984f1ce9bebd057a9225652fbd`; [tag workflow](https://github.com/dikaofcx/d-router/actions/runs/48597035824) sukses setelah job macOS ARM64 sempat menunggu runner dan di-rerun. Tujuh arsip platform dan tujuh sidecar SHA-256 telah diverifikasi terhadap checksum lokal serta digest aset GitHub. Termux ARM64 cross-built, bukan dijalankan pada perangkat; tidak ada provider-live test.
+
 ## 1. Provider registry, adapters, credentials, OAuth
 
 | ID | Judul | Perilaku | Desain + tes | Pri | Bukti upstream |
