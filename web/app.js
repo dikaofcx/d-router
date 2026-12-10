@@ -1212,9 +1212,33 @@
     toast(`Exported ${attempts.length} attempt records from ${filteredLogsCache.length} requests.`);
   }
 
+  function clientKeyIsExpired(key) {
+    if (key.expires_at === null || key.expires_at === undefined) return false;
+    const expiresAt = Date.parse(key.expires_at);
+    return !Number.isFinite(expiresAt) || expiresAt <= Date.now();
+  }
+
+  function localDateTimeInput(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  }
+
+  function readClientKeyExpiry(selector) {
+    const value = $(selector).value;
+    if (!value) return null;
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) throw new Error('Choose a valid expiry date and time.');
+    return date.toISOString();
+  }
+
   function clientKeyMarkup(key) {
     const created = new Date(key.created_at);
     const createdLabel = Number.isNaN(created.getTime()) ? '—' : created.toLocaleString();
+    const expired = clientKeyIsExpired(key);
+    const expiresAt = key.expires_at === null || key.expires_at === undefined ? null : new Date(key.expires_at);
+    const expiresLabel = !expiresAt ? 'Never' : Number.isNaN(expiresAt.getTime()) ? 'Invalid (blocked)' : expired ? 'Expired' : expiresAt.toLocaleString();
     const action = key.enabled ? 'Disable' : 'Enable';
     const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
     const allowedAccounts = key.allowed_accounts === null || key.allowed_accounts === undefined ? null : (Array.isArray(key.allowed_accounts) ? key.allowed_accounts : []);
@@ -1224,22 +1248,24 @@
     const endpointScope = allowedEndpoints === null ? 'all endpoints' : `${allowedEndpoints.length} endpoint${allowedEndpoints.length === 1 ? '' : 's'}`;
     const scope = `${modelScope} · ${accountScope} · ${endpointScope}`;
     const rateLimit = key.requests_per_minute == null ? 'Unlimited' : `${escapeHtml(key.requests_per_minute)}`;
-    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td>${rateLimit}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit access controls for ${escapeHtml(key.name)}">Access</button><button class="mini-button rotate-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Rotate secret for ${escapeHtml(key.name)}">Rotate</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
+    const statusLabel = expired ? 'expired' : key.enabled ? 'enabled' : 'disabled';
+    const statusClass = key.enabled && !expired ? 'enabled' : 'disabled';
+    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td>${rateLimit}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td>${escapeHtml(expiresLabel)}</td><td><span class="key-status ${statusClass}">${statusLabel}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit access controls for ${escapeHtml(key.name)}">Access</button><button class="mini-button rotate-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Rotate secret for ${escapeHtml(key.name)}">Rotate</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
   }
 
   async function loadClientKeys() {
     const data = await api('/api/client-keys');
     clientKeysCache = data.keys || [];
-    const activeCount = clientKeysCache.filter((key) => key.enabled).length;
+    const activeCount = clientKeysCache.filter((key) => key.enabled && !clientKeyIsExpired(key)).length;
     $('#require-client-key').checked = Boolean(data.require_api_key);
     $('#nav-client-key-count').textContent = String(activeCount);
     $('#client-key-access-status').textContent = data.require_api_key
-      ? 'Every /v1 request needs an enabled client key or the configured D_ROUTER_API_KEY.'
+      ? 'Every /v1 request needs an enabled, unexpired client key or the configured D_ROUTER_API_KEY.'
       : 'Managed keys are optional. D_ROUTER_API_KEY stays enforced when configured; otherwise /v1 is open on this local instance.';
     const rows = $('#client-key-rows');
     rows.innerHTML = clientKeysCache.length
       ? clientKeysCache.map(clientKeyMarkup).join('')
-      : '<tr><td colspan="7" class="table-empty">No client keys created.</td></tr>';
+      : '<tr><td colspan="8" class="table-empty">No client keys created.</td></tr>';
     $('#client-key-empty').hidden = clientKeysCache.length !== 0;
     rows.querySelectorAll('.edit-client-key-models').forEach((button) => button.addEventListener('click', () => openClientKeyModelsDialog(button.dataset.id)));
     rows.querySelectorAll('.toggle-client-key').forEach((button) => button.addEventListener('click', () => toggleClientKey(button.dataset.id)));
@@ -1266,7 +1292,8 @@
     try {
       const allowed_accounts = readAllowedAccounts('#new-client-key-accounts-enabled', '#new-client-key-accounts');
       const allowed_endpoints = readAllowedEndpoints('#new-client-key-endpoints-enabled', '#new-client-key-endpoints');
-      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute }) });
+      const expires_at = readClientKeyExpiry('#new-client-key-expires-at');
+      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute, expires_at }) });
       createdClientKeyId = result.id;
       $('#created-client-key-value').textContent = result.key;
       $('#client-key-created').hidden = false;
@@ -1369,6 +1396,7 @@
     $('#client-key-endpoints-enabled').checked = endpointRestricted;
     renderClientKeyEndpointChoices('#client-key-endpoints', endpointRestricted ? key.allowed_endpoints : null);
     $('#client-key-rpm-editor').value = key.requests_per_minute ?? '';
+    $('#client-key-expires-at-editor').value = localDateTimeInput(key.expires_at);
     $('#client-key-models-error').textContent = '';
     clientKeyModelsDialog.showModal();
   }
@@ -1383,8 +1411,9 @@
     try {
       const allowed_accounts = readAllowedAccounts('#client-key-accounts-enabled', '#client-key-accounts');
       const allowed_endpoints = readAllowedEndpoints('#client-key-endpoints-enabled', '#client-key-endpoints');
+      const expires_at = readClientKeyExpiry('#client-key-expires-at-editor');
       await api(`/api/client-keys/${encodeURIComponent(editingClientKeyId)}/access`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute }),
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute, expires_at }),
       });
       clientKeyModelsDialog.close();
       editingClientKeyId = null;

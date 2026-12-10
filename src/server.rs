@@ -29,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -318,6 +318,8 @@ struct ClientApiKeyInput {
     allowed_accounts: Option<Vec<ClientApiAccountRef>>,
     #[serde(default)]
     allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
+    #[serde(default)]
+    expires_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -335,6 +337,15 @@ struct ClientApiKeyModelsInput {
     allowed_models: Vec<String>,
 }
 
+fn deserialize_optional_client_key_expiry<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct ClientApiKeyAccessInput {
     #[serde(default)]
@@ -345,6 +356,8 @@ struct ClientApiKeyAccessInput {
     allowed_accounts: Option<Vec<ClientApiAccountRef>>,
     #[serde(default)]
     allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
+    #[serde(default, deserialize_with = "deserialize_optional_client_key_expiry")]
+    expires_at: Option<Option<String>>,
 }
 
 const MAX_CLIENT_REQUESTS_PER_MINUTE: u32 = 100_000;
@@ -454,6 +467,28 @@ fn validate_allowed_endpoints(
     Ok(Some(endpoints))
 }
 
+fn validate_client_api_key_expiry(expires_at: Option<String>) -> Result<Option<String>, String> {
+    let Some(expires_at) = expires_at else {
+        return Ok(None);
+    };
+    let expires_at = expires_at.trim();
+    if expires_at.is_empty() {
+        return Ok(None);
+    }
+    if expires_at.len() > 80 {
+        return Err("Client API key expiry timestamp is too long".to_owned());
+    }
+    let parsed = DateTime::parse_from_rfc3339(expires_at)
+        .map_err(|_| "Client API key expiry must be an RFC 3339 timestamp".to_owned())?;
+    let expiry = parsed.with_timezone(&Utc);
+    if expiry <= Utc::now() {
+        return Err("Client API key expiry must be in the future".to_owned());
+    }
+    Ok(Some(
+        expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    ))
+}
+
 async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !admin_allowed(&state, &headers) {
         return unauthorized("Admin token required");
@@ -469,6 +504,7 @@ async fn list_client_api_keys(State(state): State<AppState>, headers: HeaderMap)
                 "prefix": key.prefix,
                 "enabled": key.enabled,
                 "created_at": key.created_at,
+                "expires_at": key.expires_at,
                 "allowed_models": key.allowed_models,
                 "requests_per_minute": key.requests_per_minute,
                 "allowed_accounts": key.allowed_accounts,
@@ -502,6 +538,10 @@ async fn create_client_api_key(
     };
     let allowed_endpoints = match validate_allowed_endpoints(input.allowed_endpoints) {
         Ok(endpoints) => endpoints,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    let expires_at = match validate_client_api_key_expiry(input.expires_at) {
+        Ok(expiry) => expiry,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
     let name = input.name.trim();
@@ -543,6 +583,7 @@ async fn create_client_api_key(
         requests_per_minute,
         allowed_accounts,
         allowed_endpoints,
+        expires_at,
     };
     match state.add_client_api_key(key).await {
         Ok(()) => (
@@ -699,6 +740,15 @@ async fn update_client_api_key_access(
         Ok(endpoints) => endpoints,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    let expires_at = match input.expires_at {
+        Some(expires_at) => match validate_client_api_key_expiry(expires_at) {
+            Ok(expiry) => Some(expiry),
+            Err(message) => {
+                return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+            }
+        },
+        None => None,
+    };
     match state
         .set_client_api_key_access(
             &id,
@@ -706,6 +756,7 @@ async fn update_client_api_key_access(
             requests_per_minute,
             allowed_accounts,
             allowed_endpoints,
+            expires_at,
         )
         .await
     {
@@ -8235,6 +8286,7 @@ mod tests {
                 account_id: "bad".to_owned(),
             }]),
             allowed_endpoints: None,
+            expires_at: None,
         });
         let config_path =
             std::env::temp_dir().join(format!("d-router-account-scope-{}.json", Uuid::new_v4()));
@@ -8268,6 +8320,7 @@ mod tests {
                     Vec::new(),
                     None,
                     Some(Vec::new()),
+                    None,
                     None,
                 )
                 .await
@@ -8416,6 +8469,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_api_key_expiry_is_validated_persisted_and_update_compatible() {
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-client-key-expiry-{}.json",
+            Uuid::new_v4()
+        ));
+        let mut state = AppState::test_with_config(AppConfig::default(), config_path.clone());
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("admin-expiry-token".to_owned());
+
+        for (name, expiry) in [
+            ("Malformed expiry", "not-a-timestamp"),
+            ("Past expiry", "2000-01-01T00:00:00Z"),
+        ] {
+            let invalid = app(state.clone())
+                .oneshot(bearer_json_request(
+                    "POST",
+                    "/api/client-keys",
+                    &json!({"name":name,"expires_at":expiry}),
+                    "admin-expiry-token",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let future_expiry = "2999-01-01T00:00:00Z";
+        let created = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/client-keys",
+                &json!({"name":"Expiring client","expires_at":future_expiry}),
+                "admin-expiry-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = response_json(created).await;
+        let key_id = created["id"].as_str().unwrap();
+        let secret = created["key"].as_str().unwrap();
+
+        let older_client_update = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/access"),
+                &json!({"allowed_models":[],"requests_per_minute":null,"allowed_accounts":null,"allowed_endpoints":null}),
+                "admin-expiry-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(older_client_update.status(), StatusCode::OK);
+        let listed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "GET",
+                "/api/client-keys",
+                &json!({}),
+                "admin-expiry-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(listed).await["keys"][0]["expires_at"],
+            future_expiry
+        );
+
+        let cleared = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/access"),
+                &json!({"allowed_models":[],"expires_at":null}),
+                "admin-expiry-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        assert_eq!(
+            state.config_snapshot().await.client_api_keys[0].expires_at,
+            None
+        );
+        let renewed_expiry = "2998-05-06T12:30:00Z";
+        let renewed = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/access"),
+                &json!({"allowed_models":[],"expires_at":renewed_expiry}),
+                "admin-expiry-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(renewed.status(), StatusCode::OK);
+        let invalid_update = app(state.clone())
+            .oneshot(bearer_json_request(
+                "PUT",
+                &format!("/api/client-keys/{key_id}/access"),
+                &json!({"allowed_models":[],"expires_at":"2000-01-01T00:00:00Z"}),
+                "admin-expiry-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_update.status(), StatusCode::BAD_REQUEST);
+
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.client_api_keys[0].expires_at.as_deref(),
+            Some(renewed_expiry)
+        );
+        assert!(matches!(
+            state.api_request_access(Some(secret)).await,
+            ApiRequestAccess::Managed { .. }
+        ));
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn expired_or_malformed_client_api_key_expiry_fails_closed() {
+        let mut config = AppConfig {
+            require_api_key: true,
+            ..AppConfig::default()
+        };
+        for (id, secret, expiry) in [
+            (
+                "expired-key",
+                "expired-client-secret",
+                "2000-01-01T00:00:00Z",
+            ),
+            (
+                "malformed-key",
+                "malformed-client-secret",
+                "not-a-timestamp",
+            ),
+        ] {
+            config.client_api_keys.push(ClientApiKey {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                prefix: format!("drk_{id}"),
+                key_hash: hash_client_api_key(secret),
+                enabled: true,
+                created_at: now_iso(),
+                allowed_models: Vec::new(),
+                requests_per_minute: None,
+                allowed_accounts: None,
+                allowed_endpoints: None,
+                expires_at: Some(expiry.to_owned()),
+            });
+        }
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-client-key-expiry-auth-{}.json",
+            Uuid::new_v4()
+        ));
+        let state = AppState::test_with_config(config, config_path.clone());
+        assert!(!state.api_auth_configured().await);
+        for secret in ["expired-client-secret", "malformed-client-secret"] {
+            assert_eq!(
+                state.api_request_access(Some(secret)).await,
+                ApiRequestAccess::Unauthorized
+            );
+            let response = app(state.clone())
+                .oneshot(bearer_json_request("GET", "/v1/models", &json!({}), secret))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
     async fn managed_account_scope_blocks_embeddings_fallback() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8451,6 +8669,7 @@ mod tests {
                 account_id: "bad".to_owned(),
             }]),
             allowed_endpoints: None,
+            expires_at: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -10667,6 +10886,7 @@ mod tests {
             requests_per_minute: None,
             allowed_accounts: None,
             allowed_endpoints: None,
+            expires_at: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -10745,6 +10965,7 @@ mod tests {
             requests_per_minute: Some(1),
             allowed_accounts: None,
             allowed_endpoints: None,
+            expires_at: None,
         });
         let config_path = std::env::temp_dir().join(format!(
             "d-router-client-model-scope-{}.json",
@@ -10890,6 +11111,7 @@ mod tests {
                 requests_per_minute: None,
                 allowed_accounts: None,
                 allowed_endpoints: None,
+                expires_at: None,
             },
             ClientApiKey {
                 id: "other-key".to_owned(),
@@ -10902,6 +11124,7 @@ mod tests {
                 requests_per_minute: None,
                 allowed_accounts: None,
                 allowed_endpoints: None,
+                expires_at: None,
             },
         ];
         let config_path =
@@ -11084,6 +11307,7 @@ mod tests {
             requests_per_minute: Some(2),
             allowed_accounts: None,
             allowed_endpoints: None,
+            expires_at: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -11241,6 +11465,7 @@ mod tests {
             requests_per_minute: Some(8),
             allowed_accounts: None,
             allowed_endpoints: None,
+            expires_at: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -13063,6 +13288,7 @@ mod tests {
             requests_per_minute: None,
             allowed_accounts: None,
             allowed_endpoints: Some(vec![ClientApiEndpoint::ChatCompletions]),
+            expires_at: None,
         });
         let config_path = std::env::temp_dir().join(format!(
             "d-router-client-endpoint-scope-{}.json",
@@ -13141,6 +13367,7 @@ mod tests {
             requests_per_minute: Some(7),
             allowed_accounts: None,
             allowed_endpoints: Some(vec![ClientApiEndpoint::Responses]),
+            expires_at: Some("2999-01-01T00:00:00Z".to_owned()),
         });
         let config_path = std::env::temp_dir().join(format!(
             "d-router-client-key-rotation-{}.json",
@@ -13192,6 +13419,10 @@ mod tests {
             vec!["primary".to_owned()]
         );
         assert_eq!(persisted.client_api_keys[0].requests_per_minute, Some(7));
+        assert_eq!(
+            persisted.client_api_keys[0].expires_at.as_deref(),
+            Some("2999-01-01T00:00:00Z")
+        );
         assert_eq!(
             persisted.client_api_keys[0].allowed_endpoints,
             Some(vec![ClientApiEndpoint::Responses])

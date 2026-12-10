@@ -1,8 +1,8 @@
-# Roadmap backlog dan ledger implementasi: 110 fitur D-router
+# Roadmap backlog dan ledger implementasi: 111 fitur D-router
 
 **Status dokumen:** backlog sintesis riset dan catatan implementasi. Entri **implemented in D-router** hanya ditandai setelah implementasi native Rust, tes, dan dokumentasi diverifikasi. Entri berstatus **implemented (upstream 9Router)** adalah perilaku/kontrak yang teramati atau terdokumentasi di upstream dan belum boleh dianggap tersedia di D-router. Entri **documented contract (upstream unwired)** hanya didefinisikan dalam skema upstream, belum terhubung ke runtime. Entri **proposal** adalah usulan/derived untuk D-router dan belum terverifikasi sebagai fitur upstream.
 
-**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 110 ID unik (`f001`–`f110`), P1 9, P2 52, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
+**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 111 ID unik (`f001`–`f111`), P1 9, P2 53, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
 
 | ID | Fitur / inti | Fase | Status | Sumber primer |
 |---|---|---:|---|---|
@@ -128,6 +128,8 @@
 ## Implementasi native di D-router
 
 Status `implemented in D-router` menandai implementasi lokal yang sudah diverifikasi dan dijelaskan kembali pada ledger ini. Status `implemented (upstream 9Router)`, `documented contract (upstream unwired)`, dan `proposal` menjelaskan bukti upstream atau asal usul rancangan; label upstream bukan status implementasi D-router.
+
+- **f111 — implemented in D-router (Rust, absolute-expiry subset of dc006):** Client API keys dapat menyimpan expiry absolut RFC3339 opsional; create/update memvalidasi waktu masa depan, daftar admin menampilkannya, dan dashboard dapat mengatur, mengubah, atau menghapusnya. Auth menolak key yang sudah kedaluwarsa sebelum route diproses; timestamp tersimpan yang malformed gagal tertutup. Config lama tanpa field tetap tidak kedaluwarsa, dan update access yang tidak menyertakan field expiry mempertahankan nilai sebelumnya; `null` eksplisit menghapusnya. Tes offline mencakup format/waktu invalid, persistensi, create/update/list, kompatibilitas payload lama, expiry dan malformed fail-closed, serta rotasi mempertahankan expiry. **Tidak termasuk:** expiry karena tidak aktif atau telemetry last-used. Tidak ada provider-live test.
 
 - **f110 — implemented in D-router (Rust, endpoint-scope subset + immediate rotation):** `ClientApiEndpoint` menyediakan enam grup tertutup: model catalog, Chat Completions, legacy Completions, Responses, Anthropic Messages, dan embeddings. `allowed_endpoints: null` mempertahankan akses legacy; daftar eksplisit yang kosong menolak semua grup; scope duplikat ditolak. Enforcement berlaku pada GET katalog/detail model serta lima route inference sebelum normalisasi atau panggilan upstream. Endpoint rotasi admin mengeluarkan `drk_<UUID>` sekali, menyimpan hash/prefix saja, segera menginvalidasi secret lama setelah config tersimpan, membersihkan rate-limit state, dan mempertahankan status aktif serta scope model/account/RPM/endpoint. Tes offline mencakup create/update, validasi duplikat, listing/persistence, enam request terlarang tanpa upstream, Chat yang diizinkan mencapai mock, dan invalidasi secret lama dengan kebijakan tetap utuh. Verifikasi: `cargo test` 269 lulus; `cargo clippy --all-targets --all-features -- -D warnings`, `node --check web/app.js`, validasi 207 ID HTML unik, dan `git diff --check` lulus. Tidak ada provider-live test. Diadaptasi dari ide API-key dan capability-scope 9Router, bukan klaim parity.
 

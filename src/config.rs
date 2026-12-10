@@ -521,6 +521,8 @@ pub struct ClientApiKey {
     pub allowed_accounts: Option<Vec<ClientApiAccountRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[cfg(test)]
@@ -562,6 +564,7 @@ mod tests {
         assert_eq!(config.client_api_keys[0].requests_per_minute, None);
         assert_eq!(config.client_api_keys[0].allowed_accounts, None);
         assert_eq!(config.client_api_keys[0].allowed_endpoints, None);
+        assert_eq!(config.client_api_keys[0].expires_at, None);
     }
 
     #[test]

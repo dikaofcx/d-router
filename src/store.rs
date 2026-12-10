@@ -536,6 +536,7 @@ impl AppState {
         requests_per_minute: Option<u32>,
         allowed_accounts: Option<Vec<ClientApiAccountRef>>,
         allowed_endpoints: Option<Vec<ClientApiEndpoint>>,
+        expires_at: Option<Option<String>>,
     ) -> anyhow::Result<bool> {
         let mut config = self.config_snapshot().await;
         let Some(key) = config.client_api_keys.iter_mut().find(|key| key.id == id) else {
@@ -545,6 +546,9 @@ impl AppState {
         key.requests_per_minute = requests_per_minute;
         key.allowed_accounts = allowed_accounts;
         key.allowed_endpoints = allowed_endpoints;
+        if let Some(expires_at) = expires_at {
+            key.expires_at = expires_at;
+        }
         self.save_config(config).await?;
         self.clear_api_rate_limit(id).await;
         Ok(true)
@@ -572,6 +576,15 @@ impl AppState {
         self.save_config(config).await
     }
 
+    fn client_api_key_expired_at(expires_at: Option<&str>, now: DateTime<Utc>) -> bool {
+        let Some(expires_at) = expires_at else {
+            return false;
+        };
+        DateTime::parse_from_rfc3339(expires_at)
+            .map(|expiry| expiry.with_timezone(&Utc) <= now)
+            .unwrap_or(true)
+    }
+
     pub async fn api_request_access(&self, presented: Option<&str>) -> ApiRequestAccess {
         let config = self.0.config.read().await;
         if let Some(presented) = presented {
@@ -589,6 +602,9 @@ impl AppState {
                 .iter()
                 .find(|key| key.enabled && constant_time_equal(&key.key_hash, &presented_hash))
             {
+                if Self::client_api_key_expired_at(key.expires_at.as_deref(), Utc::now()) {
+                    return ApiRequestAccess::Unauthorized;
+                }
                 return ApiRequestAccess::Managed {
                     key_id: key.id.clone(),
                     allowed_models: key.allowed_models.clone(),
@@ -610,7 +626,11 @@ impl AppState {
             return true;
         }
         let config = self.0.config.read().await;
-        config.require_api_key && config.client_api_keys.iter().any(|key| key.enabled)
+        config.require_api_key
+            && config.client_api_keys.iter().any(|key| {
+                key.enabled
+                    && !Self::client_api_key_expired_at(key.expires_at.as_deref(), Utc::now())
+            })
     }
 
     pub async fn rate_limit_delay(&self, access: &ApiRequestAccess) -> Option<u64> {
