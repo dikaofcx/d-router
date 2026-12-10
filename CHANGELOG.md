@@ -4,6 +4,8 @@
 
 - Added combo-only fallback for successful `application/json` Chat responses with no usable completion. OpenAI content/tool/reasoning results and `stop`, `length`, `tool_calls`, or `function_call` finish reasons remain intact; Anthropic uses its text/tool-use and incomplete-stop rules, while Ollama is checked after normalization.
 - Continue only to a distinct, unblocked target when `max_attempts` leaves a slot and a read-only local-admission preview says the next lane is eligible. Otherwise, return the empty success unchanged. Discarded attempts record `empty_response` and reported usage without applying provider/account cooldown; SSE remains on the existing streaming fallback path.
+- Verified offline/mock: 102 library tests, 411 binary tests, 63 frontend tests, formatting, strict all-target Clippy, Python syntax, and `git diff --check` passed. The Linux release binary and extracted prebuilt package passed local startup, health, and dashboard-route smoke tests. The empty-response fallback was tested only with local mocks; no provider-live inference request was made.
+- Published [GitHub Release v0.1.19](https://github.com/dikaofcx/d-router/releases/tag/v0.1.19) from commit `37a1689f513e606783960d2ba1d32fb8e05b37da`; [tag workflow 48647721357](https://github.com/dikaofcx/d-router/actions/runs/48647721357) succeeded. Six native targets passed CI build/test/executable smoke checks; Termux ARM64 was cross-built, not run on-device. All seven archives and seven `.sha256` sidecars matched their contents, and all 14 GitHub asset SHA-256 digests were verified.
 
 ## v0.1.18
 
