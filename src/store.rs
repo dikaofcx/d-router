@@ -3388,6 +3388,7 @@ mod tests {
             priority,
             admission_requests_per_minute: None,
             admission_burst: None,
+            runtime_transport: None,
             api_key: Some(format!("secret-{id}")),
             oauth: None,
         }

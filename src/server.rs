@@ -4,8 +4,8 @@ use crate::{
         AppConfig, AuthCapability, AuthMode, BudgetInput, ClientApiAccountRef, ClientApiEndpoint,
         ClientApiKey, ComboInput, ComboStrategy, ComboTarget, CredentialAccount, ModelCapability,
         ModelCombo, ModelMapping, OAuthConfig, OAuthGrantType, OAuthRefreshStatus, Provider,
-        ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput, Tier,
-        TokenRequestEncoding,
+        ProviderBudgetInput, ProviderInput, ProviderSummary, RuntimeTransportOverlay,
+        SettingsInput, Tier, TokenRequestEncoding,
     },
     device_oauth::{
         DevicePollError, MAX_DEVICE_FLOW_POLLS, PendingDeviceOAuth,
@@ -1199,7 +1199,89 @@ fn validate_account_input(input: &AccountInput) -> Result<(), String> {
     if input.admission_requests_per_minute.is_none() && input.admission_burst.is_some() {
         return Err("A local admission burst requires a requests-per-minute limit".to_owned());
     }
+    validate_runtime_transport(input.runtime_transport.as_ref())?;
     validate_oauth_config(input.oauth.as_ref())
+}
+
+fn validate_runtime_transport(transport: Option<&RuntimeTransportOverlay>) -> Result<(), String> {
+    let Some(transport) = transport else {
+        return Ok(());
+    };
+    if let Some(base_url) = transport.base_url.as_deref() {
+        validate_base_url(base_url.trim())?;
+    }
+    if let Some(suffix) = transport.url_suffix.as_deref() {
+        let normalized = suffix.trim_end_matches('/');
+        if suffix.len() > 256
+            || !suffix.starts_with('/')
+            || normalized.is_empty()
+            || normalized.starts_with("//")
+            || suffix
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '?' | '#' | '%' | '\\' | ':'))
+            || normalized.split('/').skip(1).any(|segment| {
+                segment.is_empty()
+                    || matches!(segment, "." | "..")
+                    || !segment.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                    })
+            })
+        {
+            return Err("Transport URL suffix must be a short, relative path prefix".to_owned());
+        }
+    }
+    if transport.headers.len() > 32 {
+        return Err("Transport overlay may define at most 32 headers".to_owned());
+    }
+    const RESERVED_HEADERS: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "api-key",
+        "x-api-key",
+        "anthropic-version",
+        "host",
+        "content-type",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    let mut seen = HashSet::new();
+    let mut total_bytes = 0usize;
+    for (name, value) in &transport.headers {
+        let parsed_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "Transport overlay contains an invalid header name".to_owned())?;
+        let normalized_name = parsed_name.as_str();
+        let name_looks_credential_bearing = normalized_name.contains("auth")
+            || normalized_name.contains("api-key")
+            || normalized_name.contains("api_key")
+            || normalized_name.contains("token")
+            || normalized_name.contains("credential")
+            || normalized_name.contains("secret")
+            || normalized_name == "cookie"
+            || normalized_name == "set-cookie";
+        if RESERVED_HEADERS.contains(&normalized_name)
+            || name_looks_credential_bearing
+            || !seen.insert(normalized_name.to_owned())
+        {
+            return Err("Transport overlay contains a reserved or duplicate header".to_owned());
+        }
+        if value.len() > 2_048 || reqwest::header::HeaderValue::from_str(value).is_err() {
+            return Err("Transport overlay header value is invalid or too large".to_owned());
+        }
+        total_bytes = total_bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len());
+        if total_bytes > 8_192 {
+            return Err("Transport overlay headers exceed the 8 KiB limit".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn validate_embedded_accounts(accounts: &[CredentialAccount]) -> Result<(), String> {
@@ -1220,6 +1302,7 @@ fn validate_embedded_accounts(accounts: &[CredentialAccount]) -> Result<(), Stri
             admission_burst: account.admission_burst,
             api_key: account.api_key.clone(),
             oauth: account.oauth.clone(),
+            runtime_transport: account.runtime_transport.clone(),
         };
         validate_account_input(&input)?;
         if !account.has_credentials() {
@@ -1292,6 +1375,7 @@ async fn create_account(
         priority: input.priority,
         admission_requests_per_minute: input.admission_requests_per_minute,
         admission_burst: input.admission_burst,
+        runtime_transport: input.runtime_transport,
         api_key: input.api_key.filter(|key| !key.trim().is_empty()),
         oauth: input.oauth,
     };
@@ -1367,6 +1451,7 @@ async fn update_account(
     account.priority = input.priority;
     account.admission_requests_per_minute = input.admission_requests_per_minute;
     account.admission_burst = input.admission_burst;
+    account.runtime_transport = input.runtime_transport;
     if let Some(key) = input.api_key.filter(|key| !key.trim().is_empty()) {
         account.api_key = Some(key.trim().to_owned());
     }
@@ -4394,7 +4479,17 @@ async fn execute_embeddings_inner(
             };
         let mut upstream_body = body.clone();
         upstream_body["model"] = json!(mapping.upstream);
-        let url = embeddings_endpoint(&provider.base_url);
+        let url = match account_embeddings_endpoint(&provider, &account) {
+            Ok(url) => url,
+            Err(_) => {
+                last_status = StatusCode::BAD_GATEWAY;
+                last_error = format!(
+                    "Provider '{}' account transport configuration is invalid",
+                    provider.name
+                );
+                continue;
+            }
+        };
         let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
             Ok(prepared) => prepared,
             Err(failure) => {
@@ -5165,7 +5260,19 @@ async fn fusion_provider_call(
         request["model"] = json!(mapping.upstream);
         request
     };
-    let url = endpoint(&provider.base_url, provider.format, false);
+    let url = match account_endpoint(&provider, &account, false) {
+        Ok(url) => url,
+        Err(_) => {
+            return Err(FusionCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!(
+                    "Provider '{}' account transport configuration is invalid",
+                    provider.name
+                ),
+                retry_after_seconds: None,
+            });
+        }
+    };
     let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
         Ok(prepared) => prepared,
         Err(failure) => {
@@ -5674,7 +5781,17 @@ async fn execute_chat_inner(
             cloned["model"] = json!(mapping.upstream);
             cloned
         };
-        let url = endpoint(&provider.base_url, provider.format, false);
+        let url = match account_endpoint(&provider, &account, false) {
+            Ok(url) => url,
+            Err(_) => {
+                last_status = StatusCode::BAD_GATEWAY;
+                last_error = format!(
+                    "Provider '{}' account transport configuration is invalid",
+                    provider.name
+                );
+                continue;
+            }
+        };
         let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
             Ok(prepared) => prepared,
             Err(failure) => {
@@ -6420,6 +6537,65 @@ fn endpoint_for_path(base: &str, path: &str) -> String {
     }
 }
 
+fn account_transport_base_url(
+    provider: &Provider,
+    account: &CredentialAccount,
+) -> Result<String, String> {
+    validate_runtime_transport(account.runtime_transport.as_ref())?;
+    let overlay = account.runtime_transport.as_ref();
+    let base = overlay
+        .and_then(|transport| transport.base_url.as_deref())
+        .unwrap_or(&provider.base_url)
+        .trim();
+    if base.len() > 2_048 {
+        return Err("Account transport base URL is too long".to_owned());
+    }
+    validate_base_url(base)?;
+    let mut resolved = base.trim_end_matches('/').to_owned();
+    if let Some(suffix) = overlay.and_then(|transport| transport.url_suffix.as_deref()) {
+        resolved.push_str(suffix.trim_end_matches('/'));
+    }
+    if resolved.len() > 2_048 {
+        return Err("Resolved account transport URL is too long".to_owned());
+    }
+    validate_base_url(&resolved)?;
+    Ok(resolved)
+}
+
+fn account_endpoint(
+    provider: &Provider,
+    account: &CredentialAccount,
+    models: bool,
+) -> Result<String, String> {
+    let base = account_transport_base_url(provider, account)?;
+    Ok(endpoint(&base, provider.format, models))
+}
+
+fn account_embeddings_endpoint(
+    provider: &Provider,
+    account: &CredentialAccount,
+) -> Result<String, String> {
+    let base = account_transport_base_url(provider, account)?;
+    Ok(embeddings_endpoint(&base))
+}
+
+fn apply_runtime_transport_headers(
+    mut request: reqwest::RequestBuilder,
+    account: &CredentialAccount,
+) -> reqwest::RequestBuilder {
+    if let Some(transport) = account.runtime_transport.as_ref() {
+        for (name, value) in &transport.headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                request = request.header(name, value);
+            }
+        }
+    }
+    request
+}
+
 fn auth_headers(
     request: reqwest::RequestBuilder,
     format: ApiFormat,
@@ -7056,7 +7232,7 @@ async fn send_with_oauth_refresh(
 ) -> Result<(reqwest::Response, CredentialAccount, String), reqwest::Error> {
     let send = |token: &str| {
         auth_headers(
-            client.post(url.clone()).json(body),
+            apply_runtime_transport_headers(client.post(url.clone()).json(body), &account),
             provider.format,
             provider.auth.as_ref(),
             token,
@@ -7126,32 +7302,39 @@ async fn test_provider(
             );
         }
     };
-    let (client, url) = match network::prepare_client(
-        &endpoint(&provider.base_url, provider.format, true),
-        Duration::from_secs(15),
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(failure) if failure.is_policy_rejection() => {
-            return provider_preflight_failure(
-                StatusCode::BAD_GATEWAY,
-                ProviderPreflightCategory::UnsafeEndpoint,
-                "Provider endpoint is blocked by network policy",
-                "unsafe_endpoint",
-            );
-        }
+    let preflight_endpoint = match account_endpoint(&provider, &account, true) {
+        Ok(endpoint) => endpoint,
         Err(_) => {
             return provider_preflight_failure(
-                StatusCode::BAD_GATEWAY,
-                ProviderPreflightCategory::Unreachable,
-                "Could not resolve the provider endpoint",
-                "upstream_error",
+                StatusCode::BAD_REQUEST,
+                ProviderPreflightCategory::InvalidConfiguration,
+                "Account transport configuration is invalid",
+                "invalid_request_error",
             );
         }
     };
+    let (client, url) =
+        match network::prepare_client(&preflight_endpoint, Duration::from_secs(15)).await {
+            Ok(prepared) => prepared,
+            Err(failure) if failure.is_policy_rejection() => {
+                return provider_preflight_failure(
+                    StatusCode::BAD_GATEWAY,
+                    ProviderPreflightCategory::UnsafeEndpoint,
+                    "Provider endpoint is blocked by network policy",
+                    "unsafe_endpoint",
+                );
+            }
+            Err(_) => {
+                return provider_preflight_failure(
+                    StatusCode::BAD_GATEWAY,
+                    ProviderPreflightCategory::Unreachable,
+                    "Could not resolve the provider endpoint",
+                    "upstream_error",
+                );
+            }
+        };
     let mut response = auth_headers(
-        client.get(url.clone()),
+        apply_runtime_transport_headers(client.get(url.clone()), &account),
         provider.format,
         provider.auth.as_ref(),
         &token,
@@ -7183,7 +7366,7 @@ async fn test_provider(
                 drop(response);
                 retry_attempted = true;
                 response = auth_headers(
-                    client.get(url),
+                    apply_runtime_transport_headers(client.get(url), &refreshed_account),
                     provider.format,
                     provider.auth.as_ref(),
                     &refreshed_token,
@@ -7293,6 +7476,7 @@ enum ProviderPreflightCategory {
     ProviderError,
     Unreachable,
     UnsafeEndpoint,
+    InvalidConfiguration,
     CredentialsUnavailable,
 }
 
@@ -7499,7 +7683,7 @@ async fn fetch_model_pages(
             page_url.query_pairs_mut().append_pair(parameter, value);
         }
         let response = auth_headers(
-            client.get(page_url),
+            apply_runtime_transport_headers(client.get(page_url), account),
             ApiFormat::OpenAi,
             provider.auth.as_ref(),
             token,
@@ -7635,6 +7819,10 @@ fn model_discovery_cache_key(
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
     }
+    if let Ok(transport) = serde_json::to_vec(&account.runtime_transport) {
+        digest.update((transport.len() as u64).to_be_bytes());
+        digest.update(transport);
+    }
     format!("{:x}", digest.finalize())
 }
 
@@ -7728,38 +7916,44 @@ async fn discover_provider_models(
         }))
         .into_response();
     }
-    let (client, url) = match network::prepare_client(
-        &endpoint(&provider.base_url, ApiFormat::OpenAi, true),
-        Duration::from_secs(15),
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(failure) if failure.is_policy_rejection() => {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                "Provider endpoint is blocked by network policy",
-                "unsafe_endpoint",
-            );
-        }
-        Err(network::EndpointError::Unreachable) if !query.refresh => {
-            if let Some(response) = stale_model_discovery_response(&state, &cache_key).await {
-                return response;
-            }
-            return error(
-                StatusCode::BAD_GATEWAY,
-                "Could not resolve the provider models endpoint",
-                "upstream_error",
-            );
-        }
+    let model_endpoint = match account_endpoint(&provider, &account, true) {
+        Ok(endpoint) => endpoint,
         Err(_) => {
             return error(
-                StatusCode::BAD_GATEWAY,
-                "Could not resolve the provider models endpoint",
-                "upstream_error",
+                StatusCode::BAD_REQUEST,
+                "Account transport configuration is invalid for model discovery",
+                "invalid_request_error",
             );
         }
     };
+    let (client, url) =
+        match network::prepare_client(&model_endpoint, Duration::from_secs(15)).await {
+            Ok(prepared) => prepared,
+            Err(failure) if failure.is_policy_rejection() => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Provider endpoint is blocked by network policy",
+                    "unsafe_endpoint",
+                );
+            }
+            Err(network::EndpointError::Unreachable) if !query.refresh => {
+                if let Some(response) = stale_model_discovery_response(&state, &cache_key).await {
+                    return response;
+                }
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not resolve the provider models endpoint",
+                    "upstream_error",
+                );
+            }
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not resolve the provider models endpoint",
+                    "upstream_error",
+                );
+            }
+        };
     let secret_values = [
         Some(token.as_str()),
         provider.api_key.as_deref(),
@@ -9178,6 +9372,7 @@ mod tests {
             admission_burst: None,
             api_key: None,
             oauth: None,
+            runtime_transport: None,
         };
         assert!(validate_account_input(&input).is_ok());
 
@@ -9566,9 +9761,12 @@ mod tests {
         judge_saw_panel_answers: Arc<std::sync::atomic::AtomicBool>,
     }
 
+    type FusionAccountFallbackCall = (String, String, Option<String>);
+    type RuntimeTransportCall = (String, Option<String>, Option<String>);
+
     #[derive(Clone)]
     struct FusionAccountFallbackMockState {
-        calls: Arc<Mutex<Vec<(String, String)>>>,
+        calls: Arc<Mutex<Vec<FusionAccountFallbackCall>>>,
     }
 
     #[derive(Clone)]
@@ -9580,6 +9778,13 @@ mod tests {
     struct AccountMockState {
         calls: Arc<Mutex<Vec<String>>>,
         reject_all: bool,
+    }
+
+    #[derive(Clone)]
+    struct RuntimeTransportMockState {
+        calls: Arc<Mutex<Vec<RuntimeTransportCall>>>,
+        endpoint: String,
+        status: StatusCode,
     }
 
     #[derive(Clone)]
@@ -9989,6 +10194,68 @@ mod tests {
         .into_response()
     }
 
+    fn record_runtime_transport_request(mock: &RuntimeTransportMockState, headers: &HeaderMap) {
+        let authorization = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let account_header = headers
+            .get("x-account-route")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        mock.calls
+            .lock()
+            .unwrap()
+            .push((mock.endpoint.clone(), authorization, account_header));
+    }
+
+    async fn mock_runtime_transport_chat(
+        State(mock): State<RuntimeTransportMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        record_runtime_transport_request(&mock, &headers);
+        if !mock.status.is_success() {
+            return (
+                mock.status,
+                Json(json!({"error":{"message":"mock account rejection"}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "id":"chatcmpl-runtime-transport",
+            "object":"chat.completion",
+            "created":1,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"transport ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response()
+    }
+
+    async fn mock_runtime_transport_embeddings(
+        State(mock): State<RuntimeTransportMockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        record_runtime_transport_request(&mock, &headers);
+        Json(json!({
+            "object":"list",
+            "data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],
+            "model":body["model"],
+            "usage":{"prompt_tokens":1,"total_tokens":1}
+        }))
+        .into_response()
+    }
+
+    async fn mock_runtime_transport_models(
+        State(mock): State<RuntimeTransportMockState>,
+        headers: HeaderMap,
+    ) -> Response {
+        record_runtime_transport_request(&mock, &headers);
+        Json(json!({"data":[{"id":"upstream-embedding"}]})).into_response()
+    }
+
     async fn mock_quota_route_chat(
         State(mock): State<QuotaRouteMockState>,
         Json(body): Json<Value>,
@@ -10144,10 +10411,14 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_owned();
+        let account_route = headers
+            .get("x-fusion-account")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         mock.calls
             .lock()
             .unwrap()
-            .push((model.clone(), token.clone()));
+            .push((model.clone(), token.clone(), account_route));
         if token == "Bearer first-account-secret" && ["panel-a", "judge"].contains(&model.as_str())
         {
             return (
@@ -11390,6 +11661,128 @@ mod tests {
         assert!(validate_base_url("https://api.example.test/v1#fragment").is_err());
     }
 
+    #[test]
+    fn runtime_transport_overlay_validation_blocks_unsafe_urls_and_headers() {
+        let valid = RuntimeTransportOverlay {
+            base_url: Some("https://api.example.test/v1".to_owned()),
+            url_suffix: Some("/tenant_1".to_owned()),
+            headers: std::collections::BTreeMap::from([(
+                "x-account-route".to_owned(),
+                "tenant-1".to_owned(),
+            )]),
+        };
+        assert!(validate_runtime_transport(Some(&valid)).is_ok());
+
+        for base_url in [
+            "http://api.example.test/v1",
+            "https://api.example.test/v1?tenant=1",
+            "https://user:password@api.example.test/v1",
+        ] {
+            let invalid = RuntimeTransportOverlay {
+                base_url: Some(base_url.to_owned()),
+                ..RuntimeTransportOverlay::default()
+            };
+            assert!(
+                validate_runtime_transport(Some(&invalid)).is_err(),
+                "{base_url}"
+            );
+        }
+        for suffix in [
+            "https://evil.example/path",
+            "//evil.example/path",
+            "/%2e%2e/private",
+            "/../private",
+            "/tenant?query=1",
+            "/tenant//nested",
+            "/tenant\\nested",
+        ] {
+            let invalid = RuntimeTransportOverlay {
+                url_suffix: Some(suffix.to_owned()),
+                ..RuntimeTransportOverlay::default()
+            };
+            assert!(
+                validate_runtime_transport(Some(&invalid)).is_err(),
+                "{suffix}"
+            );
+        }
+        for forbidden_name in [
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "host",
+            "content-length",
+            "connection",
+            "transfer-encoding",
+            "cookie",
+        ] {
+            let invalid = RuntimeTransportOverlay {
+                headers: std::collections::BTreeMap::from([(
+                    forbidden_name.to_owned(),
+                    "cannot-override-auth".to_owned(),
+                )]),
+                ..RuntimeTransportOverlay::default()
+            };
+            assert!(
+                validate_runtime_transport(Some(&invalid)).is_err(),
+                "{forbidden_name}"
+            );
+        }
+        let duplicate_case = RuntimeTransportOverlay {
+            headers: std::collections::BTreeMap::from([
+                ("X-Route".to_owned(), "one".to_owned()),
+                ("x-route".to_owned(), "two".to_owned()),
+            ]),
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&duplicate_case)).is_err());
+    }
+
+    #[test]
+    fn account_transport_endpoint_and_model_cache_key_include_overlay() {
+        let provider = combo_provider(
+            "transport-cache",
+            "Transport cache",
+            "https://default.example.test/v1",
+            ApiFormat::OpenAi,
+            "model",
+            "upstream",
+        );
+        let mut account = CredentialAccount {
+            id: "account-a".to_owned(),
+            runtime_transport: Some(RuntimeTransportOverlay {
+                base_url: Some("https://account.example.test/v1".to_owned()),
+                url_suffix: Some("/account-a".to_owned()),
+                headers: std::collections::BTreeMap::from([(
+                    "x-account-route".to_owned(),
+                    "a".to_owned(),
+                )]),
+            }),
+            ..CredentialAccount::default()
+        };
+        let summary = serde_json::to_value(AccountSummary::from(&account)).unwrap();
+        assert_eq!(summary["runtime_transport_configured"], true);
+        assert!(summary.get("runtime_transport").is_none());
+        assert!(!summary.to_string().contains("account.example.test"));
+        assert!(!summary.to_string().contains("x-account-route"));
+        assert_eq!(
+            account_endpoint(&provider, &account, false).unwrap(),
+            "https://account.example.test/v1/account-a/chat/completions"
+        );
+        assert_eq!(
+            account_embeddings_endpoint(&provider, &account).unwrap(),
+            "https://account.example.test/v1/account-a/embeddings"
+        );
+        let first_key = model_discovery_cache_key(&provider, &account, "token");
+        account
+            .runtime_transport
+            .as_mut()
+            .unwrap()
+            .headers
+            .insert("x-account-route".to_owned(), "b".to_owned());
+        let second_key = model_discovery_cache_key(&provider, &account, "token");
+        assert_ne!(first_key, second_key);
+    }
+
     async fn paginated_models_setup(
         mode: ModelPaginationMode,
     ) -> (
@@ -12238,6 +12631,7 @@ mod tests {
                 priority: 0,
                 admission_requests_per_minute: None,
                 admission_burst: None,
+                runtime_transport: None,
                 api_key: Some("bad-account-secret".into()),
                 oauth: None,
             },
@@ -12248,6 +12642,7 @@ mod tests {
                 priority: 1,
                 admission_requests_per_minute: None,
                 admission_burst: None,
+                runtime_transport: None,
                 api_key: Some("good-account-secret".into()),
                 oauth: None,
             },
@@ -12275,6 +12670,7 @@ mod tests {
             priority: 0,
             admission_requests_per_minute: None,
             admission_burst: None,
+            runtime_transport: None,
             api_key: None,
             oauth: Some(OAuthConfig {
                 access_token: Some("rejected-access-token".to_owned()),
@@ -12944,6 +13340,285 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_transport_overlay_isolated_per_account_and_typed_auth_wins() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let alpha_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alpha_address = alpha_listener.local_addr().unwrap();
+        let alpha_server = tokio::spawn({
+            let calls = calls.clone();
+            async move {
+                axum::serve(
+                    alpha_listener,
+                    Router::new()
+                        .route(
+                            "/v1/alpha/chat/completions",
+                            post(mock_runtime_transport_chat),
+                        )
+                        .with_state(RuntimeTransportMockState {
+                            calls,
+                            endpoint: "alpha".to_owned(),
+                            status: StatusCode::OK,
+                        }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let beta_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let beta_address = beta_listener.local_addr().unwrap();
+        let beta_server = tokio::spawn({
+            let calls = calls.clone();
+            async move {
+                axum::serve(
+                    beta_listener,
+                    Router::new()
+                        .route(
+                            "/v1/beta/chat/completions",
+                            post(mock_runtime_transport_chat),
+                        )
+                        .with_state(RuntimeTransportMockState {
+                            calls,
+                            endpoint: "beta".to_owned(),
+                            status: StatusCode::OK,
+                        }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut provider = combo_provider(
+            "runtime-overlay",
+            "Runtime overlay",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::OpenAi,
+            "runtime-model",
+            "upstream-model",
+        );
+        provider.auth = Some(AuthCapability {
+            modes: vec![AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        });
+        let overlay = |base_url: String, suffix: &str, route: &str| RuntimeTransportOverlay {
+            base_url: Some(base_url),
+            url_suffix: Some(suffix.to_owned()),
+            headers: std::collections::BTreeMap::from([(
+                "x-account-route".to_owned(),
+                route.to_owned(),
+            )]),
+        };
+        provider.accounts = vec![
+            CredentialAccount {
+                id: "alpha".to_owned(),
+                name: "Alpha".to_owned(),
+                priority: 0,
+                api_key: Some("alpha-provider-secret".to_owned()),
+                runtime_transport: Some(overlay(
+                    format!("http://{alpha_address}/v1"),
+                    "/alpha",
+                    "alpha",
+                )),
+                ..CredentialAccount::default()
+            },
+            CredentialAccount {
+                id: "beta".to_owned(),
+                name: "Beta".to_owned(),
+                priority: 1,
+                api_key: Some("beta-provider-secret".to_owned()),
+                runtime_transport: Some(overlay(
+                    format!("http://{beta_address}/v1"),
+                    "/beta",
+                    "beta",
+                )),
+                ..CredentialAccount::default()
+            },
+        ];
+        provider.account_selection = AccountSelection::Priority;
+        let mut config = AppConfig {
+            providers: vec![provider],
+            require_api_key: true,
+            ..AppConfig::default()
+        };
+        for (account_id, client_id, client_secret) in [
+            ("alpha", "client-alpha", "runtime-client-alpha"),
+            ("beta", "client-beta", "runtime-client-beta"),
+        ] {
+            config.client_api_keys.push(ClientApiKey {
+                id: client_id.to_owned(),
+                name: client_id.to_owned(),
+                prefix: format!("drk_{account_id}"),
+                key_hash: hash_client_api_key(client_secret),
+                enabled: true,
+                created_at: now_iso(),
+                allowed_models: Vec::new(),
+                requests_per_minute: None,
+                allowed_accounts: Some(vec![ClientApiAccountRef {
+                    provider_id: "runtime-overlay".to_owned(),
+                    account_id: account_id.to_owned(),
+                }]),
+                allowed_endpoints: Some(vec![ClientApiEndpoint::ChatCompletions]),
+                expires_at: None,
+            });
+        }
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+        for secret in ["runtime-client-alpha", "runtime-client-beta"] {
+            let response = app(state.clone())
+                .oneshot(bearer_json_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    &json!({"model":"runtime-model","messages":[{"role":"user","content":"hello"}]}),
+                    secret,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response_json(response).await["choices"][0]["message"]["content"],
+                "transport ok"
+            );
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                (
+                    "alpha".to_owned(),
+                    Some("Bearer alpha-provider-secret".to_owned()),
+                    Some("alpha".to_owned()),
+                ),
+                (
+                    "beta".to_owned(),
+                    Some("Bearer beta-provider-secret".to_owned()),
+                    Some("beta".to_owned()),
+                ),
+            ]
+        );
+        alpha_server.abort();
+        beta_server.abort();
+    }
+
+    #[tokio::test]
+    async fn runtime_transport_overlay_routes_embeddings_preflight_and_model_discovery() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn({
+            let calls = calls.clone();
+            async move {
+                let mock = RuntimeTransportMockState {
+                    calls,
+                    endpoint: "tenant".to_owned(),
+                    status: StatusCode::OK,
+                };
+                axum::serve(
+                    listener,
+                    Router::new()
+                        .route(
+                            "/v1/tenant/embeddings",
+                            post(mock_runtime_transport_embeddings),
+                        )
+                        .route("/v1/tenant/models", get(mock_runtime_transport_models))
+                        .with_state(mock),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let mut provider = combo_provider(
+            "runtime-single",
+            "Runtime single account",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::OpenAi,
+            "embedding-model",
+            "upstream-embedding",
+        );
+        provider.models[0].capabilities = Some(vec![ModelCapability::Embeddings]);
+        provider.auth = Some(AuthCapability {
+            modes: vec![AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        });
+        provider.accounts = vec![CredentialAccount {
+            id: "tenant-account".to_owned(),
+            name: "Tenant account".to_owned(),
+            api_key: Some("tenant-provider-secret".to_owned()),
+            runtime_transport: Some(RuntimeTransportOverlay {
+                base_url: Some(format!("http://{address}/v1")),
+                url_suffix: Some("/tenant".to_owned()),
+                headers: std::collections::BTreeMap::from([(
+                    "x-account-route".to_owned(),
+                    "tenant".to_owned(),
+                )]),
+            }),
+            ..CredentialAccount::default()
+        }];
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let embeddings = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"embedding-model","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(embeddings.status(), StatusCode::OK);
+
+        let preflight = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/runtime-single/test",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(preflight).await["receipt"]["account_id"],
+            "tenant-account"
+        );
+
+        let discovery = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/runtime-single/models/discover",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(discovery.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(discovery).await["models"],
+            json!(["upstream-embedding"])
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                (
+                    "tenant".to_owned(),
+                    Some("Bearer tenant-provider-secret".to_owned()),
+                    Some("tenant".to_owned()),
+                ),
+                (
+                    "tenant".to_owned(),
+                    Some("Bearer tenant-provider-secret".to_owned()),
+                    Some("tenant".to_owned()),
+                ),
+                (
+                    "tenant".to_owned(),
+                    Some("Bearer tenant-provider-secret".to_owned()),
+                    Some("tenant".to_owned()),
+                ),
+            ]
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
     async fn local_admission_skips_limited_accounts_then_returns_retry_after_for_chat_and_embeddings()
      {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -13543,6 +14218,14 @@ mod tests {
                     listener,
                     Router::new()
                         .route("/v1/chat/completions", post(mock_fusion_account_fallback))
+                        .route(
+                            "/v1/first/chat/completions",
+                            post(mock_fusion_account_fallback),
+                        )
+                        .route(
+                            "/v1/second/chat/completions",
+                            post(mock_fusion_account_fallback),
+                        )
                         .with_state(mock),
                 )
                 .await
@@ -13570,6 +14253,13 @@ mod tests {
                 name: "First account".to_owned(),
                 priority: 0,
                 api_key: Some("first-account-secret".to_owned()),
+                runtime_transport: Some(crate::config::RuntimeTransportOverlay {
+                    url_suffix: Some("/first".to_owned()),
+                    headers: [("x-fusion-account".to_owned(), "first".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    ..crate::config::RuntimeTransportOverlay::default()
+                }),
                 ..crate::config::CredentialAccount::default()
             },
             crate::config::CredentialAccount {
@@ -13577,6 +14267,13 @@ mod tests {
                 name: "Second account".to_owned(),
                 priority: 1,
                 api_key: Some("second-account-secret".to_owned()),
+                runtime_transport: Some(crate::config::RuntimeTransportOverlay {
+                    url_suffix: Some("/second".to_owned()),
+                    headers: [("x-fusion-account".to_owned(), "second".to_owned())]
+                        .into_iter()
+                        .collect(),
+                    ..crate::config::RuntimeTransportOverlay::default()
+                }),
                 ..crate::config::CredentialAccount::default()
             },
         ];
@@ -13634,7 +14331,7 @@ mod tests {
         let calls = mock.calls.lock().unwrap().clone();
         let panel_account_calls = calls
             .iter()
-            .filter(|(model, _)| model == "panel-a")
+            .filter(|(model, _, _)| model == "panel-a")
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(
@@ -13642,26 +14339,33 @@ mod tests {
             [
                 (
                     "panel-a".to_owned(),
-                    "Bearer first-account-secret".to_owned()
+                    "Bearer first-account-secret".to_owned(),
+                    Some("first".to_owned()),
                 ),
                 (
                     "panel-a".to_owned(),
-                    "Bearer second-account-secret".to_owned()
+                    "Bearer second-account-secret".to_owned(),
+                    Some("second".to_owned()),
                 ),
             ]
         );
         let judge_account_calls = calls
             .iter()
-            .filter(|(model, _)| model == "judge")
+            .filter(|(model, _, _)| model == "judge")
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(
             judge_account_calls,
             [
-                ("judge".to_owned(), "Bearer first-account-secret".to_owned()),
                 (
                     "judge".to_owned(),
-                    "Bearer second-account-secret".to_owned()
+                    "Bearer first-account-secret".to_owned(),
+                    Some("first".to_owned()),
+                ),
+                (
+                    "judge".to_owned(),
+                    "Bearer second-account-secret".to_owned(),
+                    Some("second".to_owned()),
                 ),
             ]
         );

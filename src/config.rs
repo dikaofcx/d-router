@@ -1,6 +1,7 @@
 use crate::quota::QuotaStatusView;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -419,6 +420,16 @@ impl OAuthConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RuntimeTransportOverlay {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_suffix: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CredentialAccount {
@@ -430,6 +441,8 @@ pub struct CredentialAccount {
     pub admission_requests_per_minute: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_burst: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_transport: Option<RuntimeTransportOverlay>,
     pub api_key: Option<String>,
     pub oauth: Option<OAuthConfig>,
 }
@@ -443,6 +456,7 @@ impl Default for CredentialAccount {
             priority: 0,
             admission_requests_per_minute: None,
             admission_burst: None,
+            runtime_transport: None,
             api_key: None,
             oauth: None,
         }
@@ -458,6 +472,7 @@ impl CredentialAccount {
             priority: 0,
             admission_requests_per_minute: None,
             admission_burst: None,
+            runtime_transport: None,
             api_key,
             oauth,
         }
@@ -661,6 +676,7 @@ pub struct AccountSummary {
     pub priority: i32,
     pub admission_requests_per_minute: Option<u32>,
     pub admission_burst: Option<u32>,
+    pub runtime_transport_configured: bool,
     pub has_api_key: bool,
     pub oauth_enabled: bool,
     pub oauth_configured: bool,
@@ -678,6 +694,7 @@ impl From<&CredentialAccount> for AccountSummary {
             priority: account.priority,
             admission_requests_per_minute: account.admission_requests_per_minute,
             admission_burst: account.admission_burst,
+            runtime_transport_configured: account.runtime_transport.is_some(),
             has_api_key: account.api_key.as_deref().is_some_and(|v| !v.is_empty()),
             oauth_enabled: account.oauth.as_ref().is_some_and(|oauth| {
                 oauth.access_token.as_deref().is_some_and(|v| !v.is_empty())
@@ -774,6 +791,8 @@ pub struct AccountInput {
     pub api_key: Option<String>,
     #[serde(default)]
     pub oauth: Option<OAuthConfig>,
+    #[serde(default)]
+    pub runtime_transport: Option<RuntimeTransportOverlay>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
