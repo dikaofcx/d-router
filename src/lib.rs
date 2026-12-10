@@ -9,5 +9,6 @@ pub mod native_catalog;
 pub mod native_mcp;
 pub mod native_media;
 pub mod native_optimizer;
+pub mod native_prompt;
 pub mod native_search;
 pub mod native_usage;

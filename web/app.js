@@ -1495,7 +1495,7 @@
     const failed = results.find((result) => result.status === 'rejected');
     if (failed) console.warn('D-router dashboard refresh failed:', failed.reason);
   }
-  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings', 'images']);
+  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings', 'images', 'reasoning_continuity']);
   function parseModelMappings(value) {
     return String(value || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
       const separator = line.indexOf('|');
@@ -1524,7 +1524,7 @@
           throw new Error('Use "-" alone for no declared capabilities, or combine it only with max_output_tokens.');
         }
         if (capabilities.some((name) => !modelCapabilityNames.has(name)) || new Set(capabilities).size !== capabilities.length) {
-          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings, images.');
+          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings, images, reasoning_continuity.');
         }
         if (capabilityNames.length) mapping.capabilities = capabilities;
       }
@@ -1586,7 +1586,20 @@
     if (!isEditing) {
       const expiresValue = String(data.get('expires_at') || '').trim();
       const oauthValues = ['authorization_url','access_token','refresh_token','token_url','client_id','client_secret','redirect_uri','scope'].map((key) => optional(data.get(key)));
-      const oauthUsed = oauthValues.some(Boolean) || expiresValue;
+      const scopePolicyEnabled = form.elements.policy_scopes_enabled.checked;
+      const grantPolicyEnabled = form.elements.policy_grants_enabled.checked;
+      const oauthUsed = oauthValues.some(Boolean) || expiresValue || scopePolicyEnabled || grantPolicyEnabled;
+      const oauthPolicy = {};
+      if (scopePolicyEnabled) {
+        oauthPolicy.allowed_scopes = String(data.get('allowed_scopes') || '')
+          .split(/\r?\n/).map((scope) => scope.trim()).filter(Boolean);
+      }
+      if (grantPolicyEnabled) {
+        oauthPolicy.allowed_grants = [
+          ...(form.elements.policy_authorization_code.checked ? ['authorization_code'] : []),
+          ...(form.elements.policy_refresh_token.checked ? ['refresh_token'] : []),
+        ];
+      }
       payload.api_key = optional(data.get('api_key'));
       payload.oauth = oauthUsed ? {
         authorization_url: optional(data.get('authorization_url')),
@@ -1597,6 +1610,7 @@
         client_secret: optional(data.get('client_secret')),
         redirect_uri: optional(data.get('redirect_uri')),
         scope: optional(data.get('scope')),
+        policy: Object.keys(oauthPolicy).length ? oauthPolicy : null,
         expires_at: expiresValue ? new Date(expiresValue).toISOString() : null,
       } : null;
     }

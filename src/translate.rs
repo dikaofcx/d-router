@@ -1,6 +1,8 @@
 use crate::images;
 use serde_json::{Value, json};
 
+pub const MAX_RESPONSES_REASONING_BYTES: usize = 64 * 1024;
+
 fn as_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -576,6 +578,8 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
     }
 
     let mut messages = Vec::new();
+    let mut pending_reasoning = String::new();
+    let mut pending_encrypted_content: Option<String> = None;
     if let Some(instructions) = object.get("instructions") {
         let instructions = instructions
             .as_str()
@@ -611,7 +615,18 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
                             .get("content")
                             .ok_or_else(|| "Message input items require content".to_owned())?;
                         let content = responses_text_content(content)?;
-                        messages.push(json!({"role":role,"content":content}));
+                        let mut message = json!({"role":role,"content":content});
+                        if role == "assistant" {
+                            attach_pending_reasoning(
+                                &mut message,
+                                &mut pending_reasoning,
+                                &mut pending_encrypted_content,
+                            );
+                        } else {
+                            pending_reasoning.clear();
+                            pending_encrypted_content = None;
+                        }
+                        messages.push(message);
                     }
                     "function_call" => {
                         let call_id = item
@@ -629,7 +644,7 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
                             .map(responses_json_string)
                             .transpose()?
                             .unwrap_or_else(|| "{}".to_owned());
-                        messages.push(json!({
+                        let mut message = json!({
                             "role":"assistant",
                             "content":Value::Null,
                             "tool_calls":[{
@@ -637,7 +652,13 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
                                 "type":"function",
                                 "function":{"name":name,"arguments":arguments}
                             }]
-                        }));
+                        });
+                        attach_pending_reasoning(
+                            &mut message,
+                            &mut pending_reasoning,
+                            &mut pending_encrypted_content,
+                        );
+                        messages.push(message);
                     }
                     "function_call_output" => {
                         let call_id = item
@@ -655,6 +676,50 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
                             "tool_call_id":call_id,
                             "content":responses_json_string(output)?
                         }));
+                    }
+                    "reasoning" => {
+                        let text = responses_reasoning_text(item)?;
+                        let encrypted = match item.get("encrypted_content") {
+                            Some(Value::String(value)) if !value.is_empty() => {
+                                if value.len() > MAX_RESPONSES_REASONING_BYTES {
+                                    return Err(
+                                        "Reasoning encrypted_content exceeds the 64 KiB limit"
+                                            .to_owned(),
+                                    );
+                                }
+                                Some(value.clone())
+                            }
+                            Some(Value::String(_)) | None => None,
+                            Some(_) => {
+                                return Err(
+                                    "reasoning encrypted_content must be a string".to_owned()
+                                );
+                            }
+                        };
+                        if text.is_empty() && encrypted.is_none() {
+                            return Err(
+                                "reasoning items require summary text or encrypted_content"
+                                    .to_owned(),
+                            );
+                        }
+                        if !text.is_empty() {
+                            let separator_bytes = usize::from(!pending_reasoning.is_empty());
+                            if pending_reasoning
+                                .len()
+                                .saturating_add(text.len())
+                                .saturating_add(separator_bytes)
+                                > MAX_RESPONSES_REASONING_BYTES
+                            {
+                                return Err("Reasoning summary exceeds the 64 KiB limit".to_owned());
+                            }
+                            if separator_bytes > 0 {
+                                pending_reasoning.push('\n');
+                            }
+                            pending_reasoning.push_str(&text);
+                        }
+                        if encrypted.is_some() {
+                            pending_encrypted_content = encrypted;
+                        }
                     }
                     other => {
                         return Err(format!("Input item type '{other}' is not supported"));
@@ -786,6 +851,53 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
     Ok(output)
 }
 
+fn attach_pending_reasoning(
+    message: &mut Value,
+    pending_reasoning: &mut String,
+    pending_encrypted_content: &mut Option<String>,
+) {
+    if !pending_reasoning.is_empty() {
+        message["reasoning_content"] = json!(std::mem::take(pending_reasoning));
+    }
+    if let Some(encrypted_content) = pending_encrypted_content.take() {
+        message["encrypted_content"] = json!(encrypted_content);
+    }
+}
+
+fn responses_reasoning_text(item: &Value) -> Result<String, String> {
+    for field in ["summary", "content"] {
+        let Some(parts) = item.get(field) else {
+            continue;
+        };
+        let parts = parts
+            .as_array()
+            .ok_or_else(|| format!("reasoning {field} must be an array"))?;
+        let mut text = String::new();
+        for part in parts {
+            let Some(part_text) = part.get("text") else {
+                continue;
+            };
+            let part_text = part_text
+                .as_str()
+                .ok_or_else(|| format!("reasoning {field} text must be a string"))?;
+            if part_text.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(part_text);
+            if text.len() > MAX_RESPONSES_REASONING_BYTES {
+                return Err("Reasoning summary exceeds the 64 KiB limit".to_owned());
+            }
+        }
+        if !text.is_empty() {
+            return Ok(text);
+        }
+    }
+    Ok(String::new())
+}
+
 fn responses_text_content(value: &Value) -> Result<Value, String> {
     match value {
         Value::String(_) => Ok(value.clone()),
@@ -869,6 +981,39 @@ pub fn chat_completion_to_responses(input: &Value, public_model: &str) -> Result
         .and_then(Value::as_object)
         .ok_or_else(|| "Provider returned a malformed Chat Completions choice".to_owned())?;
     let mut output = Vec::new();
+    let reasoning = match message.get("reasoning_content") {
+        Some(Value::String(text)) => {
+            if text.len() > MAX_RESPONSES_REASONING_BYTES {
+                return Err("Provider reasoning summary exceeds the 64 KiB limit".to_owned());
+            }
+            text.as_str()
+        }
+        Some(Value::Null) | None => "",
+        Some(_) => return Err("Provider returned malformed reasoning_content".to_owned()),
+    };
+    let encrypted_content = match message.get("encrypted_content") {
+        Some(Value::String(content)) => {
+            if content.len() > MAX_RESPONSES_REASONING_BYTES {
+                return Err("Provider encrypted_content exceeds the 64 KiB limit".to_owned());
+            }
+            Some(content.as_str())
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => return Err("Provider returned malformed encrypted_content".to_owned()),
+    };
+    if !reasoning.is_empty() || encrypted_content.is_some_and(|content| !content.is_empty()) {
+        let mut item = json!({
+            "id":format!("rs_{}", response_id_suffix(input)),
+            "type":"reasoning",
+            "summary":if reasoning.is_empty() { json!([]) } else {
+                json!([{"type":"summary_text","text":reasoning}])
+            }
+        });
+        if let Some(encrypted_content) = encrypted_content.filter(|content| !content.is_empty()) {
+            item["encrypted_content"] = json!(encrypted_content);
+        }
+        output.push(item);
+    }
     let content = match message.get("content") {
         Some(Value::String(text)) => Some(text.clone()),
         Some(Value::Null) | None => None,
@@ -1284,6 +1429,71 @@ mod tests {
         ] {
             assert!(responses_request_to_chat(&body).is_err(), "accepted {body}");
         }
+    }
+
+    #[test]
+    fn responses_reasoning_items_preserve_bounded_summary_and_opaque_state() {
+        let converted = responses_request_to_chat(&json!({
+            "model":"reasoner",
+            "input":[
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"Plan A"},{"type":"summary_text","text":"Plan B"}],"encrypted_content":"opaque-token"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Prior answer"}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            converted["messages"][0]["reasoning_content"],
+            "Plan A\nPlan B"
+        );
+        assert_eq!(
+            converted["messages"][0]["encrypted_content"],
+            "opaque-token"
+        );
+        assert_eq!(converted["messages"][0]["content"], "Prior answer");
+
+        let too_large = "x".repeat(MAX_RESPONSES_REASONING_BYTES + 1);
+        assert!(
+            responses_request_to_chat(&json!({
+                "model":"m",
+                "input":[{"type":"reasoning","summary":[{"text":too_large}]}]
+            }))
+            .is_err()
+        );
+        assert!(
+            responses_request_to_chat(&json!({
+                "model":"m",
+                "input":[{"type":"reasoning","encrypted_content":42}]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn chat_responses_map_reasoning_item_and_opaque_continuity() {
+        let converted = chat_completion_to_responses(
+            &json!({"id":"chatcmpl-r","choices":[{"message":{
+                "reasoning_content":"brief rationale",
+                "encrypted_content":"opaque-token",
+                "content":"answer"
+            },"finish_reason":"stop"}]}),
+            "reasoner",
+        )
+        .unwrap();
+        assert_eq!(converted["output"][0]["type"], "reasoning");
+        assert_eq!(
+            converted["output"][0]["summary"][0]["text"],
+            "brief rationale"
+        );
+        assert_eq!(converted["output"][0]["encrypted_content"], "opaque-token");
+        assert_eq!(converted["output"][1]["type"], "message");
+        assert_eq!(converted["output"][1]["content"][0]["text"], "answer");
+
+        let too_large = "x".repeat(MAX_RESPONSES_REASONING_BYTES + 1);
+        assert!(chat_completion_to_responses(
+            &json!({"choices":[{"message":{"reasoning_content":too_large,"content":"answer"}}]}),
+            "m"
+        )
+        .is_err());
     }
 
     #[test]

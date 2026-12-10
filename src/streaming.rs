@@ -1,3 +1,4 @@
+use crate::translate::MAX_RESPONSES_REASONING_BYTES;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
@@ -854,6 +855,10 @@ struct OpenAiToResponses {
     completed: bool,
     sequence_number: u64,
     next_output_index: usize,
+    reasoning_output_index: Option<usize>,
+    reasoning_part_started: bool,
+    reasoning: String,
+    encrypted_content: Option<String>,
     text_output_index: Option<usize>,
     text: String,
     tool_calls: BTreeMap<u64, ResponseFunctionCall>,
@@ -871,6 +876,10 @@ impl OpenAiToResponses {
             completed: false,
             sequence_number: 0,
             next_output_index: 0,
+            reasoning_output_index: None,
+            reasoning_part_started: false,
+            reasoning: String::new(),
+            encrypted_content: None,
             text_output_index: None,
             text: String::new(),
             tool_calls: BTreeMap::new(),
@@ -972,6 +981,62 @@ impl OpenAiToResponses {
         );
     }
 
+    fn reasoning_id(&self) -> String {
+        format!("rs_{}", self.id_suffix())
+    }
+
+    fn start_reasoning(&mut self, include_summary_part: bool, output: &mut Vec<String>) {
+        if self.reasoning_output_index.is_none() {
+            let index = self.next_output_index;
+            self.next_output_index = self.next_output_index.saturating_add(1);
+            self.reasoning_output_index = Some(index);
+            self.emit(
+                "response.output_item.added",
+                json!({
+                    "type":"response.output_item.added",
+                    "output_index":index,
+                    "item":{"id":self.reasoning_id(),"type":"reasoning","summary":[]}
+                }),
+                output,
+            );
+        }
+        if include_summary_part && !self.reasoning_part_started {
+            self.reasoning_part_started = true;
+            let index = self.reasoning_output_index.unwrap_or_default();
+            self.emit(
+                "response.reasoning_summary_part.added",
+                json!({
+                    "type":"response.reasoning_summary_part.added",
+                    "item_id":self.reasoning_id(),
+                    "output_index":index,
+                    "summary_index":0,
+                    "part":{"type":"summary_text","text":""}
+                }),
+                output,
+            );
+        }
+    }
+
+    fn reasoning_item(&self) -> Option<Value> {
+        if self.reasoning.is_empty() && self.encrypted_content.is_none() {
+            return None;
+        }
+        let summary = if self.reasoning.is_empty() {
+            json!([])
+        } else {
+            json!([{"type":"summary_text","text":self.reasoning}])
+        };
+        let mut item = json!({
+            "id":self.reasoning_id(),
+            "type":"reasoning",
+            "summary":summary
+        });
+        if let Some(encrypted_content) = &self.encrypted_content {
+            item["encrypted_content"] = json!(encrypted_content);
+        }
+        Some(item)
+    }
+
     fn start_tool_call(&mut self, index: u64, output: &mut Vec<String>) -> Result<(), String> {
         let Some(call) = self.tool_calls.get_mut(&index) else {
             return Err("Provider returned an invalid function call".to_owned());
@@ -1052,6 +1117,42 @@ impl OpenAiToResponses {
         self.ensure_started(&value, &mut output);
         let choice = &choices[0];
         let delta = choice.get("delta").unwrap_or(&Value::Null);
+        match delta.get("reasoning_content") {
+            Some(Value::String(text)) if !text.is_empty() => {
+                if self.reasoning.len().saturating_add(text.len()) > MAX_RESPONSES_REASONING_BYTES {
+                    return self.fail("Provider reasoning summary exceeds the 64 KiB limit");
+                }
+                self.start_reasoning(true, &mut output);
+                self.reasoning.push_str(text);
+                let output_index = self.reasoning_output_index.unwrap_or_default();
+                self.emit(
+                    "response.reasoning_summary_text.delta",
+                    json!({
+                        "type":"response.reasoning_summary_text.delta",
+                        "item_id":self.reasoning_id(),
+                        "output_index":output_index,
+                        "summary_index":0,
+                        "delta":text
+                    }),
+                    &mut output,
+                );
+            }
+            Some(Value::Null) | None | Some(Value::String(_)) => {}
+            Some(_) => return self.fail("Provider returned malformed reasoning_content"),
+        }
+        match delta.get("encrypted_content") {
+            Some(Value::String(content)) => {
+                if content.len() > MAX_RESPONSES_REASONING_BYTES {
+                    return self.fail("Provider encrypted_content exceeds the 64 KiB limit");
+                }
+                if !content.is_empty() {
+                    self.start_reasoning(false, &mut output);
+                    self.encrypted_content = Some(content.clone());
+                }
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => return self.fail("Provider returned malformed encrypted_content"),
+        }
         match delta.get("content") {
             Some(Value::String(text)) if !text.is_empty() => {
                 self.start_text(&mut output);
@@ -1155,6 +1256,40 @@ impl OpenAiToResponses {
     }
 
     fn finish_items(&mut self, output: &mut Vec<String>) -> Result<(), String> {
+        if let Some(index) = self.reasoning_output_index {
+            let item_id = self.reasoning_id();
+            if self.reasoning_part_started {
+                self.emit(
+                    "response.reasoning_summary_text.done",
+                    json!({
+                        "type":"response.reasoning_summary_text.done",
+                        "item_id":item_id,
+                        "output_index":index,
+                        "summary_index":0,
+                        "text":self.reasoning
+                    }),
+                    output,
+                );
+                self.emit(
+                    "response.reasoning_summary_part.done",
+                    json!({
+                        "type":"response.reasoning_summary_part.done",
+                        "item_id":item_id,
+                        "output_index":index,
+                        "summary_index":0,
+                        "part":{"type":"summary_text","text":self.reasoning}
+                    }),
+                    output,
+                );
+            }
+            if let Some(item) = self.reasoning_item() {
+                self.emit(
+                    "response.output_item.done",
+                    json!({"type":"response.output_item.done","output_index":index,"item":item}),
+                    output,
+                );
+            }
+        }
         if let Some(index) = self.text_output_index {
             let item_id = self.message_id();
             self.emit(
@@ -1234,6 +1369,11 @@ impl OpenAiToResponses {
             _ => ("completed", Value::Null),
         };
         let mut output = Vec::new();
+        if let Some(index) = self.reasoning_output_index
+            && let Some(item) = self.reasoning_item()
+        {
+            output.push((index, item));
+        }
         if let Some(index) = self.text_output_index {
             output.push((
                 index,
@@ -1280,7 +1420,10 @@ impl OpenAiToResponses {
         }
         let mut output = Vec::new();
         self.ensure_started(&Value::Null, &mut output);
-        if self.text_output_index.is_none() && self.tool_calls.is_empty() {
+        if self.reasoning_output_index.is_none()
+            && self.text_output_index.is_none()
+            && self.tool_calls.is_empty()
+        {
             self.start_text(&mut output);
         }
         if let Err(message) = self.finish_items(&mut output) {
@@ -1625,6 +1768,68 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(sequence_numbers.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(!output.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn responses_stream_emits_reasoning_summary_and_opaque_encrypted_state() {
+        let mut translator = SseTranslator::new(StreamMode::OpenAiToResponses {
+            model: "public-model".to_owned(),
+        });
+        let chunks = [
+            json!({"id":"chatcmpl-r","choices":[{"delta":{"reasoning_content":"Plan ","encrypted_content":"opaque-state"},"finish_reason":null}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"done","content":"answer"},"finish_reason":"stop"}]}),
+        ];
+        let input = chunks
+            .iter()
+            .map(|value| format!("data: {value}\n\n"))
+            .collect::<String>();
+        let output = drain(&mut translator, &[input.as_bytes()]);
+        let events = events(&output);
+        assert!(
+            events
+                .iter()
+                .any(|(event, _)| event == "response.reasoning_summary_text.delta")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(event, _)| event == "response.reasoning_summary_text.done")
+        );
+        let completed = events.last().unwrap();
+        assert_eq!(completed.0, "response.completed");
+        assert_eq!(completed.1["response"]["output"][0]["type"], "reasoning");
+        assert_eq!(
+            completed.1["response"]["output"][0]["summary"][0]["text"],
+            "Plan done"
+        );
+        assert_eq!(
+            completed.1["response"]["output"][0]["encrypted_content"],
+            "opaque-state"
+        );
+        assert_eq!(
+            completed.1["response"]["output"][1]["content"][0]["text"],
+            "answer"
+        );
+    }
+
+    #[test]
+    fn responses_stream_rejects_oversized_reasoning_without_completion() {
+        let mut translator = SseTranslator::new(StreamMode::OpenAiToResponses {
+            model: "public-model".to_owned(),
+        });
+        let oversized = "x".repeat(MAX_RESPONSES_REASONING_BYTES + 1);
+        let input = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"reasoning_content":oversized},"finish_reason":null}]})
+        );
+        let output = drain(&mut translator, &[input.as_bytes()]);
+        let events = events(&output);
+        assert_eq!(events.last().unwrap().0, "error");
+        assert!(
+            events
+                .iter()
+                .all(|(event, _)| event != "response.completed")
+        );
     }
 
     #[test]

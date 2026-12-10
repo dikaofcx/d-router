@@ -764,6 +764,9 @@ tbody tr:hover:not(.trace-detail-row) { background: #111b23; }
 .advanced { margin-top: 17px; padding-top: 13px; border-top: 1px solid var(--line); }
 .advanced summary { color: #c3d2de; cursor: pointer; font-size: 12px; list-style-position: inside; }
 .advanced-grid { margin-top: 14px; }
+.auth-descriptor { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: #0b141b; }
+.auth-descriptor legend { padding: 0 5px; color: var(--text); font-size: 12px; font-weight: 640; }
+.auth-descriptor .helper-note { margin: 0; }
 .helper-note { color: var(--muted); font-size: 12px; line-height: 1.55; }
 .form-error { min-height: 20px; margin-top: 11px; color: #ffadb3; font-size: 12px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 9px; padding-top: 5px; }

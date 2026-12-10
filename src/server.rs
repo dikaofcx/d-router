@@ -3,30 +3,31 @@ use crate::{
         AccountInput, AccountSelection, AccountSelectionInput, AccountSummary, ApiFormat,
         AppConfig, AuthCapability, AuthMode, BudgetInput, ClientApiAccountRef, ClientApiEndpoint,
         ClientApiKey, ComboInput, ComboStrategy, ComboTarget, CredentialAccount, ModelCapability,
-        ModelCombo, ModelMapping, OAuthConfig, OAuthRefreshStatus, Provider, ProviderBudgetInput,
-        ProviderInput, ProviderSummary, SettingsInput, Tier, TokenRequestEncoding,
+        ModelCombo, ModelMapping, OAuthConfig, OAuthGrantType, OAuthRefreshStatus, Provider,
+        ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput, Tier,
+        TokenRequestEncoding,
     },
-    images, json_schema, network,
+    images, json_schema, native_prompt, network,
     oauth::{
         CALLBACK_PATH, FLOW_TTL, PendingOAuth, RefreshDisposition, RefreshFailureClassification,
         build_authorization_url, classify_refresh_failure, parse_callback_query, pkce_challenge,
-        validate_callback_host, validate_endpoint, validate_redirect_uri,
+        validate_callback_request, validate_endpoint, validate_redirect_uri,
     },
     quota::retry_after_delay,
     store::{ApiRequestAccess, AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
     streaming::{StreamMode, relay, relay_legacy, relay_responses, track_usage},
     tool_compaction::compact_tool_results,
     translate::{
-        anthropic_to_openai, anthropic_to_openai_response, chat_completion_to_legacy,
-        chat_completion_to_responses, legacy_completion_to_chat, openai_to_anthropic_request,
-        openai_to_anthropic_response, responses_request_to_chat,
+        MAX_RESPONSES_REASONING_BYTES, anthropic_to_openai, anthropic_to_openai_response,
+        chat_completion_to_legacy, chat_completion_to_responses, legacy_completion_to_chat,
+        openai_to_anthropic_request, openai_to_anthropic_response, responses_request_to_chat,
     },
     webhook::{self, AlertBatchInput, WebhookError, WebhookTargetInput},
 };
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, RawQuery, State},
+    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -38,6 +39,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    net::SocketAddr,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -182,6 +184,10 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(anthropic_messages))
+        .route(
+            "/api/native/prompt-styles",
+            get(native_prompt_style_catalog),
+        )
         .route("/api/native/catalog", get(native_catalog_list))
         .route("/api/native/catalog/check", post(native_catalog_check))
         .route("/api/native/media/inspect", post(native_media_inspect))
@@ -1915,6 +1921,24 @@ fn validate_oauth_config(config: Option<&OAuthConfig>) -> Result<(), String> {
     let Some(config) = config else {
         return Ok(());
     };
+    config.validate_policy()?;
+    if config.policy.is_some()
+        && ![
+            config.authorization_url.as_deref(),
+            config.access_token.as_deref(),
+            config.refresh_token.as_deref(),
+            config.token_url.as_deref(),
+            config.client_id.as_deref(),
+            config.client_secret.as_deref(),
+            config.redirect_uri.as_deref(),
+            config.scope.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+    {
+        return Err("OAuth policy requires OAuth endpoint or credential configuration".to_owned());
+    }
     if let Some(token_url) = config
         .token_url
         .as_deref()
@@ -2982,6 +3006,16 @@ async fn native_catalog_list(State(state): State<AppState>, headers: HeaderMap) 
     Json(json!({"source":"configured D-router providers","models":models,"model_count":models.len()})).into_response()
 }
 
+async fn native_prompt_style_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    Json(native_prompt::catalog()).into_response()
+}
+
 #[derive(Debug, Deserialize)]
 struct NativeCatalogCheckInput {
     provider_id: Option<String>,
@@ -3379,6 +3413,10 @@ async fn chat_completions(
     if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::ChatCompletions) {
         return response;
     }
+    let prompt_style = match resolve_prompt_style(&mut body, &headers) {
+        Ok(style) => style,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     if let Err(message) = images::validate_openai_request(&body) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -3402,13 +3440,16 @@ async fn chat_completions(
     if let Err(message) = images::normalize_openai_request(&mut body).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
+    if let Err(message) = native_prompt::apply_prompt_style(&mut body, prompt_style) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     execute_chat(state, body, false, None, access).await
 }
 
 async fn completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<Value>,
+    Json(mut input): Json<Value>,
 ) -> Response {
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
@@ -3417,10 +3458,17 @@ async fn completions(
     if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::LegacyCompletions) {
         return response;
     }
+    let prompt_style = match resolve_prompt_style(&mut input, &headers) {
+        Ok(style) => style,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     let mut body = match legacy_completion_to_chat(&input) {
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    if let Err(message) = native_prompt::apply_prompt_style(&mut body, prompt_style) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -3534,7 +3582,7 @@ async fn legacy_completion_response(response: Response) -> Response {
 async fn responses(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(input): Json<Value>,
+    Json(mut input): Json<Value>,
 ) -> Response {
     let access = state.api_request_access(bearer_token(&headers)).await;
     if access == ApiRequestAccess::Unauthorized {
@@ -3543,10 +3591,17 @@ async fn responses(
     if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::Responses) {
         return response;
     }
+    let prompt_style = match resolve_prompt_style(&mut input, &headers) {
+        Ok(style) => style,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     let mut body = match responses_request_to_chat(&input) {
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    if let Err(message) = native_prompt::apply_prompt_style(&mut body, prompt_style) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     if let Err(message) = images::validate_openai_request(&body) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -3758,6 +3813,10 @@ async fn anthropic_messages(
     if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::AnthropicMessages) {
         return response;
     }
+    let prompt_style = match resolve_prompt_style(&mut input, &headers) {
+        Ok(style) => style,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     let mut body = match anthropic_to_openai(&input) {
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
@@ -3793,6 +3852,9 @@ async fn anthropic_messages(
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
     };
+    if let Err(message) = native_prompt::apply_prompt_style(&mut body, prompt_style) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     if let Err(message) = images::validate_openai_request(&body) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
@@ -4383,6 +4445,46 @@ async fn normalize_request(
     Ok(())
 }
 
+fn resolve_prompt_style(
+    body: &mut Value,
+    headers: &HeaderMap,
+) -> Result<native_prompt::PromptStyle, String> {
+    let header = headers
+        .get("x-d-router-prompt-style")
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| "x-d-router-prompt-style must be valid UTF-8".to_owned())
+        })
+        .transpose()?;
+    native_prompt::resolve_request_style(body, header)
+}
+
+fn validate_reasoning_continuity_request(body: &Value) -> Result<bool, String> {
+    let mut required = false;
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    for message in messages
+        .iter()
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+    {
+        for field in ["reasoning_content", "encrypted_content"] {
+            match message.get(field) {
+                Some(Value::String(value)) => {
+                    if value.len() > MAX_RESPONSES_REASONING_BYTES {
+                        return Err(format!("{field} exceeds the 64 KiB limit"));
+                    }
+                    required |= !value.is_empty();
+                }
+                Some(Value::Null) | None => {}
+                Some(_) => return Err(format!("{field} must be a string")),
+            }
+        }
+    }
+    Ok(required)
+}
+
 fn chat_request_capabilities(body: &Value) -> Vec<ModelCapability> {
     let mut capabilities = Vec::new();
     if body.get("stream").and_then(Value::as_bool) == Some(true) {
@@ -4419,6 +4521,25 @@ fn chat_request_capabilities(body: &Value) -> Vec<ModelCapability> {
         Some("json_object" | "json_schema")
     ) {
         capabilities.push(ModelCapability::StructuredOutput);
+    }
+    if body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("role").and_then(Value::as_str) == Some("assistant")
+                    && ["reasoning_content", "encrypted_content"]
+                        .iter()
+                        .any(|field| {
+                            message
+                                .get(*field)
+                                .and_then(Value::as_str)
+                                .is_some_and(|value| !value.is_empty())
+                        })
+            })
+        })
+    {
+        capabilities.push(ModelCapability::ReasoningContinuity);
     }
     capabilities
 }
@@ -5039,6 +5160,10 @@ async fn execute_chat_inner(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let needs_reasoning_continuity = match validate_reasoning_continuity_request(&body) {
+        Ok(required) => required,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
     let request_id = Uuid::new_v4().to_string();
     let cfg = state.config_snapshot().await;
     let fusion_combo = cfg
@@ -5087,8 +5212,23 @@ async fn execute_chat_inner(
     let budget_limited = route.budget_limited;
     let budget_unknown = route.budget_unknown;
     let mut candidates = Vec::new();
+    let mut reasoning_format_excluded = 0usize;
+    let mut reasoning_capability_excluded = 0usize;
     let mut retry_after_seconds = route.retry_after_seconds;
     for (provider, mapping) in route.candidates {
+        if needs_reasoning_continuity {
+            let declared = mapping.capabilities.as_ref().is_some_and(|capabilities| {
+                capabilities.contains(&ModelCapability::ReasoningContinuity)
+            });
+            if !declared {
+                reasoning_capability_excluded = reasoning_capability_excluded.saturating_add(1);
+                continue;
+            }
+            if provider.format != ApiFormat::OpenAi {
+                reasoning_format_excluded = reasoning_format_excluded.saturating_add(1);
+                continue;
+            }
+        }
         let (accounts, account_retry) = state
             .account_candidates_for_model_and_access(&provider, &mapping.alias, &access)
             .await;
@@ -5127,6 +5267,15 @@ async fn execute_chat_inner(
         }
         if let Some(seconds) = retry_after_seconds {
             return cooldown_error(seconds);
+        }
+        if needs_reasoning_continuity
+            && (reasoning_capability_excluded > 0 || reasoning_format_excluded > 0)
+        {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Reasoning continuity requires an OpenAI-compatible provider whose model mapping declares reasoning_continuity",
+                "unsupported_model_capability",
+            );
         }
         if capability_excluded > 0 {
             return error(
@@ -6127,6 +6276,9 @@ async fn latest_credential_account(
 }
 
 async fn refresh_oauth(oauth: OAuthConfig) -> Result<OAuthConfig, OAuthRefreshError> {
+    oauth
+        .validate_grant(OAuthGrantType::RefreshToken)
+        .map_err(OAuthRefreshError::other)?;
     let token_url = oauth
         .token_url
         .as_deref()
@@ -6200,6 +6352,7 @@ async fn refresh_oauth(oauth: OAuthConfig) -> Result<OAuthConfig, OAuthRefreshEr
     }
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| OAuthRefreshError::other("OAuth token refresh returned invalid JSON"))?;
+    validate_oauth_response_scope(&oauth, &body).map_err(OAuthRefreshError::other)?;
     let access = body
         .get("access_token")
         .and_then(Value::as_str)
@@ -7339,6 +7492,8 @@ async fn oauth_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
+    OriginalUri(request_uri): OriginalUri,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     let params = match parse_callback_query(raw_query.as_deref()) {
         Ok(params) => params,
@@ -7353,11 +7508,14 @@ async fn oauth_callback(
             flows.remove(&params.state);
             return oauth_callback_error(StatusCode::BAD_REQUEST);
         }
-        if !validate_callback_host(
+        let peer_address = peer.map(|Extension(ConnectInfo(address))| address);
+        if !validate_callback_request(
             headers
                 .get(header::HOST)
                 .and_then(|value| value.to_str().ok()),
+            &request_uri,
             flow.config.redirect_uri.as_deref().unwrap_or_default(),
+            peer_address,
         ) {
             return oauth_callback_error(StatusCode::BAD_REQUEST);
         }
@@ -7388,6 +7546,13 @@ async fn oauth_callback(
         return oauth_callback_error(StatusCode::BAD_REQUEST);
     };
     if !same_oauth_setup(current_oauth, &pending_flow.config) {
+        return oauth_callback_error(StatusCode::BAD_REQUEST);
+    }
+    if pending_flow
+        .config
+        .validate_grant(OAuthGrantType::AuthorizationCode)
+        .is_err()
+    {
         return oauth_callback_error(StatusCode::BAD_REQUEST);
     }
     let token_url = match pending_flow.config.token_url.as_deref() {
@@ -7437,6 +7602,9 @@ async fn oauth_callback(
         Ok(body) => body,
         Err(_) => return oauth_callback_error(StatusCode::BAD_GATEWAY),
     };
+    if validate_oauth_response_scope(&pending_flow.config, &body).is_err() {
+        return oauth_callback_error(StatusCode::BAD_GATEWAY);
+    }
     let Some(access_token) = body
         .get("access_token")
         .and_then(Value::as_str)
@@ -7487,7 +7655,24 @@ fn same_oauth_setup(current: &OAuthConfig, pending: &OAuthConfig) -> bool {
         && current.client_secret == pending.client_secret
         && current.redirect_uri == pending.redirect_uri
         && current.scope == pending.scope
+        && current.policy == pending.policy
         && current.token_request_encoding == pending.token_request_encoding
+}
+
+fn validate_oauth_response_scope(config: &OAuthConfig, body: &Value) -> Result<(), String> {
+    let Some(policy) = config
+        .policy
+        .as_ref()
+        .filter(|policy| policy.allowed_scopes.is_some())
+    else {
+        return Ok(());
+    };
+    let response_scope = match body.get("scope") {
+        Some(Value::String(scope)) => Some(scope.as_str()),
+        Some(_) => return Err("OAuth token response scope is malformed".to_owned()),
+        None => None,
+    };
+    policy.validate_response_scope(config.scope.as_deref(), response_scope)
 }
 
 fn oauth_callback_success() -> Response {
@@ -7886,6 +8071,28 @@ mod tests {
             chat_request_capabilities(&json!({"functions":[{"name":"lookup"}]})),
             vec![ModelCapability::Tools]
         );
+        let reasoning_request = json!({"messages":[{"role":"assistant","reasoning_content":"prior","encrypted_content":"opaque"}]});
+        assert_eq!(
+            chat_request_capabilities(&reasoning_request),
+            vec![ModelCapability::ReasoningContinuity]
+        );
+        assert_eq!(
+            validate_reasoning_continuity_request(&reasoning_request),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_reasoning_continuity_request(
+                &json!({"messages":[{"role":"user","reasoning_content":"ignored"}]})
+            ),
+            Ok(false)
+        );
+        let oversized = "x".repeat(MAX_RESPONSES_REASONING_BYTES + 1);
+        assert!(
+            validate_reasoning_continuity_request(&json!({
+                "messages":[{"role":"assistant","encrypted_content":oversized}]
+            }))
+            .is_err()
+        );
         assert!(
             chat_request_capabilities(&json!({
                 "stream":false,
@@ -8086,6 +8293,32 @@ mod tests {
             "expires_in":3600,
             "token_type":"Bearer"
         }))
+    }
+
+    #[derive(Clone)]
+    struct OAuthPolicyTokenMockState {
+        response_scope: Arc<Mutex<String>>,
+        grants: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn mock_oauth_policy_token(
+        State(mock): State<OAuthPolicyTokenMockState>,
+        Form(fields): Form<HashMap<String, String>>,
+    ) -> Response {
+        mock.grants.lock().unwrap().push(
+            fields
+                .get("grant_type")
+                .cloned()
+                .unwrap_or_else(|| "missing".to_owned()),
+        );
+        let scope = mock.response_scope.lock().unwrap().clone();
+        Json(json!({
+            "access_token":"policy-access-token",
+            "refresh_token":"policy-refresh-token",
+            "expires_in":3600,
+            "scope":scope
+        }))
+        .into_response()
     }
 
     #[derive(Clone, Debug)]
@@ -8536,6 +8769,71 @@ mod tests {
             "content":[{"type":"text","text":"anthropic response ok"}],
             "stop_reason":"end_turn",
             "usage":{"input_tokens":8,"output_tokens":2}
+        }))
+        .into_response()
+    }
+
+    async fn mock_prompt_chat(
+        State(requests): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        requests.lock().unwrap().push(body.clone());
+        Json(json!({
+            "id":"chatcmpl-prompt-style",
+            "object":"chat.completion",
+            "created":42,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response()
+    }
+
+    type ReasoningOpenAiRequests = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
+    #[derive(Clone)]
+    struct ReasoningRouteMock {
+        openai: ReasoningOpenAiRequests,
+        anthropic: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_reasoning_openai(
+        State(mock): State<ReasoningRouteMock>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let authorization = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        mock.openai
+            .lock()
+            .unwrap()
+            .push((authorization, body.clone()));
+        Json(json!({
+            "id":"chatcmpl-reasoning-route",
+            "object":"chat.completion",
+            "created":42,
+            "model":body["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response()
+    }
+
+    async fn mock_reasoning_anthropic(
+        State(mock): State<ReasoningRouteMock>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        mock.anthropic.lock().unwrap().push(body.clone());
+        Json(json!({
+            "id":"msg-reasoning-route",
+            "type":"message",
+            "role":"assistant",
+            "model":body["model"],
+            "content":[{"type":"text","text":"ok"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":1,"output_tokens":1}
         }))
         .into_response()
     }
@@ -13918,6 +14216,254 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompt_styles_integrate_across_client_formats_and_default_is_unchanged() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured_requests = requests.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_prompt_chat))
+                    .route("/v1/messages", post(mock_responses_anthropic))
+                    .with_state(captured_requests),
+            )
+            .await
+            .unwrap();
+        });
+        let state = AppState::test_with_config(
+            combo_config(&format!("http://{upstream_address}/v1"), Vec::new()),
+            std::path::PathBuf::new(),
+        );
+
+        let default_response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","messages":[{"role":"user","content":"default request"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(default_response.status(), StatusCode::OK);
+
+        let mut header_request = json_request(
+            "POST",
+            "/v1/chat/completions",
+            &json!({"model":"primary","d_router_prompt_style":"caveman","messages":[{"role":"user","content":"header wins"}]}),
+        );
+        header_request.headers_mut().insert(
+            "x-d-router-prompt-style",
+            HeaderValue::from_static("concise"),
+        );
+        let header_response = app(state.clone()).oneshot(header_request).await.unwrap();
+        assert_eq!(header_response.status(), StatusCode::OK);
+
+        let responses = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"primary","d_router_prompt_style":"ponytail_full","input":"Responses style"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(responses.status(), StatusCode::OK);
+
+        let legacy = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/completions",
+                &json!({"model":"primary","d_router_prompt_style":"caveman","prompt":"Legacy style"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy.status(), StatusCode::OK);
+
+        let anthropic = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/messages",
+                &json!({"model":"backup","d_router_prompt_style":"concise","max_tokens":32,"messages":[{"role":"user","content":"Anthropic style"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(anthropic.status(), StatusCode::OK);
+
+        let invalid = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","d_router_prompt_style":"not-a-style","messages":[{"role":"user","content":"reject"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 5);
+        assert_eq!(
+            captured[0]["messages"],
+            json!([{"role":"user","content":"default request"}])
+        );
+        assert!(captured[0].get("d_router_prompt_style").is_none());
+        let concise = captured[1]["messages"][0]["content"].as_str().unwrap();
+        assert!(concise.contains("D-ROUTER-PROMPT-STYLE: concise"));
+        assert!(!concise.contains("D-ROUTER-PROMPT-STYLE: caveman"));
+        assert!(
+            captured[2]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("D-ROUTER-PROMPT-STYLE: ponytail_full")
+        );
+        assert!(
+            captured[3]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("D-ROUTER-PROMPT-STYLE: caveman")
+        );
+        assert!(
+            captured[4]["system"]
+                .as_str()
+                .unwrap()
+                .contains("D-ROUTER-PROMPT-STYLE: concise")
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|body| body.get("d_router_prompt_style").is_none())
+        );
+        drop(captured);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn responses_reasoning_continuity_filters_mapping_capability_and_provider_format() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let mock = ReasoningRouteMock {
+            openai: Arc::new(Mutex::new(Vec::new())),
+            anthropic: Arc::new(Mutex::new(Vec::new())),
+        };
+        let upstream_mock = mock.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_reasoning_openai))
+                    .route("/v1/messages", post(mock_reasoning_anthropic))
+                    .with_state(upstream_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{upstream_address}/v1");
+        let mut no_capability = combo_provider(
+            "reasoning-first",
+            "No reasoning capability",
+            &base_url,
+            ApiFormat::OpenAi,
+            "reasoning-model",
+            "first-upstream",
+        );
+        no_capability.api_key = Some("first-key".to_owned());
+        no_capability.priority = 0;
+        let mut anthropic_capability = combo_provider(
+            "reasoning-anthropic",
+            "Anthropic declares reasoning",
+            &base_url,
+            ApiFormat::Anthropic,
+            "reasoning-model",
+            "anthropic-upstream",
+        );
+        anthropic_capability.api_key = Some("anthropic-key".to_owned());
+        anthropic_capability.priority = 1;
+        anthropic_capability.models[0].capabilities =
+            Some(vec![ModelCapability::ReasoningContinuity]);
+        let mut openai_capability = combo_provider(
+            "reasoning-openai",
+            "OpenAI declares reasoning",
+            &base_url,
+            ApiFormat::OpenAi,
+            "reasoning-model",
+            "capable-upstream",
+        );
+        openai_capability.api_key = Some("capable-key".to_owned());
+        openai_capability.priority = 2;
+        openai_capability.models[0].capabilities = Some(vec![ModelCapability::ReasoningContinuity]);
+        let config = AppConfig {
+            providers: vec![
+                no_capability.clone(),
+                anthropic_capability.clone(),
+                openai_capability,
+            ],
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let normal = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"reasoning-model","input":"ordinary request"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(normal.status(), StatusCode::OK);
+        {
+            let calls = mock.openai.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0.as_deref(), Some("Bearer first-key"));
+            assert_eq!(calls[0].1["model"], "first-upstream");
+        }
+
+        let continuity_body = json!({
+            "model":"reasoning-model",
+            "input":[
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"previous summary"}],"encrypted_content":"opaque-state"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"prior answer"}]},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+            ]
+        });
+        let continued = app(state.clone())
+            .oneshot(json_request("POST", "/v1/responses", &continuity_body))
+            .await
+            .unwrap();
+        assert_eq!(continued.status(), StatusCode::OK);
+        {
+            let calls = mock.openai.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].0.as_deref(), Some("Bearer capable-key"));
+            assert_eq!(calls[1].1["model"], "capable-upstream");
+            assert_eq!(
+                calls[1].1["messages"][0]["reasoning_content"],
+                "previous summary"
+            );
+            assert_eq!(
+                calls[1].1["messages"][0]["encrypted_content"],
+                "opaque-state"
+            );
+            assert_eq!(calls[1].1["messages"][0]["content"], "prior answer");
+        }
+        assert!(mock.anthropic.lock().unwrap().is_empty());
+
+        let no_eligible_state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![no_capability, anthropic_capability],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let no_eligible = app(no_eligible_state)
+            .oneshot(json_request("POST", "/v1/responses", &continuity_body))
+            .await
+            .unwrap();
+        assert_eq!(no_eligible.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(mock.openai.lock().unwrap().len(), 2);
+        assert!(mock.anthropic.lock().unwrap().is_empty());
+        upstream.abort();
+    }
+
+    #[tokio::test]
     async fn responses_route_adapts_openai_and_anthropic_with_managed_key_policies() {
         let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = upstream_listener.local_addr().unwrap();
@@ -15688,7 +16234,10 @@ mod tests {
         );
 
         let callback_uri = format!("/oauth/callback?code=mock-code&state={state_value}");
-        let callback_response = app(state.clone())
+        let local_peer: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        let remote_peer: SocketAddr = "203.0.113.9:45678".parse().unwrap();
+        let remote_attempt = app(state.clone())
+            .layer(Extension(ConnectInfo(remote_peer)))
             .oneshot(
                 axum::http::Request::builder()
                     .uri(&callback_uri)
@@ -15698,6 +16247,32 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(remote_attempt.status(), StatusCode::BAD_REQUEST);
+        let callback_app = app(state.clone()).layer(Extension(ConnectInfo(local_peer)));
+        let make_callback_request = || {
+            axum::http::Request::builder()
+                .uri(&callback_uri)
+                .header(header::HOST, "127.0.0.1:20128")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (first_callback, competing_callback) = tokio::join!(
+            callback_app.clone().oneshot(make_callback_request()),
+            callback_app.oneshot(make_callback_request()),
+        );
+        let first_callback = first_callback.unwrap();
+        let competing_callback = competing_callback.unwrap();
+        assert_ne!(
+            first_callback.status() == StatusCode::SEE_OTHER,
+            competing_callback.status() == StatusCode::SEE_OTHER
+        );
+        let (callback_response, competing_response) =
+            if first_callback.status() == StatusCode::SEE_OTHER {
+                (first_callback, competing_callback)
+            } else {
+                (competing_callback, first_callback)
+            };
+        assert_eq!(competing_response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(callback_response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             callback_response.headers()[header::CACHE_CONTROL],
@@ -15730,10 +16305,11 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let replay = app(state)
+        let replay = app(state.clone())
+            .layer(Extension(ConnectInfo(local_peer)))
             .oneshot(
                 axum::http::Request::builder()
-                    .uri(callback_uri)
+                    .uri(&callback_uri)
                     .header(header::HOST, "127.0.0.1:20128")
                     .body(Body::empty())
                     .unwrap(),
@@ -15741,6 +16317,432 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+
+        let next_start = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_start.status(), StatusCode::OK);
+        let next_start_json = response_json(next_start).await;
+        let expired_state = Url::parse(next_start_json["authorization_url"].as_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        {
+            let mut pending = state.0.oauth_pending.lock().await;
+            pending.get_mut(&expired_state).unwrap().expires_at =
+                Instant::now() - Duration::from_secs(1);
+        }
+        let expired = app(state)
+            .layer(Extension(ConnectInfo(local_peer)))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/oauth/callback?code=mock-code&state={expired_state}"
+                    ))
+                    .header(header::HOST, "127.0.0.1:20128")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::BAD_REQUEST);
+        mock_server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn oauth_policy_allowlists_gate_grants_and_token_response_scopes() {
+        let mock_state = OAuthPolicyTokenMockState {
+            response_scope: Arc::new(Mutex::new("read".to_owned())),
+            grants: Arc::new(Mutex::new(Vec::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let server_state = mock_state.clone();
+        let mock_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/token", post(mock_oauth_policy_token))
+                    .with_state(server_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let provider_id = "oauth-policy-provider".to_owned();
+        let oauth = OAuthConfig {
+            authorization_url: Some(format!("http://{mock_addr}/authorize")),
+            token_url: Some(format!("http://{mock_addr}/token")),
+            client_id: Some("policy-client".to_owned()),
+            client_secret: Some("policy-secret".to_owned()),
+            redirect_uri: Some("http://127.0.0.1:20128/oauth/callback".to_owned()),
+            scope: Some("read".to_owned()),
+            policy: Some(crate::config::OAuthPolicy {
+                allowed_scopes: Some(vec!["read".to_owned()]),
+                allowed_grants: Some(vec![
+                    OAuthGrantType::AuthorizationCode,
+                    OAuthGrantType::RefreshToken,
+                ]),
+            }),
+            ..OAuthConfig::default()
+        };
+        let provider = Provider {
+            id: provider_id.clone(),
+            name: "OAuth policy mock".to_owned(),
+            base_url: "http://127.0.0.1:1/v1".to_owned(),
+            format: ApiFormat::OpenAi,
+            tier: Tier::Subscription,
+            priority: 0,
+            enabled: true,
+            models: Vec::new(),
+            api_key: None,
+            oauth: Some(oauth),
+            accounts: Vec::new(),
+            account_selection: crate::config::AccountSelection::RoundRobin,
+            auth: None,
+            monthly_budget_usd: None,
+        };
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-policy-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            config_path.clone(),
+        );
+
+        let start = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let start_json = response_json(start).await;
+        let authorization_url =
+            Url::parse(start_json["authorization_url"].as_str().unwrap()).unwrap();
+        let state_value = authorization_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(
+            authorization_url
+                .query_pairs()
+                .find(|(key, _)| key == "scope")
+                .unwrap()
+                .1,
+            "read"
+        );
+        let local_peer: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        let mut changed_policy_account = state
+            .find_provider(&provider_id)
+            .await
+            .unwrap()
+            .credential_accounts()
+            .remove(0);
+        changed_policy_account
+            .oauth
+            .as_mut()
+            .unwrap()
+            .policy
+            .as_mut()
+            .unwrap()
+            .allowed_scopes = Some(vec!["read".to_owned(), "admin".to_owned()]);
+        assert!(
+            state
+                .replace_account(&provider_id, changed_policy_account)
+                .await
+                .unwrap()
+        );
+        let policy_changed_callback = app(state.clone())
+            .layer(Extension(ConnectInfo(local_peer)))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/oauth/callback?code=mock-code&state={state_value}"
+                    ))
+                    .header(header::HOST, "127.0.0.1:20128")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(policy_changed_callback.status(), StatusCode::BAD_REQUEST);
+        assert!(mock_state.grants.lock().unwrap().is_empty());
+
+        let mut restored_policy_account = state
+            .find_provider(&provider_id)
+            .await
+            .unwrap()
+            .credential_accounts()
+            .remove(0);
+        restored_policy_account
+            .oauth
+            .as_mut()
+            .unwrap()
+            .policy
+            .as_mut()
+            .unwrap()
+            .allowed_scopes = Some(vec!["read".to_owned()]);
+        assert!(
+            state
+                .replace_account(&provider_id, restored_policy_account)
+                .await
+                .unwrap()
+        );
+        let policy_retry_start = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(policy_retry_start.status(), StatusCode::OK);
+        let policy_retry_json = response_json(policy_retry_start).await;
+        let policy_retry_url =
+            Url::parse(policy_retry_json["authorization_url"].as_str().unwrap()).unwrap();
+        let state_value = policy_retry_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        *mock_state.response_scope.lock().unwrap() = "admin".to_owned();
+        let rejected_callback = app(state.clone())
+            .layer(Extension(ConnectInfo(local_peer)))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/oauth/callback?code=mock-code&state={state_value}"
+                    ))
+                    .header(header::HOST, "127.0.0.1:20128")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_callback.status(), StatusCode::BAD_GATEWAY);
+        let untouched_provider = state.find_provider(&provider_id).await.unwrap();
+        let untouched_account = untouched_provider.credential_accounts().remove(0);
+        assert!(
+            untouched_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .is_none()
+        );
+
+        *mock_state.response_scope.lock().unwrap() = "read".to_owned();
+        let retry_start = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_start.status(), StatusCode::OK);
+        let retry_json = response_json(retry_start).await;
+        let retry_url = Url::parse(retry_json["authorization_url"].as_str().unwrap()).unwrap();
+        let state_value = retry_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let callback = app(state.clone())
+            .layer(Extension(ConnectInfo(local_peer)))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/oauth/callback?code=mock-code&state={state_value}"
+                    ))
+                    .header(header::HOST, "127.0.0.1:20128")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+        let stored_provider = state.find_provider(&provider_id).await.unwrap();
+        let stored_account = stored_provider.credential_accounts().remove(0);
+        let stored_oauth = stored_account.oauth.as_ref().unwrap();
+        assert_eq!(
+            stored_oauth.access_token.as_deref(),
+            Some("policy-access-token")
+        );
+        assert_eq!(
+            stored_oauth.refresh_token.as_deref(),
+            Some("policy-refresh-token")
+        );
+        assert_eq!(
+            stored_oauth.policy,
+            Some(crate::config::OAuthPolicy {
+                allowed_scopes: Some(vec!["read".to_owned()]),
+                allowed_grants: Some(vec![
+                    OAuthGrantType::AuthorizationCode,
+                    OAuthGrantType::RefreshToken
+                ]),
+            })
+        );
+        assert_eq!(
+            mock_state.grants.lock().unwrap().as_slice(),
+            ["authorization_code", "authorization_code"]
+        );
+
+        *mock_state.response_scope.lock().unwrap() = "admin".to_owned();
+        let mut expired_account = stored_account.clone();
+        expired_account.oauth.as_mut().unwrap().expires_at =
+            Some(Utc::now() - ChronoDuration::seconds(1));
+        assert!(
+            state
+                .replace_account(&provider_id, expired_account)
+                .await
+                .unwrap()
+        );
+        let current_provider = state.find_provider(&provider_id).await.unwrap();
+        let current_account = current_provider.credential_accounts().remove(0);
+        let rejected_refresh = credential_for_account(&state, current_provider, current_account)
+            .await
+            .unwrap_err();
+        assert!(rejected_refresh.contains("scope"));
+        let after_rejected_refresh = state.find_provider(&provider_id).await.unwrap();
+        let after_rejected_account = after_rejected_refresh.credential_accounts().remove(0);
+        assert_eq!(
+            after_rejected_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("policy-access-token")
+        );
+        assert_eq!(
+            mock_state.grants.lock().unwrap().as_slice(),
+            ["authorization_code", "authorization_code", "refresh_token"]
+        );
+
+        let mut disallow_refresh = after_rejected_account.clone();
+        let policy = disallow_refresh
+            .oauth
+            .as_mut()
+            .unwrap()
+            .policy
+            .as_mut()
+            .unwrap();
+        policy.allowed_grants = Some(vec![OAuthGrantType::AuthorizationCode]);
+        disallow_refresh.oauth.as_mut().unwrap().expires_at =
+            Some(Utc::now() - ChronoDuration::seconds(1));
+        assert!(
+            state
+                .replace_account(&provider_id, disallow_refresh)
+                .await
+                .unwrap()
+        );
+        let current_provider = state.find_provider(&provider_id).await.unwrap();
+        let current_account = current_provider.credential_accounts().remove(0);
+        let denied_refresh = credential_for_account(&state, current_provider, current_account)
+            .await
+            .unwrap_err();
+        assert!(denied_refresh.contains("grant type"));
+        assert_eq!(mock_state.grants.lock().unwrap().len(), 3);
+
+        let mut disallow_authorization = state
+            .find_provider(&provider_id)
+            .await
+            .unwrap()
+            .credential_accounts()
+            .remove(0);
+        disallow_authorization
+            .oauth
+            .as_mut()
+            .unwrap()
+            .policy
+            .as_mut()
+            .unwrap()
+            .allowed_grants = Some(vec![OAuthGrantType::RefreshToken]);
+        assert!(
+            state
+                .replace_account(&provider_id, disallow_authorization)
+                .await
+                .unwrap()
+        );
+        let denied_start = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_start.status(), StatusCode::BAD_REQUEST);
+        assert!(state.0.oauth_pending.lock().await.is_empty());
+        assert_eq!(mock_state.grants.lock().unwrap().len(), 3);
+
+        for invalid_scopes in [
+            vec!["read write".to_owned()],
+            vec!["read".to_owned(), "read".to_owned()],
+        ] {
+            let mut invalid_account = state
+                .find_provider(&provider_id)
+                .await
+                .unwrap()
+                .credential_accounts()
+                .remove(0);
+            invalid_account
+                .oauth
+                .as_mut()
+                .unwrap()
+                .policy
+                .as_mut()
+                .unwrap()
+                .allowed_scopes = Some(invalid_scopes);
+            assert!(
+                state
+                    .replace_account(&provider_id, invalid_account)
+                    .await
+                    .unwrap()
+            );
+            let invalid_start = app(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(invalid_start.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(mock_state.grants.lock().unwrap().len(), 3);
+        }
+
         mock_server.abort();
         let _ = std::fs::remove_file(config_path);
     }
@@ -15846,7 +16848,9 @@ mod tests {
                 .1
                 .into_owned();
             let callback_uri = format!("/oauth/callback?code=mock-code&state={state_value}");
+            let local_peer: SocketAddr = "127.0.0.1:45678".parse().unwrap();
             let callback = app(state.clone())
+                .layer(Extension(ConnectInfo(local_peer)))
                 .oneshot(
                     axum::http::Request::builder()
                         .uri(&callback_uri)
@@ -16265,6 +17269,46 @@ mod tests {
             std::path::PathBuf::new(),
         );
         Arc::get_mut(&mut state.0).unwrap().admin_token = Some("native-admin-secret".into());
+
+        let prompt_styles_denied = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/native/prompt-styles")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompt_styles_denied.status(), StatusCode::UNAUTHORIZED);
+        let prompt_styles = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/native/prompt-styles")
+                    .header(header::AUTHORIZATION, "Bearer native-admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompt_styles.status(), StatusCode::OK);
+        let prompt_styles = response_json(prompt_styles).await;
+        let style_keys: Vec<_> = prompt_styles["styles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|style| style["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            style_keys,
+            [
+                "off",
+                "concise",
+                "caveman",
+                "ponytail_lite",
+                "ponytail_full",
+                "ponytail_ultra"
+            ]
+        );
 
         let catalog = app(state.clone())
             .oneshot(bearer_json_request(

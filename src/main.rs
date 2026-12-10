@@ -3,6 +3,7 @@ mod config;
 mod db_backup;
 mod diagnostics;
 mod images;
+mod native_prompt;
 mod network;
 mod oauth;
 mod quota;
@@ -197,9 +198,12 @@ async fn main() -> anyhow::Result<()> {
         let _ = shutdown_reason_sender.send(reason);
     };
 
-    axum::serve(listener, server::app(state))
-        .with_graceful_shutdown(graceful_shutdown)
-        .await?;
+    axum::serve(
+        listener,
+        server::app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(graceful_shutdown)
+    .await?;
 
     let shutdown_reason = shutdown_reason_receiver
         .await

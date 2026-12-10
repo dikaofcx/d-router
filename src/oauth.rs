@@ -1,4 +1,4 @@
-use crate::config::{OAuthConfig, TokenRequestEncoding};
+use crate::config::{OAuthConfig, OAuthGrantType, TokenRequestEncoding};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -111,6 +111,19 @@ pub fn token_request(
         {
             return Err("OAuth token request fields are invalid".to_owned());
         }
+    }
+
+    if config.policy.is_some() {
+        let grant = match fields
+            .iter()
+            .find(|(key, _)| key == "grant_type")
+            .map(|(_, value)| value.as_str())
+        {
+            Some("authorization_code") => OAuthGrantType::AuthorizationCode,
+            Some("refresh_token") => OAuthGrantType::RefreshToken,
+            _ => return Err("OAuth grant type is not supported by policy".to_owned()),
+        };
+        config.validate_grant(grant)?;
     }
 
     let client_id = config
@@ -241,6 +254,7 @@ pub fn build_authorization_url(
     state: &str,
     challenge: &str,
 ) -> Result<String, String> {
+    config.validate_grant(OAuthGrantType::AuthorizationCode)?;
     let auth_url = config
         .authorization_url
         .as_deref()
@@ -292,14 +306,38 @@ pub fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-pub fn validate_callback_host(host_header: Option<&str>, redirect_uri: &str) -> bool {
+pub fn validate_callback_request(
+    host_header: Option<&str>,
+    request_uri: &axum::http::Uri,
+    redirect_uri: &str,
+    peer_address: Option<std::net::SocketAddr>,
+) -> bool {
     let Some(host_header) = host_header else {
         return false;
     };
     let Ok(expected) = validate_redirect_uri(redirect_uri) else {
         return false;
     };
-    let Ok(actual) = Url::parse(&format!("{}://{host_header}", expected.scheme())) else {
+    if request_uri.path() != CALLBACK_PATH
+        || request_uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme != expected.scheme())
+        || !authority_matches_redirect(host_header, &expected)
+        || request_uri
+            .authority()
+            .is_some_and(|authority| !authority_matches_redirect(authority.as_str(), &expected))
+    {
+        return false;
+    }
+
+    if expected.host_str().is_some_and(is_loopback) {
+        return peer_address.is_some_and(|address| address.ip().is_loopback());
+    }
+    true
+}
+
+fn authority_matches_redirect(authority: &str, expected: &Url) -> bool {
+    let Ok(actual) = Url::parse(&format!("{}://{authority}", expected.scheme())) else {
         return false;
     };
     actual.path() == "/"
@@ -596,12 +634,27 @@ mod tests {
     #[test]
     fn redirect_uri_is_fixed_to_callback_path_and_matches_host_and_port() {
         let redirect = "http://127.0.0.1:20128/oauth/callback";
+        let target: axum::http::Uri = "/oauth/callback?state=opaque".parse().unwrap();
+        let local_peer = "127.0.0.1:45678".parse().unwrap();
         assert!(validate_redirect_uri(redirect).is_ok());
-        assert!(validate_callback_host(Some("127.0.0.1:20128"), redirect));
-        assert!(!validate_callback_host(Some("127.0.0.1:20129"), redirect));
-        assert!(validate_callback_host(
+        assert!(validate_callback_request(
+            Some("127.0.0.1:20128"),
+            &target,
+            redirect,
+            Some(local_peer)
+        ));
+        assert!(!validate_callback_request(
+            Some("127.0.0.1:20129"),
+            &target,
+            redirect,
+            Some(local_peer)
+        ));
+        let remote_redirect = "https://auth.example.test/oauth/callback";
+        assert!(validate_callback_request(
             Some("auth.example.test"),
-            "https://auth.example.test/oauth/callback"
+            &target,
+            remote_redirect,
+            Some("203.0.113.9:45678".parse().unwrap())
         ));
         assert!(validate_redirect_uri("https://example.test/elsewhere").is_err());
         assert!(validate_redirect_uri("http://example.test/oauth/callback").is_err());
@@ -609,6 +662,73 @@ mod tests {
             validate_redirect_uri("http://127.0.0.1/oauth/callback?next=https://evil.test")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn callback_request_is_bound_to_path_authority_scheme_and_loopback_peer() {
+        let loopback = "http://127.0.0.1:20128/oauth/callback";
+        let target: axum::http::Uri = "/oauth/callback?state=opaque".parse().unwrap();
+        let local_peer = "127.0.0.1:45678".parse().unwrap();
+        let remote_peer = "203.0.113.9:45678".parse().unwrap();
+        assert!(validate_callback_request(
+            Some("127.0.0.1:20128"),
+            &target,
+            loopback,
+            Some(local_peer)
+        ));
+        assert!(!validate_callback_request(
+            Some("127.0.0.1:20128"),
+            &target,
+            loopback,
+            None
+        ));
+        assert!(!validate_callback_request(
+            Some("127.0.0.1:20128"),
+            &target,
+            loopback,
+            Some(remote_peer)
+        ));
+        assert!(!validate_callback_request(
+            Some("127.0.0.1:20129"),
+            &target,
+            loopback,
+            Some(local_peer)
+        ));
+
+        for invalid_target in [
+            "/elsewhere?state=opaque",
+            "https://127.0.0.1:20128/oauth/callback?state=opaque",
+            "http://127.0.0.1:20129/oauth/callback?state=opaque",
+        ] {
+            let target: axum::http::Uri = invalid_target.parse().unwrap();
+            assert!(!validate_callback_request(
+                Some("127.0.0.1:20128"),
+                &target,
+                loopback,
+                Some(local_peer)
+            ));
+        }
+    }
+
+    #[test]
+    fn remote_https_callback_keeps_configured_proxy_compatibility() {
+        let redirect = "https://auth.example.test/oauth/callback";
+        let target: axum::http::Uri = "https://auth.example.test/oauth/callback?state=opaque"
+            .parse()
+            .unwrap();
+        let remote_peer = "203.0.113.9:45678".parse().unwrap();
+        assert!(validate_callback_request(
+            Some("auth.example.test"),
+            &target,
+            redirect,
+            Some(remote_peer)
+        ));
+        assert!(!validate_callback_request(
+            Some("user@auth.example.test"),
+            &target,
+            redirect,
+            Some(remote_peer)
+        ));
     }
 
     #[test]

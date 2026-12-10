@@ -115,6 +115,7 @@ pub enum ModelCapability {
     StructuredOutput,
     Embeddings,
     Images,
+    ReasoningContinuity,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -176,6 +177,134 @@ pub enum OAuthRefreshStatus {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrantType {
+    AuthorizationCode,
+    RefreshToken,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct OAuthPolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_scopes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_grants: Option<Vec<OAuthGrantType>>,
+}
+
+impl OAuthPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(scopes) = &self.allowed_scopes {
+            if scopes.len() > 128 {
+                return Err("OAuth scope allowlist cannot contain more than 128 entries".to_owned());
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut total_bytes = 0usize;
+            for scope in scopes {
+                if scope.len() > 256 || !valid_oauth_scope_token(scope) {
+                    return Err("OAuth scope allowlist contains a malformed scope".to_owned());
+                }
+                total_bytes = total_bytes.saturating_add(scope.len());
+                if total_bytes > 4096 {
+                    return Err("OAuth scope allowlist is too large".to_owned());
+                }
+                if !seen.insert(scope) {
+                    return Err("OAuth scope allowlist entries must be unique".to_owned());
+                }
+            }
+        }
+        if let Some(grants) = &self.allowed_grants {
+            let mut seen = std::collections::HashSet::new();
+            if grants.iter().any(|grant| !seen.insert(*grant)) {
+                return Err("OAuth grant allowlist entries must be unique".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_grant(&self, grant: OAuthGrantType) -> Result<(), String> {
+        self.validate()?;
+        if self
+            .allowed_grants
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&grant))
+        {
+            return Err("OAuth grant type is not allowed by policy".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn validate_requested_scope(&self, requested_scope: Option<&str>) -> Result<(), String> {
+        let Some(allowed) = &self.allowed_scopes else {
+            return Ok(());
+        };
+        self.validate()?;
+        let requested = parse_oauth_scopes(requested_scope)?;
+        if requested
+            .iter()
+            .any(|scope| !allowed.iter().any(|item| item == scope))
+        {
+            return Err("Requested OAuth scope is outside the configured allowlist".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn validate_response_scope(
+        &self,
+        requested_scope: Option<&str>,
+        response_scope: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(allowed) = &self.allowed_scopes else {
+            return Ok(());
+        };
+        self.validate()?;
+        let effective_scope = match response_scope {
+            Some(scope) => Some(scope),
+            None => requested_scope,
+        };
+        let granted = parse_oauth_scopes(effective_scope)?;
+        if granted
+            .iter()
+            .any(|scope| !allowed.iter().any(|item| item == scope))
+        {
+            return Err(
+                "OAuth token response scope is outside the configured allowlist".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn valid_oauth_scope_token(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.bytes().all(|byte| {
+            byte == b'!' || (b'#'..=b'[').contains(&byte) || (b']'..=b'~').contains(&byte)
+        })
+}
+
+fn parse_oauth_scopes(scope: Option<&str>) -> Result<std::collections::HashSet<String>, String> {
+    let Some(scope) = scope else {
+        return Ok(std::collections::HashSet::new());
+    };
+    if scope.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    if scope.len() > 4096 {
+        return Err("OAuth scope value is too long".to_owned());
+    }
+    let mut scopes = std::collections::HashSet::new();
+    for token in scope.split(' ') {
+        if token.len() > 256 || !valid_oauth_scope_token(token) {
+            return Err("OAuth scope value is malformed".to_owned());
+        }
+        if !scopes.insert(token.to_owned()) {
+            return Err("OAuth scope value contains duplicate entries".to_owned());
+        }
+    }
+    Ok(scopes)
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct OAuthConfig {
@@ -187,6 +316,8 @@ pub struct OAuthConfig {
     pub client_secret: Option<String>,
     pub redirect_uri: Option<String>,
     pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<OAuthPolicy>,
     pub expires_at: Option<DateTime<Utc>>,
     pub token_request_encoding: TokenRequestEncoding,
     pub refresh_status: Option<OAuthRefreshStatus>,
@@ -225,6 +356,23 @@ impl OAuthConfig {
                 .scope
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
+            || self.policy.is_some()
+    }
+
+    pub fn validate_policy(&self) -> Result<(), String> {
+        if let Some(policy) = &self.policy {
+            policy.validate()?;
+            policy.validate_requested_scope(self.scope.as_deref())?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_grant(&self, grant: OAuthGrantType) -> Result<(), String> {
+        self.validate_policy()?;
+        if let Some(policy) = &self.policy {
+            policy.validate_grant(grant)?;
+        }
+        Ok(())
     }
 }
 
@@ -778,6 +926,74 @@ mod tests {
     }
 
     #[test]
+    fn oauth_policy_validates_scopes_grants_and_legacy_defaults() {
+        let oauth: OAuthConfig =
+            serde_json::from_str(r#"{"scope":"read models:write","access_token":"token"}"#)
+                .unwrap();
+        assert!(oauth.policy.is_none());
+        assert!(oauth.validate_policy().is_ok());
+
+        let policy = OAuthPolicy {
+            allowed_scopes: Some(vec!["read".to_owned(), "models:write".to_owned()]),
+            allowed_grants: Some(vec![
+                OAuthGrantType::AuthorizationCode,
+                OAuthGrantType::RefreshToken,
+            ]),
+        };
+        let oauth = OAuthConfig {
+            scope: Some("read models:write".to_owned()),
+            policy: Some(policy.clone()),
+            ..OAuthConfig::default()
+        };
+        assert!(
+            oauth
+                .validate_grant(OAuthGrantType::AuthorizationCode)
+                .is_ok()
+        );
+        assert!(oauth.validate_grant(OAuthGrantType::RefreshToken).is_ok());
+        assert!(
+            policy
+                .validate_response_scope(Some("read models:write"), Some("read"))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_response_scope(Some("read"), Some("admin"))
+                .is_err()
+        );
+
+        let denied = OAuthPolicy {
+            allowed_scopes: Some(vec!["read".to_owned()]),
+            allowed_grants: Some(vec![OAuthGrantType::RefreshToken]),
+        };
+        assert!(
+            denied
+                .validate_grant(OAuthGrantType::AuthorizationCode)
+                .is_err()
+        );
+        assert!(denied.validate_requested_scope(Some("read admin")).is_err());
+    }
+
+    #[test]
+    fn oauth_policy_rejects_malformed_and_duplicate_descriptors() {
+        for descriptor in [
+            r#"{"allowed_scopes":["read write"]}"#,
+            r#"{"allowed_scopes":["read","read"]}"#,
+            r#"{"allowed_grants":["refresh_token","refresh_token"]}"#,
+        ] {
+            let policy: OAuthPolicy = serde_json::from_str(descriptor).unwrap();
+            assert!(
+                policy.validate().is_err(),
+                "descriptor was accepted: {descriptor}"
+            );
+        }
+        assert!(serde_json::from_str::<OAuthPolicy>(r#"{"unexpected":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<OAuthPolicy>(r#"{"allowed_grants":["device_code"]}"#).is_err()
+        );
+    }
+
+    #[test]
     fn legacy_client_api_key_without_model_scope_remains_unrestricted() {
         let config: AppConfig = serde_json::from_str(
             r#"{"client_api_keys":[{"id":"legacy","name":"Legacy","prefix":"drk_abc","key_hash":"hash","enabled":true,"created_at":"2026-01-01T00:00:00Z"}]}"#,
@@ -831,6 +1047,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ModelCapability>("\"structured_output\"").unwrap(),
             ModelCapability::StructuredOutput
+        );
+        assert_eq!(
+            serde_json::from_str::<ModelCapability>("\"reasoning_continuity\"").unwrap(),
+            ModelCapability::ReasoningContinuity
         );
     }
 
