@@ -3184,7 +3184,7 @@ fn provider_model_capability(
         provider.id, mapping.upstream
     ));
     capability.wire_formats.insert(match provider.format {
-        ApiFormat::OpenAi => WireFormat::OpenAiCompatible,
+        ApiFormat::OpenAi | ApiFormat::Ollama => WireFormat::OpenAiCompatible,
         ApiFormat::Anthropic => WireFormat::AnthropicMessages,
     });
     capability.limits.max_output_tokens = mapping.max_output_tokens;
@@ -3192,8 +3192,11 @@ fn provider_model_capability(
     match service {
         ServiceKind::Chat => {
             capability.modalities.insert(Modality::Text);
-            capability.tools = declared.contains(&crate::config::ModelCapability::Tools);
-            if declared.contains(&crate::config::ModelCapability::Images) {
+            capability.tools = provider.format != ApiFormat::Ollama
+                && declared.contains(&crate::config::ModelCapability::Tools);
+            if provider.format != ApiFormat::Ollama
+                && declared.contains(&crate::config::ModelCapability::Images)
+            {
                 capability.modalities.insert(Modality::Image);
             }
         }
@@ -3202,7 +3205,10 @@ fn provider_model_capability(
         {
             capability.modalities.insert(Modality::Embedding);
         }
-        ServiceKind::Image if declared.contains(&crate::config::ModelCapability::Images) => {
+        ServiceKind::Image
+            if provider.format != ApiFormat::Ollama
+                && declared.contains(&crate::config::ModelCapability::Images) =>
+        {
             capability.modalities.insert(Modality::Image);
         }
         _ => {}
@@ -5344,18 +5350,27 @@ async fn fusion_provider_call(
             });
         }
     };
-    let upstream_body = if provider.format == ApiFormat::Anthropic {
-        openai_to_anthropic_request(&body, &mapping.upstream).map_err(|message| {
-            FusionCallError {
+    let upstream_body = match provider.format {
+        ApiFormat::Anthropic => {
+            openai_to_anthropic_request(&body, &mapping.upstream).map_err(|message| {
+                FusionCallError {
+                    status: StatusCode::BAD_REQUEST,
+                    message,
+                    retry_after_seconds: None,
+                }
+            })?
+        }
+        ApiFormat::Ollama => crate::ollama::openai_chat_request_to_ollama(&body, &mapping.upstream)
+            .map_err(|message| FusionCallError {
                 status: StatusCode::BAD_REQUEST,
                 message,
                 retry_after_seconds: None,
-            }
-        })?
-    } else {
-        let mut request = body;
-        request["model"] = json!(mapping.upstream);
-        request
+            })?,
+        ApiFormat::OpenAi => {
+            let mut request = body;
+            request["model"] = json!(mapping.upstream);
+            request
+        }
     };
     let (upstream, account, _) = match send_with_endpoint_fallback(
         &state,
@@ -5533,13 +5548,17 @@ async fn fusion_provider_call(
         retry_after_seconds: None,
     })?;
     let usage = crate::native_usage::parse_reported_usage(&parsed);
-    let mut response = if provider.format == ApiFormat::Anthropic {
-        anthropic_to_openai_response(&parsed, &requested_model)
-    } else {
-        let mut normalized = parsed;
-        normalized["model"] = json!(requested_model);
-        normalized
-    };
+    let mut response =
+        normalize_chat_response(provider.format, parsed, &requested_model).map_err(|message| {
+            FusionCallError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!(
+                    "Provider '{}' returned an unsupported response: {message}",
+                    provider.name
+                ),
+                retry_after_seconds: None,
+            }
+        })?;
     response["model"] = json!(requested_model);
     state.mark_account_success(&provider.id, &account.id).await;
     state
@@ -5859,17 +5878,26 @@ async fn execute_chat_inner(
                 }
             };
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        let upstream_body = if provider.format == ApiFormat::Anthropic {
-            match openai_to_anthropic_request(&body, &mapping.upstream) {
+        let upstream_body = match provider.format {
+            ApiFormat::Anthropic => match openai_to_anthropic_request(&body, &mapping.upstream) {
                 Ok(body) => body,
                 Err(message) => {
                     return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
                 }
+            },
+            ApiFormat::Ollama => {
+                match crate::ollama::openai_chat_request_to_ollama(&body, &mapping.upstream) {
+                    Ok(body) => body,
+                    Err(message) => {
+                        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+                    }
+                }
             }
-        } else {
-            let mut cloned = body.clone();
-            cloned["model"] = json!(mapping.upstream);
-            cloned
+            ApiFormat::OpenAi => {
+                let mut cloned = body.clone();
+                cloned["model"] = json!(mapping.upstream);
+                cloned
+            }
         };
         let (upstream, account, _) = match send_with_endpoint_fallback(
             &state,
@@ -6049,6 +6077,33 @@ async fn execute_chat_inner(
         }
         if stream {
             let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+            if provider.format == ApiFormat::Ollama
+                && !ollama_ndjson_content_type_allowed(
+                    upstream
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()),
+                )
+            {
+                last_status = StatusCode::BAD_GATEWAY;
+                last_error = format!(
+                    "Provider '{}' returned a non-NDJSON response for an Ollama stream",
+                    provider.name
+                );
+                last_retry_after_seconds = None;
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("invalid_ollama_content_type"),
+                    ))
+                    .await;
+                continue;
+            }
             let content_type = upstream
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -6096,6 +6151,62 @@ async fn execute_chat_inner(
                     None,
                 ))
                 .await;
+            if provider.format == ApiFormat::Ollama {
+                let openai_stream =
+                    crate::streaming::relay_ollama(upstream, requested_model.clone(), {
+                        let state = state.clone();
+                        let request_id = request_id.clone();
+                        let provider_name = provider.name.clone();
+                        let provider_id = provider.id.clone();
+                        let account_id = account.id.clone();
+                        move |terminal| async move {
+                            match terminal {
+                                Ok(usage) => {
+                                    state
+                                        .update_stream_usage(&request_id, &provider_name, usage)
+                                        .await;
+                                }
+                                Err(_) => {
+                                    state
+                                        .update_stream_failure(
+                                            &request_id,
+                                            &provider_name,
+                                            attempt_started.elapsed().as_millis() as u64,
+                                        )
+                                        .await;
+                                    state
+                                        .mark_account_failure(&provider_id, &account_id, None)
+                                        .await;
+                                }
+                            }
+                        }
+                    });
+                let stream: Pin<
+                    Box<dyn Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>,
+                > = if caller_anthropic {
+                    Box::pin(crate::streaming::relay(
+                        openai_stream,
+                        StreamMode::OpenAiToAnthropic {
+                            model: requested_model.clone(),
+                        },
+                    ))
+                } else {
+                    Box::pin(openai_stream)
+                };
+                return Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header("x-accel-buffering", "no")
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|_| {
+                        error(
+                            StatusCode::BAD_GATEWAY,
+                            "Could not relay provider stream",
+                            "upstream_error",
+                        )
+                    });
+            }
             let tracked = track_usage(upstream, {
                 let state = state.clone();
                 let request_id = request_id.clone();
@@ -6136,6 +6247,7 @@ async fn execute_chat_inner(
                     model: requested_model.clone(),
                 },
                 (false, ApiFormat::OpenAi) => unreachable!("OpenAI passthrough returned above"),
+                (_, ApiFormat::Ollama) => unreachable!("Ollama streaming is handled above"),
             };
             let stream = relay(tracked, mode);
             return Response::builder()
@@ -6299,13 +6411,30 @@ async fn execute_chat_inner(
             }
         };
         let usage = crate::native_usage::parse_reported_usage(&parsed);
-        let openai_response = if provider.format == ApiFormat::Anthropic {
-            anthropic_to_openai_response(&parsed, &requested_model)
-        } else {
-            let mut normalized = parsed;
-            normalized["model"] = json!(requested_model);
-            normalized
-        };
+        let openai_response =
+            match normalize_chat_response(provider.format, parsed, &requested_model) {
+                Ok(response) => response,
+                Err(message) => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_retry_after_seconds = None;
+                    last_error = format!(
+                        "Provider '{}' returned an unsupported response: {message}",
+                        provider.name
+                    );
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("invalid_provider_response"),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
         let response_body = if caller_anthropic {
             openai_to_anthropic_response(&openai_response, &requested_model)
         } else {
@@ -6661,7 +6790,41 @@ fn set_retry_after(response: &mut Response, seconds: u64) {
     }
 }
 
+fn normalize_chat_response(
+    format: ApiFormat,
+    mut body: Value,
+    requested_model: &str,
+) -> Result<Value, String> {
+    match format {
+        ApiFormat::Anthropic => Ok(anthropic_to_openai_response(&body, requested_model)),
+        ApiFormat::Ollama => crate::ollama::ollama_response_to_openai(&body, requested_model),
+        ApiFormat::OpenAi => {
+            body["model"] = json!(requested_model);
+            Ok(body)
+        }
+    }
+}
+
+fn ollama_ndjson_content_type_allowed(content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else {
+        return true;
+    };
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media_type.as_str(),
+        "application/x-ndjson" | "application/ndjson" | "application/json"
+    )
+}
+
 fn endpoint(base: &str, format: ApiFormat, models: bool) -> String {
+    if format == ApiFormat::Ollama {
+        return ollama_endpoint(base, models);
+    }
     let path = match format {
         ApiFormat::OpenAi => {
             if models {
@@ -6677,8 +6840,24 @@ fn endpoint(base: &str, format: ApiFormat, models: bool) -> String {
                 "messages"
             }
         }
+        ApiFormat::Ollama => unreachable!("Ollama endpoint is resolved separately"),
     };
     endpoint_for_path(base, path)
+}
+
+fn ollama_endpoint(base: &str, models: bool) -> String {
+    let trimmed = base.trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix("/api/chat")
+        .or_else(|| trimmed.strip_suffix("/api/tags"))
+        .or_else(|| trimmed.strip_suffix("/api"))
+        .unwrap_or(trimmed);
+    let path = if models { "tags" } else { "chat" };
+    if root == trimmed && trimmed.ends_with("/api") {
+        format!("{trimmed}/{path}")
+    } else {
+        format!("{root}/api/{path}")
+    }
 }
 fn embeddings_endpoint(base: &str) -> String {
     endpoint_for_path(base, "embeddings")
@@ -6967,7 +7146,7 @@ fn auth_headers(
         Some(crate::config::AuthPlacement::ApiKey) => request.header("api-key", token),
         Some(crate::config::AuthPlacement::XApiKey) => request.header("x-api-key", token),
         Some(crate::config::AuthPlacement::Default) | None => match format {
-            ApiFormat::OpenAi => request.bearer_auth(token),
+            ApiFormat::OpenAi | ApiFormat::Ollama => request.bearer_auth(token),
             ApiFormat::Anthropic => request.header("x-api-key", token),
         },
     };
@@ -10995,6 +11174,57 @@ mod tests {
         )
     }
 
+    #[derive(Clone)]
+    struct OllamaMockState {
+        requests: Arc<Mutex<Vec<Value>>>,
+        tags_requests: Arc<Mutex<usize>>,
+        content_type: &'static str,
+        stream_body: &'static [u8],
+        nonstream_body: &'static [u8],
+    }
+
+    async fn mock_ollama_chat(
+        State(mock): State<OllamaMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        mock.requests.lock().unwrap().push(body.clone());
+        let bytes = if body.get("stream").and_then(Value::as_bool) == Some(true) {
+            mock.stream_body
+        } else {
+            mock.nonstream_body
+        };
+        let chunks = bytes
+            .chunks(11)
+            .map(|chunk| Ok::<_, std::convert::Infallible>(bytes::Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        Response::builder()
+            .header(header::CONTENT_TYPE, mock.content_type)
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .unwrap()
+    }
+
+    async fn mock_ollama_tags(State(mock): State<OllamaMockState>) -> Json<Value> {
+        *mock.tags_requests.lock().unwrap() += 1;
+        Json(json!({"models":[{"name":"qwen-local"}]}))
+    }
+
+    async fn start_ollama_mock(mock: OllamaMockState) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/api/chat", post(mock_ollama_chat))
+                    .route("/api/tags", get(mock_ollama_tags))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
     fn combo_provider(
         id: &str,
         name: &str,
@@ -11200,6 +11430,222 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ollama_chat_route_maps_requests_and_relays_ndjson_as_openai_sse() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let tags_requests = Arc::new(Mutex::new(0));
+        let mock = OllamaMockState {
+            requests: requests.clone(),
+            tags_requests: tags_requests.clone(),
+            content_type: "application/x-ndjson",
+            stream_body: b"{\"model\":\"qwen-local\",\"message\":{\"role\":\"assistant\",\"content\":\"hello \"},\"done\":false}\n{\"model\":\"qwen-local\",\"message\":{\"role\":\"assistant\",\"content\":\"world\"},\"done\":false}\n{\"model\":\"qwen-local\",\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":7,\"eval_count\":2}",
+            nonstream_body: b"{\"model\":\"qwen-local\",\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":7,\"eval_count\":2,\"message\":{\"role\":\"assistant\",\"content\":\"nonstream hello\"}}",
+        };
+        let (base_url, upstream) = start_ollama_mock(mock).await;
+        let config = AppConfig {
+            providers: vec![combo_provider(
+                "p-ollama",
+                "Local Ollama",
+                &base_url,
+                ApiFormat::Ollama,
+                "ollama-local",
+                "qwen-local",
+            )],
+            max_attempts: 1,
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let preflight = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/p-ollama/test",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::OK);
+        let preflight = response_json(preflight).await;
+        assert_eq!(preflight["ok"], true);
+        assert_eq!(preflight["status"], 200);
+        assert_eq!(preflight["receipt"]["probe_kind"], "models_endpoint");
+        assert_eq!(*tags_requests.lock().unwrap(), 1);
+
+        let streamed = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"ollama-local",
+                    "messages":[{"role":"user","content":"hello"}],
+                    "temperature":0.25,
+                    "max_completion_tokens":24,
+                    "stream":true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(streamed.status(), StatusCode::OK);
+        assert!(
+            streamed
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        let streamed = axum::body::to_bytes(streamed.into_body(), 32_768)
+            .await
+            .unwrap();
+        let streamed = String::from_utf8(streamed.to_vec()).unwrap();
+        assert!(streamed.contains("\"content\":\"hello \""));
+        assert!(streamed.contains("\"content\":\"world\""));
+        assert!(streamed.contains("\"finish_reason\":\"stop\""));
+        assert!(streamed.contains("\"prompt_tokens\":7"));
+        assert!(streamed.contains("\"completion_tokens\":2"));
+        assert_eq!(streamed.matches("data: [DONE]").count(), 1);
+
+        let completed = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"ollama-local",
+                    "messages":[{"role":"user","content":"hello"}],
+                    "stream":false
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), StatusCode::OK);
+        let completed = response_json(completed).await;
+        assert_eq!(completed["object"], "chat.completion");
+        assert_eq!(completed["model"], "ollama-local");
+        assert_eq!(
+            completed["choices"][0]["message"]["content"],
+            "nonstream hello"
+        );
+        assert_eq!(completed["usage"]["prompt_tokens"], 7);
+        assert_eq!(completed["usage"]["completion_tokens"], 2);
+        assert_eq!(completed["usage"]["total_tokens"], 9);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["model"], "qwen-local");
+        assert_eq!(
+            requests[0]["messages"],
+            json!([{"role":"user","content":"hello"}])
+        );
+        assert_eq!(requests[0]["options"]["temperature"], 0.25);
+        assert_eq!(requests[0]["options"]["num_predict"], 24);
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], false);
+        drop(requests);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_invalid_ndjson_marks_the_stream_attempt_failed() {
+        let mock = OllamaMockState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            tags_requests: Arc::new(Mutex::new(0)),
+            content_type: "application/x-ndjson",
+            stream_body: b"{not-json",
+            nonstream_body: b"{}",
+        };
+        let (base_url, upstream) = start_ollama_mock(mock).await;
+        let config = AppConfig {
+            providers: vec![combo_provider(
+                "p-ollama-broken",
+                "Ollama broken stream mock",
+                &base_url,
+                ApiFormat::Ollama,
+                "ollama-broken",
+                "qwen-local",
+            )],
+            max_attempts: 1,
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"ollama-broken",
+                    "messages":[{"role":"user","content":"hello"}],
+                    "stream":true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(response.into_body(), 32_768)
+                .await
+                .is_err()
+        );
+
+        let analytics = state.analytics("all").await.unwrap();
+        assert_eq!(analytics["summary"]["requests"], 1);
+        assert_eq!(analytics["summary"]["succeeded"], 0);
+        assert_eq!(analytics["summary"]["failed"], 1);
+        let recent = state.recent_events().await;
+        assert_eq!(recent[0].outcome, "failure");
+        assert_eq!(recent[0].failure_kind.as_deref(), Some("stream_error"));
+        assert!(!recent[0].input_tokens_reported);
+        assert!(!recent[0].output_tokens_reported);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_chat_route_rejects_html_streams_without_forwarding_the_body() {
+        let mock = OllamaMockState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            tags_requests: Arc::new(Mutex::new(0)),
+            content_type: "text/html; charset=utf-8",
+            stream_body: b"<html>proxy login page</html>",
+            nonstream_body: b"{}",
+        };
+        let (base_url, upstream) = start_ollama_mock(mock).await;
+        let config = AppConfig {
+            providers: vec![combo_provider(
+                "p-ollama-html",
+                "Ollama HTML mock",
+                &base_url,
+                ApiFormat::Ollama,
+                "ollama-html",
+                "qwen-local",
+            )],
+            max_attempts: 1,
+            ..AppConfig::default()
+        };
+        let response = app(AppState::test_with_config(
+            config,
+            std::path::PathBuf::new(),
+        ))
+        .oneshot(json_request(
+            "POST",
+            "/v1/chat/completions",
+            &json!({
+                "model":"ollama-html",
+                "messages":[{"role":"user","content":"hello"}],
+                "stream":true
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("proxy login page"));
+        assert!(body.contains("non-NDJSON response"));
+        upstream.abort();
     }
 
     #[tokio::test]

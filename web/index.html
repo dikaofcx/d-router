@@ -283,8 +283,8 @@
       <div class="dialog-head"><div><h2 id="provider-dialog-title">Add a provider lane</h2><p>One lane can map several public model names to upstream IDs.</p></div><button class="icon-button close-dialog" type="button" aria-label="Close dialog">×</button></div>
       <div class="form-grid">
         <label>Display name<input name="name" required maxlength="80" placeholder="e.g. OpenAI primary"></label>
-        <label>Wire format<select name="format"><option value="open_ai">OpenAI-compatible</option><option value="anthropic">Anthropic Messages</option></select></label>
-        <label class="span-two">Base URL<input name="base_url" type="url" required placeholder="https://api.example.com/v1"><small>Use HTTPS for remote providers. Credentials in URLs are rejected.</small></label>
+        <label>Wire format<select name="format"><option value="open_ai">OpenAI-compatible</option><option value="anthropic">Anthropic Messages</option><option value="ollama">Ollama native · POST /api/chat</option></select></label>
+        <label class="span-two">Base URL<input name="base_url" type="url" required placeholder="https://api.example.com/v1"><small>Use HTTPS for remote providers. Native Ollama uses the server root, such as http://localhost:11434. Credentials in URLs are rejected.</small></label>
         <label>Fallback tier<select name="tier"><option value="subscription">Subscription</option><option value="cheap">Cheap</option><option value="free">Free</option></select></label>
         <label>Priority<input name="priority" type="number" value="0" min="-100" max="100"><small>Lower number is tried first within a tier.</small></label>
         <label class="check-row"><input name="enabled" type="checkbox" checked><span>Use this provider for routing</span></label>
@@ -292,7 +292,7 @@
         <p id="provider-edit-note" class="helper-note span-two" hidden>Editing changes routing details only. Saved credentials stay untouched; use Accounts to manage API keys. OAuth values remain write-only.</p>
         <fieldset class="auth-descriptor span-two"><legend>Authentication descriptor <span class="optional">OPTIONAL</span></legend>
           <label>Mode source/order<select name="auth_modes"><option value="legacy">Legacy format default</option><option value="none">No auth</option><option value="api_key">API key only</option><option value="oauth">OAuth only</option><option value="api_key,oauth">API key, then OAuth</option><option value="oauth,api_key">OAuth, then API key</option></select></label>
-          <label>Credential placement<select name="auth_placement"><option value="default">Format default</option><option value="bearer">Bearer</option><option value="raw_authorization">Raw Authorization</option><option value="api_key">api-key</option><option value="x_api_key">x-api-key</option></select><small>Only typed placements are available. Legacy keeps the existing OpenAI bearer or Anthropic x-api-key behavior.</small></label>
+          <label>Credential placement<select name="auth_placement"><option value="default">Format default</option><option value="bearer">Bearer</option><option value="raw_authorization">Raw Authorization</option><option value="api_key">api-key</option><option value="x_api_key">x-api-key</option></select><small>Only typed placements are available. Legacy uses OpenAI/Ollama bearer auth and Anthropic x-api-key; local Ollama usually needs no key.</small></label>
           <p class="helper-note span-two">Explicit modes are validated before saving and again before refresh/request. Empty modes means no-auth; it cannot store or send credentials.</p>
         </fieldset>
         <div id="provider-credential-fields" class="provider-credential-fields span-two">

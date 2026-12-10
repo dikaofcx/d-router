@@ -1,5 +1,5 @@
 use crate::translate::MAX_RESPONSES_REASONING_BYTES;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -19,12 +19,13 @@ pub enum StreamMode {
     AnthropicPassthrough { model: String },
 }
 
-pub fn relay<S>(
+pub fn relay<S, E>(
     upstream: S,
     mode: StreamMode,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
 where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
 {
     let state = RelayState {
         upstream: Box::pin(upstream),
@@ -52,6 +53,283 @@ where
             }
         }
     })
+}
+
+const MAX_OLLAMA_NDJSON_LINE_BYTES: usize = 1024 * 1024;
+
+struct OllamaRelayState<S, F> {
+    upstream: Pin<Box<S>>,
+    translator: OllamaNdjsonTranslator,
+    on_terminal: Option<F>,
+    ended: bool,
+}
+
+/// Incrementally translate Ollama's native `/api/chat` NDJSON stream into OpenAI Chat SSE.
+/// Invalid records are surfaced as stream errors and are never forwarded as assistant text.
+pub fn relay_ollama<S, F, Fut>(
+    upstream: S,
+    model: String,
+    on_terminal: F,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    F: FnOnce(Result<TokenUsage, String>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let state = OllamaRelayState {
+        upstream: Box::pin(upstream),
+        translator: OllamaNdjsonTranslator::new(model),
+        on_terminal: Some(on_terminal),
+        ended: false,
+    };
+    stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(output) = state.translator.outputs.pop_front() {
+                return Some((Ok(Bytes::from(output)), state));
+            }
+            if state.ended {
+                return None;
+            }
+            match state.upstream.next().await {
+                Some(Ok(chunk)) => {
+                    if let Err(message) = state.translator.push(&chunk) {
+                        state.ended = true;
+                        run_ollama_terminal_callback(&mut state, Err(message.to_owned())).await;
+                        return Some((Err(io::Error::other(message)), state));
+                    }
+                    if state.translator.done {
+                        state.ended = true;
+                        let usage = state.translator.usage;
+                        run_ollama_terminal_callback(&mut state, Ok(usage)).await;
+                    }
+                }
+                Some(Err(error)) => {
+                    state.ended = true;
+                    let message = error.to_string();
+                    run_ollama_terminal_callback(&mut state, Err(message.clone())).await;
+                    return Some((Err(io::Error::other(message)), state));
+                }
+                None => {
+                    if let Err(message) = state.translator.finish() {
+                        state.ended = true;
+                        run_ollama_terminal_callback(&mut state, Err(message.to_owned())).await;
+                        return Some((Err(io::Error::other(message)), state));
+                    }
+                    if !state.translator.done {
+                        state.ended = true;
+                        let message = "Ollama NDJSON stream ended before a done=true record";
+                        run_ollama_terminal_callback(&mut state, Err(message.to_owned())).await;
+                        return Some((Err(io::Error::other(message)), state));
+                    }
+                    state.ended = true;
+                    let usage = state.translator.usage;
+                    run_ollama_terminal_callback(&mut state, Ok(usage)).await;
+                }
+            }
+        }
+    })
+}
+
+async fn run_ollama_terminal_callback<S, F, Fut>(
+    state: &mut OllamaRelayState<S, F>,
+    result: Result<TokenUsage, String>,
+) where
+    F: FnOnce(Result<TokenUsage, String>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    if let Some(callback) = state.on_terminal.take() {
+        callback(result).await;
+    }
+}
+
+struct OllamaNdjsonTranslator {
+    buffer: BytesMut,
+    outputs: VecDeque<String>,
+    id: String,
+    created: u64,
+    model: String,
+    usage: TokenUsage,
+    started: bool,
+    done: bool,
+}
+
+impl OllamaNdjsonTranslator {
+    fn new(model: String) -> Self {
+        Self {
+            buffer: BytesMut::new(),
+            outputs: VecDeque::new(),
+            id: format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default(),
+            model,
+            usage: TokenUsage::default(),
+            started: false,
+            done: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
+        if self.done {
+            return Ok(());
+        }
+        let mut remaining = chunk;
+        while !remaining.is_empty() {
+            if let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
+                if self.buffer.len().saturating_add(newline) > MAX_OLLAMA_NDJSON_LINE_BYTES {
+                    return Err("Ollama NDJSON record exceeded the 1 MiB line limit");
+                }
+                self.buffer.extend_from_slice(&remaining[..newline]);
+                let line = std::mem::take(&mut self.buffer);
+                remaining = &remaining[newline + 1..];
+                self.process_line(&line)?;
+                if self.done {
+                    return Ok(());
+                }
+            } else {
+                if self.buffer.len().saturating_add(remaining.len()) > MAX_OLLAMA_NDJSON_LINE_BYTES
+                {
+                    return Err("Ollama NDJSON record exceeded the 1 MiB line limit");
+                }
+                self.buffer.extend_from_slice(remaining);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), &'static str> {
+        if self.done || self.buffer.is_empty() {
+            return Ok(());
+        }
+        let line = std::mem::take(&mut self.buffer);
+        self.process_line(&line)
+    }
+
+    fn process_line(&mut self, line: &[u8]) -> Result<(), &'static str> {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_slice(line)
+            .map_err(|_| "Ollama stream contains a malformed or non-JSON record")?;
+        if !value.is_object() {
+            return Err("Ollama stream record must be a JSON object");
+        }
+        for (field, item) in value.as_object().unwrap() {
+            if !matches!(
+                field.as_str(),
+                "model"
+                    | "created_at"
+                    | "message"
+                    | "done"
+                    | "done_reason"
+                    | "total_duration"
+                    | "load_duration"
+                    | "prompt_eval_count"
+                    | "prompt_eval_cached_count"
+                    | "prompt_eval_duration"
+                    | "eval_count"
+                    | "eval_duration"
+                    | "context"
+            ) && !item.is_null()
+            {
+                return Err("Ollama stream record contains an unsupported field");
+            }
+        }
+        if value.get("error").is_some() {
+            return Err("Ollama stream returned an application-level error");
+        }
+        let done = value
+            .get("done")
+            .and_then(Value::as_bool)
+            .ok_or("Ollama stream record is missing a boolean done field")?;
+        if done {
+            let finish_reason = crate::ollama::openai_finish_reason(value.get("done_reason"))?;
+            let prompt_tokens = crate::ollama::ollama_reported_count(&value, "prompt_eval_count")?;
+            let cached_prompt_tokens =
+                crate::ollama::ollama_reported_count(&value, "prompt_eval_cached_count")?;
+            let completion_tokens = crate::ollama::ollama_reported_count(&value, "eval_count")?;
+            crate::ollama::validate_cached_prompt_tokens(prompt_tokens, cached_prompt_tokens)?;
+            if let Some(message) = value.get("message") {
+                let message = message
+                    .as_object()
+                    .ok_or("Ollama terminal stream message must be an object")?;
+                self.push_message(message)?;
+            }
+            self.usage = TokenUsage {
+                input_tokens: prompt_tokens.unwrap_or_default(),
+                output_tokens: completion_tokens.unwrap_or_default(),
+                input_tokens_reported: prompt_tokens.is_some(),
+                output_tokens_reported: completion_tokens.is_some(),
+                cached_input_tokens: cached_prompt_tokens,
+                ..TokenUsage::default()
+            };
+            if !self.started {
+                self.push_chunk(json!({"role":"assistant"}));
+                self.started = true;
+            }
+            self.push_terminal_chunk(finish_reason);
+            self.outputs.push_back("data: [DONE]\n\n".to_owned());
+            self.done = true;
+            return Ok(());
+        }
+
+        let message = value
+            .get("message")
+            .and_then(Value::as_object)
+            .ok_or("Ollama stream record is missing its message object")?;
+        self.push_message(message)
+    }
+
+    fn push_message(
+        &mut self,
+        message: &serde_json::Map<String, Value>,
+    ) -> Result<(), &'static str> {
+        let content = crate::ollama::ollama_assistant_text(message)?;
+        if !self.started {
+            self.push_chunk(json!({"role":"assistant"}));
+            self.started = true;
+        }
+        if !content.is_empty() {
+            self.push_chunk(json!({"content":content}));
+        }
+        Ok(())
+    }
+
+    fn push_chunk(&mut self, delta: Value) {
+        let value = json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index":0,"delta":delta,"finish_reason":null}]
+        });
+        self.outputs.push_back(format!("data: {value}\n\n"));
+    }
+
+    fn push_terminal_chunk(&mut self, finish_reason: &str) {
+        let mut value = json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index":0,"delta":{},"finish_reason":finish_reason}]
+        });
+        if let Some(usage) = crate::ollama::openai_usage_from_ollama(
+            self.usage
+                .input_tokens_reported
+                .then_some(self.usage.input_tokens),
+            self.usage
+                .output_tokens_reported
+                .then_some(self.usage.output_tokens),
+            self.usage.cached_input_tokens,
+        ) {
+            value["usage"] = usage;
+        }
+        self.outputs.push_back(format!("data: {value}\n\n"));
+    }
 }
 
 pub fn relay_legacy<S>(
@@ -2879,6 +3157,184 @@ mod tests {
 
         let error = relay.next().await.unwrap().unwrap_err();
         assert!(error.to_string().contains("input limit"));
+        assert!(relay.next().await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod ollama_relay_tests {
+    use super::*;
+
+    fn openai_chunks(output: &[u8]) -> Vec<Value> {
+        String::from_utf8(output.to_vec())
+            .unwrap()
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn ollama_ndjson_fragments_and_terminal_record_map_to_openai_sse() {
+        let input = b"{\"model\":\"qwen\",\"message\":{\"role\":\"assistant\",\"content\":\"hello \"},\"done\":false}\n{\"model\":\"qwen\",\"message\":{\"role\":\"assistant\",\"content\":\"world\"},\"done\":false}\n{\"model\":\"qwen\",\"done\":true,\"done_reason\":\"length\",\"prompt_eval_count\":12,\"prompt_eval_cached_count\":7,\"eval_count\":4}";
+        let chunks = input
+            .chunks(3)
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut relay = Box::pin(relay_ollama(
+            stream::iter(chunks),
+            "public-alias".to_owned(),
+            move |terminal| async move { sender.send(terminal.unwrap()).unwrap() },
+        ));
+        let mut output = Vec::new();
+        while let Some(chunk) = relay.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+
+        let text = String::from_utf8(output.clone()).unwrap();
+        assert_eq!(text.matches("data: [DONE]").count(), 1);
+        let events = openai_chunks(&output);
+        assert_eq!(events[0]["model"], "public-alias");
+        assert_eq!(events[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(events[1]["choices"][0]["delta"]["content"], "hello ");
+        assert_eq!(events[2]["choices"][0]["delta"]["content"], "world");
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "length");
+        assert_eq!(terminal["choices"][0]["delta"], json!({}));
+        assert_eq!(terminal["usage"]["prompt_tokens"], 12);
+        assert_eq!(terminal["usage"]["completion_tokens"], 4);
+        assert_eq!(terminal["usage"]["total_tokens"], 16);
+        assert_eq!(
+            terminal["usage"]["prompt_tokens_details"]["cached_tokens"],
+            7
+        );
+        assert_eq!(
+            receiver.await.unwrap(),
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+                cached_input_tokens: Some(7),
+                ..TokenUsage::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_ndjson_rejects_html_and_malformed_json_without_forwarding_them() {
+        for input in [b"<html>proxy page</html>".as_slice(), b"{not-json"] {
+            let chunks = vec![Ok::<_, reqwest::Error>(Bytes::copy_from_slice(input))];
+            let mut relay = Box::pin(relay_ollama(
+                stream::iter(chunks),
+                "model".to_owned(),
+                |_| async {},
+            ));
+            let error = relay.next().await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("malformed or non-JSON"));
+            assert!(relay.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_terminal_record_text_is_preserved_and_missing_usage_stays_unknown() {
+        let input =
+            b"{\"done\":true,\"message\":{\"role\":\"assistant\",\"content\":\"final text\"}}";
+        let chunks = vec![Ok::<_, reqwest::Error>(Bytes::copy_from_slice(input))];
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut relay = Box::pin(relay_ollama(
+            stream::iter(chunks),
+            "model".to_owned(),
+            move |terminal| async move { sender.send(terminal.unwrap()).unwrap() },
+        ));
+        let mut output = Vec::new();
+        while let Some(chunk) = relay.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+        let events = openai_chunks(&output);
+        assert_eq!(events[1]["choices"][0]["delta"]["content"], "final text");
+        assert_eq!(
+            events.last().unwrap()["choices"][0]["finish_reason"],
+            "stop"
+        );
+        assert!(events.last().unwrap().get("usage").is_none());
+        assert_eq!(
+            receiver.await.unwrap(),
+            TokenUsage {
+                input_tokens_reported: false,
+                output_tokens_reported: false,
+                ..TokenUsage::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_ndjson_rejects_malformed_usage_and_finish_reasons() {
+        for input in [
+            b"{\"done\":true,\"prompt_eval_count\":\"2\"}".as_slice(),
+            b"{\"done\":true,\"eval_count\":-1}".as_slice(),
+            b"{\"done\":true,\"prompt_eval_count\":2,\"prompt_eval_cached_count\":3}".as_slice(),
+            b"{\"done\":true,\"prompt_eval_cached_count\":\"2\"}".as_slice(),
+            b"{\"done\":true,\"done_reason\":7}".as_slice(),
+            b"{\"done\":true,\"done_reason\":\"tool_calls\"}".as_slice(),
+            b"{\"done\":true,\"done_reason\":\"unknown\"}".as_slice(),
+        ] {
+            let chunks = vec![Ok::<_, reqwest::Error>(Bytes::copy_from_slice(input))];
+            let mut relay = Box::pin(relay_ollama(
+                stream::iter(chunks),
+                "model".to_owned(),
+                |_| async {},
+            ));
+            let error = relay.next().await.unwrap().unwrap_err();
+            assert!(!error.to_string().contains("[DONE]"));
+            assert!(relay.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_ndjson_requires_done_true_before_emitting_done_sentinel() {
+        let input =
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}";
+        let chunks = vec![Ok::<_, reqwest::Error>(Bytes::copy_from_slice(input))];
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut relay = Box::pin(relay_ollama(
+            stream::iter(chunks),
+            "model".to_owned(),
+            move |terminal| async move { sender.send(terminal).unwrap() },
+        ));
+        let mut output = Vec::new();
+        let mut error = None;
+        while let Some(item) = relay.next().await {
+            match item {
+                Ok(chunk) => output.extend_from_slice(&chunk),
+                Err(problem) => error = Some(problem),
+            }
+        }
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("partial"));
+        assert!(!text.contains("data: [DONE]"));
+        assert!(
+            error
+                .unwrap()
+                .to_string()
+                .contains("before a done=true record")
+        );
+        assert!(receiver.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn ollama_ndjson_enforces_the_per_record_size_limit() {
+        let input = vec![b'x'; MAX_OLLAMA_NDJSON_LINE_BYTES + 1];
+        let chunks = vec![Ok::<_, reqwest::Error>(Bytes::from(input))];
+        let mut relay = Box::pin(relay_ollama(
+            stream::iter(chunks),
+            "model".to_owned(),
+            |_| async {},
+        ));
+        let error = relay.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("1 MiB line limit"));
         assert!(relay.next().await.is_none());
     }
 }

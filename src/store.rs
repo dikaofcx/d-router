@@ -1602,6 +1602,35 @@ impl AppState {
             .saturating_add(usage.output_tokens);
     }
 
+    pub async fn update_stream_failure(&self, request_id: &str, provider: &str, duration_ms: u64) {
+        let db = self.0.usage_db.lock().await;
+        let updated = match update_usage_stream_failure(&db, request_id, provider, duration_ms) {
+            Ok(updated) => updated,
+            Err(error) => {
+                tracing::warn!(%error, "could not persist streaming failure");
+                return;
+            }
+        };
+        drop(db);
+        if updated == 0 {
+            tracing::warn!("stream failure did not match a successful request record");
+            return;
+        }
+
+        let mut metrics = self.0.metrics.lock().await;
+        metrics.succeeded = metrics.succeeded.saturating_sub(1);
+        metrics.failed = metrics.failed.saturating_add(1);
+        if let Some(event) = metrics.recent.iter_mut().find(|event| {
+            event.request_id == request_id
+                && event.provider == provider
+                && event.outcome == "success"
+        }) {
+            event.outcome = "failure".to_owned();
+            event.failure_kind = Some("stream_error".to_owned());
+            event.duration_ms = event.duration_ms.max(duration_ms);
+        }
+    }
+
     pub async fn overview(&self) -> serde_json::Value {
         let cfg = self.config_snapshot().await;
         let fallback_totals = {
@@ -2550,6 +2579,24 @@ fn update_usage_tokens(
             request_id,
             provider,
         ],
+    )
+}
+
+fn update_usage_stream_failure(
+    connection: &Connection,
+    request_id: &str,
+    provider: &str,
+    duration_ms: u64,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE usage_events SET outcome = 'failure', failure_kind = 'stream_error',
+             duration_ms = MAX(duration_ms, ?1)
+         WHERE id = (
+             SELECT id FROM usage_events
+             WHERE request_id = ?2 AND provider = ?3 AND outcome = 'success'
+             ORDER BY id DESC LIMIT 1
+         )",
+        params![to_db_integer(duration_ms), request_id, provider],
     )
 }
 
@@ -5043,6 +5090,50 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_failure_reclassifies_success_without_inventing_usage() {
+        let state = test_state();
+        state
+            .record(UsageEvent {
+                request_id: "broken-stream".to_owned(),
+                attempt_index: 1,
+                at: now_iso(),
+                model: "shared-model".to_owned(),
+                provider: "provider-a".to_owned(),
+                provider_id: "provider-a".to_owned(),
+                account_name: "test-account".to_owned(),
+                upstream_model: "shared-model".to_owned(),
+                outcome: "success".to_owned(),
+                http_status: Some(200),
+                failure_kind: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                input_tokens_reported: false,
+                output_tokens_reported: false,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
+                duration_ms: 42,
+            })
+            .await;
+
+        state
+            .update_stream_failure("broken-stream", "provider-a", 125)
+            .await;
+
+        let analytics = state.analytics("all").await.unwrap();
+        assert_eq!(analytics["summary"]["requests"], 1);
+        assert_eq!(analytics["summary"]["succeeded"], 0);
+        assert_eq!(analytics["summary"]["failed"], 1);
+        assert_eq!(analytics["summary"]["input_tokens"], 0);
+        let recent = state.recent_events().await;
+        assert_eq!(recent[0].outcome, "failure");
+        assert_eq!(recent[0].failure_kind.as_deref(), Some("stream_error"));
+        assert_eq!(recent[0].duration_ms, 125);
+        assert!(!recent[0].input_tokens_reported);
+        assert!(!recent[0].output_tokens_reported);
     }
 
     #[tokio::test]

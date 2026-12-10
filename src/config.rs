@@ -10,6 +10,7 @@ pub enum ApiFormat {
     #[default]
     OpenAi,
     Anthropic,
+    Ollama,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]

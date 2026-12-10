@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.16
+
+- Added a bounded, text-only native Ollama `/api/chat` provider format with `/api/tags` connection preflight, explicit rejection of unsupported request/response semantics, NDJSON-to-OpenAI-SSE streaming, and preserved terminal-record text. Maps `max_completion_tokens` and Ollama prompt/completion/cached-token usage; absent counts stay unknown.
+- Ollama stream usage is committed only after a valid `done:true` record; malformed or truncated streams are reclassified as failed attempts without fabricating usage.
+- Verified offline/mock: 102 library tests, 392 binary tests (including Ollama route/adapter coverage), 63 frontend tests, formatting, locked all-target check, strict Clippy, JavaScript syntax, diff checks, and all inherited `dist/` hashes. The built v0.1.16 binary completed a live Gemini 3.5 Flash Lite request with HTTP 200 and assistant text `OK`; this verifies live provider routing, not Ollama compatibility. No Ollama binary/server was available, so Ollama remains mock-tested only.
+
 ## v0.1.15
 
 - For non-streaming Chat Completions requests, aggregate forced OpenAI-compatible SSE (`Content-Type: text/event-stream`) into one JSON response while retaining choices, text/reasoning, fragmented tool calls and IDs, finish reasons, and usage.

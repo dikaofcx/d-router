@@ -257,7 +257,7 @@
 
   function providerMarkup(provider) {
     const tier = escapeHtml(provider.tier);
-    const format = provider.format === 'anthropic' ? 'Anthropic Messages' : 'OpenAI-compatible';
+    const format = provider.format === 'anthropic' ? 'Anthropic Messages' : (provider.format === 'ollama' ? 'Ollama native' : 'OpenAI-compatible');
     const models = (provider.models || []).map((m) => `<span class="model-chip" title="${escapeHtml(m.alias)} → ${escapeHtml(m.upstream)}">${escapeHtml(m.alias)}</span>`).join('');
     const initials = escapeHtml((provider.name || 'P').slice(0, 1).toUpperCase());
     const configuredAuth = provider.has_api_key || provider.oauth_enabled || provider.oauth_configured;
@@ -272,7 +272,7 @@
       <div class="provider-models">${models || '<span class="model-chip">no models</span>'}</div>
       <div class="tier-cell"><span class="tier-mark ${tier}"></span>${tier} · priority ${Number(provider.priority || 0)}</div>
       <div class="provider-status ${statusClass}" title="${escapeHtml(statusTitle)}"><span>${escapeHtml(statusText)}</span>${quotaMarkup(provider.quota_status)}</div>
-      <div class="provider-actions"><button class="mini-button edit-provider" type="button" data-id="${escapeHtml(provider.id)}">Edit</button>${provider.oauth_configured ? `<button class="mini-button authorize-provider" type="button" data-id="${escapeHtml(provider.id)}">${provider.oauth_enabled ? 'Reconnect' : 'Authorize'}</button>` : ''}<button class="mini-button manage-accounts" type="button" data-id="${escapeHtml(provider.id)}">Accounts · ${(provider.accounts || []).length}</button>${provider.format !== 'anthropic' ? `<button class="mini-button discover-models" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Discover models for ${escapeHtml(provider.name)}">Discover</button>` : ''}<button class="mini-button test-provider" type="button" data-id="${escapeHtml(provider.id)}">Test</button><button class="mini-button danger remove-provider" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Remove ${escapeHtml(provider.name)}">Remove</button></div>
+      <div class="provider-actions"><button class="mini-button edit-provider" type="button" data-id="${escapeHtml(provider.id)}">Edit</button>${provider.oauth_configured ? `<button class="mini-button authorize-provider" type="button" data-id="${escapeHtml(provider.id)}">${provider.oauth_enabled ? 'Reconnect' : 'Authorize'}</button>` : ''}<button class="mini-button manage-accounts" type="button" data-id="${escapeHtml(provider.id)}">Accounts · ${(provider.accounts || []).length}</button>${provider.format === 'open_ai' ? `<button class="mini-button discover-models" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Discover models for ${escapeHtml(provider.name)}">Discover</button>` : ''}<button class="mini-button test-provider" type="button" data-id="${escapeHtml(provider.id)}">Test</button><button class="mini-button danger remove-provider" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Remove ${escapeHtml(provider.name)}">Remove</button></div>
     </article>`;
   }
 

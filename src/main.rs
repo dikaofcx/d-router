@@ -7,6 +7,7 @@ mod images;
 mod native_prompt;
 mod network;
 mod oauth;
+mod ollama;
 mod quota;
 mod server;
 mod store;

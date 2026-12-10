@@ -6,7 +6,7 @@
 
 ## Mulai
 
-Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.15 tersedia; perintah instalasi di bawah mengambil paket v0.1.15 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK; CI tidak menjalankan binary itu di perangkat Termux sungguhan.
+Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Perintah instalasi di bawah menggunakan versi v0.1.16 dan mengambil paket prebuilt untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK; CI tidak menjalankan binary itu di perangkat Termux sungguhan.
 
 Saat startup, konfigurasi yang dimuat diperiksa untuk konflik ID, alias model, capability duplikat, dan target combo yang bermasalah. Temuan dicatat sebagai warning berurutan; D-router tidak mengubah file config atau menghentikan startup, dan pemeriksaan ini tidak menghubungi provider.
 
@@ -23,43 +23,43 @@ Di Windows, jalankan `d-router.exe update`. Perintah ini tidak mengubah konfigur
 ### Termux ARM64 (aarch64)
 
 ```bash
-pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.15 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
+pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.16 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
 ```
 
 ### Linux x86_64
 
 ```bash
-v=0.1.15; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
+v=0.1.16; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
 ```
 
 ### Linux ARM64 (aarch64)
 
 ```bash
-v=0.1.15; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
+v=0.1.16; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
 ```
 
 ### Windows x86_64
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.15'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.16'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
 ```
 
 ### Windows ARM64 (aarch64)
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.15'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.16'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
 ```
 
 ### macOS Intel (x86_64)
 
 ```bash
-v=0.1.15; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
+v=0.1.16; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
 ```
 
 ### macOS Apple Silicon (aarch64)
 
 ```bash
-v=0.1.15; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
+v=0.1.16; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
 ```
 
 Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.
@@ -92,7 +92,7 @@ Tanpa argumen database kedua, restore memakai path dari `D_ROUTER_USAGE_DB` atau
 
 Perintah `d-router doctor` memeriksa konfigurasi, bind/auth, dan readiness SQLite secara offline. Perintah ini hanya membaca file config dan membuka database yang sudah ada secara read-only; tidak membuat database, mengubah file, atau menghubungi provider. Exit code non-zero berarti ada masalah yang memblokir. Endpoint admin `GET /api/doctor` mengembalikan report JSON serupa dan memakai kontrol akses admin yang sama dengan dashboard.
 
-**Test connection** hanya melakukan GET non-inference ke `/models`; tidak ada prompt yang dikirim dan body respons provider tidak diteruskan ke UI. Bila OAuth mendapat 401/403, D-router mencoba refresh token lalu mengulang GET paling banyak satu kali. API key tidak di-retry. Hasil mempertahankan `ok`, `status`, dan `message` untuk kompatibilitas UI, dengan kategori serta status retry tambahan.
+**Test connection** hanya melakukan GET non-inference ke `/models` untuk format OpenAI-compatible/Anthropic, atau `/api/tags` untuk Ollama native; tidak ada prompt yang dikirim dan body respons provider tidak diteruskan ke UI. Bila OAuth mendapat 401/403, D-router mencoba refresh token lalu mengulang GET paling banyak satu kali. API key tidak di-retry. Hasil mempertahankan `ok`, `status`, dan `message` untuk kompatibilitas UI, dengan kategori serta status retry tambahan.
 
 Untuk provider yang mendukung RFC 8628, OAuth Device Authorization dapat dimulai dari dashboard: D-router menampilkan verification URL dan user code, lalu melakukan polling dan menyediakan tombol cancel. Device code tetap berada di server; flow dibatasi 64 state aktif, TTL 30 menit, interval polling 1–60 detik, dan maksimum 600 request token. Poll bersamaan dicegah; cancel yang menang sebelum batas commit menghapus flow saat token endpoint sedang dipanggil, dan token yang kembali setelah flow dibatalkan atau kedaluwarsa tidak disimpan. Jika respons token menyertakan `expires_in`, nilainya harus integer positif; field yang tidak ada tetap diterima. Ini mekanisme generik, bukan OIDC atau adapter provider tertentu; belum ada provider-live test.
 
@@ -122,6 +122,12 @@ Alias publik harus unik di dalam satu provider; spasi di awal dan akhir diabaika
 Sisi kiri adalah nama publik yang dipakai client; sisi kanan adalah ID model di provider. Sufiks setelah `|` menyatakan capability yang didukung: `tools`, `streaming`, `structured_output`, `embeddings`, `images`, atau `reasoning_continuity`. Mapping tanpa sufiks dianggap belum diketahui dan tetap menjadi kandidat fallback; `| -` menyatakan daftar capability kosong. Saat request memerlukan capability tertentu, mapping yang mendeklarasikan semuanya dicoba lebih dulu, mapping yang diketahui tidak cocok dilewati, dan mapping tanpa deklarasi tetap dapat dipakai sebagai fallback. Untuk reasoning continuity, aturan lebih ketat: hanya mapping yang secara eksplisit mendeklarasikan `reasoning_continuity` pada provider OpenAI-compatible yang eligible. Deklarasi capability lainnya tidak diverifikasi otomatis terhadap provider. Base URL remote harus HTTPS. Provider dengan tier sama dan prioritas sama dirotasi; urutan fallback adalah **Subscription → Cheap → Free**, kemudian nilai prioritas yang lebih kecil dicoba lebih dulu. Maksimal percobaan dapat diatur di dashboard.
 
 Sebelum request chat, test, discovery model, atau pertukaran token OAuth, D-router memeriksa semua alamat hasil DNS dan mengunci koneksi ke alamat yang lolos. Endpoint remote harus mengarah hanya ke IP publik; loopback seperti `http://localhost:11434` tetap diizinkan untuk Ollama lokal, tetapi hostname campuran, IP privat non-loopback, redirect, dan proxy sistem ditolak agar request/kredensial tidak dialihkan ke jaringan internal. Endpoint private di jaringan LAN belum didukung.
+
+### Ollama native `/api/chat` (subset teks terbatas)
+
+Pilih **Ollama native** pada format provider dan masukkan root server, misalnya `http://localhost:11434`. Chat dikirim sebagai `POST /api/chat`; **Test connection** melakukan GET `/api/tags` tanpa inference. Mapping model harus diisi manual—tombol **Discover** hanya tersedia untuk provider OpenAI-compatible. Request teks memetakan role `system`, `user`, dan `assistant` (role `developer` menjadi `system`) serta `temperature`, `top_p`, `max_tokens` atau `max_completion_tokens` → `num_predict` (jika keduanya diisi, nilainya harus sama), `seed`, dan `stop`. Hanya satu completion didukung; streaming Ollama NDJSON diterjemahkan menjadi OpenAI-compatible SSE. Data `done_reason`, `prompt_eval_count`, `prompt_eval_cached_count`, dan `eval_count` dipakai untuk finish reason serta usage. Baris NDJSON dibatasi 1 MiB, dan baris terakhir tanpa newline tetap diterima.
+
+Adapter ini tidak mengklaim parity penuh: tools/function calls, tool history, gambar/modalitas lain, response format/schema, audio, beberapa completion, serta opsi yang tidak dipetakan tidak didukung. Fitur tersebut ditolak, bukan disajikan sebagai hasil teks. Validasi mencakup unit dan mock lokal; itu bukan bukti kompatibilitas dengan setiap model/runtime Ollama.
 
 Setiap provider dapat memiliki beberapa akun kredensial. Dashboard menyediakan **Round-robin** atau **Priority** (angka prioritas lebih kecil dicoba lebih dulu), serta tambah, edit, nonaktifkan, dan hapus akun. API key dan token hanya dapat ditulis—nilai yang tersimpan tidak dikirim kembali ke dashboard atau endpoint admin. HTTP `401`, `402`, `403`, serta `429` tanpa petunjuk kuota yang dikenali memberi cooldown pada akun. Error client berisi frasa quota/rate-limit yang dikenal—termasuk `rate_limit_exceeded`, `tokens per minute`, atau `quota exceeded` pada HTTP `413`/`429`—mengunci hanya pasangan provider/account/alias model itu tanpa mendinginkan akun secara otomatis. Alias lain tetap eligible oleh model lock ini, kecuali snapshot kuota account/provider yang terpisah juga membatasinya. Backoff generik model-scoped mulai 2 detik, berlipat hingga maksimum 5 menit. Untuk kegagalan kuota model-scoped yang dikenali, reset dari header generik `RateLimit-Reset` yang masih fresh dapat dipakai hingga 30 menit; jika reset itu tidak tersedia, `Retry-After` generik tetap dibatasi 5 menit. Reset dari header vendor-specific tidak digunakan untuk lock ini. Error payload biasa seperti HTTP `413` tanpa frasa tersebut tidak dianggap kuota. Config lama dengan `api_key`/`oauth` di level provider tetap dibaca sebagai akun **Default** dan dikonversi hanya saat akun dikelola atau token perlu diperbarui.
 
@@ -264,7 +270,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `POST /api/alerts/webhook/test` | Mengirim event tes sintetis ke tujuan tersimpan; admin token diperlukan |
 | `POST /api/alerts/webhook/send` | Mengirim batch maksimal 25 alert aktif berisi metadata terbatas; admin token diperlukan |
 | `PUT /api/providers/{id}/budget` | Menyimpan cap USD bulanan positif per provider, atau `null` untuk menghapusnya; admin token diperlukan |
-| `POST /api/providers/{id}/test` | Menjalankan GET `/models` tanpa inference; hasil menyertakan receipt sementara berisi provider/account ID, jenis probe, status HTTP, latency, dan waktu UTC. Body provider maupun credential tidak dikembalikan; admin token diperlukan |
+| `POST /api/providers/{id}/test` | Menjalankan GET `/models` tanpa inference, atau GET `/api/tags` untuk Ollama; hasil menyertakan receipt sementara berisi provider/account ID, jenis probe, status HTTP, latency, dan waktu UTC. Body provider maupun credential tidak dikembalikan; admin token diperlukan |
 | `GET /api/model-prices` | Daftar tarif model yang disimpan lokal; admin token diperlukan |
 | `PUT /api/model-prices/{model}` | Membuat atau memperbarui tarif USD input/output per sejuta token; admin token diperlukan |
 | `DELETE /api/model-prices/{model}` | Menghapus tarif model; admin token diperlukan |

@@ -172,13 +172,20 @@ pub fn parse_reported_usage(value: &Value) -> ReportedUsage {
         .or_else(|| value.get("usage"))
         .unwrap_or(value);
     ReportedUsage {
-        input_tokens: first_u64(usage, &["/prompt_tokens", "/input_tokens"]),
-        output_tokens: first_u64(usage, &["/completion_tokens", "/output_tokens"]),
+        input_tokens: first_u64(
+            usage,
+            &["/prompt_tokens", "/input_tokens", "/prompt_eval_count"],
+        ),
+        output_tokens: first_u64(
+            usage,
+            &["/completion_tokens", "/output_tokens", "/eval_count"],
+        ),
         cached_input_tokens: first_u64(
             usage,
             &[
                 "/input_tokens_details/cached_tokens",
                 "/prompt_tokens_details/cached_tokens",
+                "/prompt_eval_cached_count",
                 "/cached_input_tokens",
                 "/cache_read_input_tokens",
                 "/cached_tokens",
@@ -527,6 +534,23 @@ mod tests {
         assert_eq!(parsed.cached_input_tokens, Some(12));
         assert_eq!(parsed.cache_creation_input_tokens, Some(7));
     }
+
+    #[test]
+    fn parses_ollama_eval_counts_without_guessing_missing_values() {
+        let parsed = parse_reported_usage(&serde_json::json!({
+            "model":"qwen-local",
+            "prompt_eval_count":12,
+            "prompt_eval_cached_count":4,
+            "eval_count":5
+        }));
+        assert_eq!(parsed.input_tokens, Some(12));
+        assert_eq!(parsed.output_tokens, Some(5));
+        assert_eq!(parsed.cached_input_tokens, Some(4));
+        let output_only = parse_reported_usage(&serde_json::json!({"eval_count":0}));
+        assert_eq!(output_only.input_tokens, None);
+        assert_eq!(output_only.output_tokens, Some(0));
+    }
+
     #[test]
     fn absent_or_malformed_usage_stays_unknown_but_zero_is_reported() {
         let absent = parse_reported_usage(&serde_json::json!({"usage": {}}));
