@@ -6,6 +6,7 @@
 - Old config files default to 1. New API writes validate the inclusive 1–1,000 range, and updates from older clients that omit the field preserve an existing round-robin value. Rotation cursors are in-memory, independent per combo/capability rank, and reset on combo edit/delete or process restart. The dashboard exposes the control only for round-robin and previews the fallback behavior.
 - Verified offline/mock: 102 library tests, 421 binary tests, 63 frontend tests, Rust formatting, strict all-target Clippy, JavaScript syntax, and `git diff --check` passed. Sticky-limit behavior is mock-tested; no live provider request exercised this feature.
 - Separate live-routing smoke through the local v0.1.21 release binary sent one minimal Gemini request and received HTTP 200 with `OK`; this confirms general routing only, not `sticky_limit`. The Linux x86_64 archive checksum passed, and the extracted package passed health checks and all 16 dashboard-route smoke tests.
+- Published [GitHub Release v0.1.21](https://github.com/dikaofcx/d-router/releases/tag/v0.1.21) from commit `8366fbb056ec918718a933f9fd4e645d0f26c913`; [tag workflow 48659466379](https://github.com/dikaofcx/d-router/actions/runs/48659466379) succeeded after rerunning a cancelled macOS ARM64 job. All six native targets passed CI tests and executable smoke; Linux x86_64 also passed strict Clippy and frontend tests. Termux ARM64 was cross-built and packaged, not run on-device. All seven archives and seven `.sha256` sidecars matched, and all 14 GitHub asset SHA-256 digests were verified.
 
 ## v0.1.20
 
