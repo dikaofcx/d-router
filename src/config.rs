@@ -110,6 +110,12 @@ pub enum ComboStrategy {
     Fusion,
 }
 
+pub const MAX_COMBO_STICKY_LIMIT: u32 = 1_000;
+
+fn default_combo_sticky_limit() -> u32 {
+    1
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelCapability {
@@ -143,6 +149,8 @@ pub struct ModelCombo {
     pub name: String,
     #[serde(default)]
     pub strategy: ComboStrategy,
+    #[serde(default = "default_combo_sticky_limit")]
+    pub sticky_limit: u32,
     pub targets: Vec<ComboTarget>,
 }
 
@@ -151,6 +159,8 @@ pub struct ComboInput {
     pub name: String,
     #[serde(default)]
     pub strategy: ComboStrategy,
+    #[serde(default)]
+    pub sticky_limit: Option<u32>,
     pub targets: Vec<ComboTarget>,
 }
 
@@ -1077,15 +1087,18 @@ mod tests {
 
         assert_eq!(combo.strategy, ComboStrategy::Sequential);
         assert_eq!(input.strategy, ComboStrategy::Sequential);
+        assert_eq!(combo.sticky_limit, 1);
+        assert_eq!(input.sticky_limit, None);
     }
 
     #[test]
     fn session_sticky_combo_strategy_has_a_stable_api_value() {
         let input: ComboInput = serde_json::from_str(
-            r#"{"name":"sticky","strategy":"session_sticky","targets":[{"provider_id":"p","model_alias":"m"}]}"#,
+            r#"{"name":"sticky","strategy":"session_sticky","sticky_limit":3,"targets":[{"provider_id":"p","model_alias":"m"}]}"#,
         )
         .unwrap();
         assert_eq!(input.strategy, ComboStrategy::SessionSticky);
+        assert_eq!(input.sticky_limit, Some(3));
         assert_eq!(
             serde_json::to_value(input.strategy).unwrap(),
             serde_json::json!("session_sticky")

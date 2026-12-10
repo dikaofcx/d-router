@@ -489,6 +489,7 @@ mod tests {
     fn combo(id: &str, name: &str, targets: Vec<ComboTarget>) -> ModelCombo {
         ModelCombo {
             id: id.to_owned(),
+            sticky_limit: 1,
             name: name.to_owned(),
             strategy: ComboStrategy::Sequential,
             targets,

@@ -1,7 +1,7 @@
 use crate::config::{
     AccountSelection, AppConfig, ClientApiAccountRef, ClientApiEndpoint, ClientApiKey,
-    ComboStrategy, CredentialAccount, ModelCapability, ModelCombo, ModelMapping, OAuthConfig,
-    Provider, SettingsInput,
+    ComboStrategy, CredentialAccount, MAX_COMBO_STICKY_LIMIT, ModelCapability, ModelCombo,
+    ModelMapping, OAuthConfig, Provider, SettingsInput,
 };
 use crate::device_oauth::PendingDeviceOAuth;
 use crate::oauth::PendingOAuth;
@@ -25,6 +25,7 @@ use std::{
 use tokio::sync::{Mutex, RwLock};
 
 type OAuthRefreshLockMap = HashMap<(String, String), Weak<Mutex<()>>>;
+type ComboStickyRotationKey = (String, u8);
 const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MODEL_DISCOVERY_CACHE_STALE_GRACE: Duration = Duration::from_secs(300);
 const MODEL_DISCOVERY_CACHE_LIMIT: usize = 256;
@@ -56,6 +57,30 @@ struct SessionStickyTarget {
     provider_id: String,
     model_alias: String,
     last_seen: Instant,
+}
+
+#[derive(Default)]
+struct ComboRotationCursor {
+    index: usize,
+    consecutive_uses: u32,
+}
+
+fn next_combo_rotation_index(
+    cursors: &mut HashMap<ComboStickyRotationKey, ComboRotationCursor>,
+    key: ComboStickyRotationKey,
+    group_len: usize,
+    sticky_limit: u32,
+) -> usize {
+    let cursor = cursors.entry(key).or_default();
+    let current_index = cursor.index % group_len;
+    cursor.consecutive_uses = cursor.consecutive_uses.saturating_add(1);
+    if cursor.consecutive_uses >= sticky_limit.clamp(1, MAX_COMBO_STICKY_LIMIT) {
+        cursor.index = (current_index + 1) % group_len;
+        cursor.consecutive_uses = 0;
+    } else {
+        cursor.index = current_index;
+    }
+    current_index
 }
 
 fn new_session_sticky_hash_key() -> [u8; 32] {
@@ -399,6 +424,7 @@ pub struct InnerState {
     pub config_path: PathBuf,
     usage_db: Mutex<Connection>,
     rotation: Mutex<HashMap<String, usize>>,
+    combo_rotation: Mutex<HashMap<ComboStickyRotationKey, ComboRotationCursor>>,
     cooldowns: Mutex<HashMap<String, ProviderCooldown>>,
     account_cooldowns: Mutex<HashMap<(String, String), ProviderCooldown>>,
     account_model_cooldowns: Mutex<HashMap<(String, String, String), AccountModelCooldown>>,
@@ -491,6 +517,7 @@ impl AppState {
             config_path,
             usage_db: Mutex::new(usage_db),
             rotation: Mutex::new(HashMap::new()),
+            combo_rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             account_model_cooldowns: Mutex::new(HashMap::new()),
@@ -520,6 +547,7 @@ impl AppState {
             config_path,
             usage_db: Mutex::new(open_usage_db(PathBuf::from(":memory:").as_path()).unwrap()),
             rotation: Mutex::new(HashMap::new()),
+            combo_rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             account_model_cooldowns: Mutex::new(HashMap::new()),
@@ -1133,6 +1161,11 @@ impl AppState {
             .lock()
             .await
             .retain(|(combo_id, _), _| combo_id != &id);
+        self.0
+            .combo_rotation
+            .lock()
+            .await
+            .retain(|(combo_id, _), _| combo_id != &id);
         Ok(true)
     }
 
@@ -1147,6 +1180,11 @@ impl AppState {
         self.save_config(cfg).await?;
         self.0
             .session_sticky_targets
+            .lock()
+            .await
+            .retain(|(stored_combo_id, _), _| stored_combo_id != &combo_id);
+        self.0
+            .combo_rotation
             .lock()
             .await
             .retain(|(stored_combo_id, _), _| stored_combo_id != &combo_id);
@@ -1249,6 +1287,7 @@ impl AppState {
             .as_ref()
             .map(|combo| combo.strategy)
             .unwrap_or_default();
+        let combo_sticky_limit = combo.as_ref().map(|combo| combo.sticky_limit).unwrap_or(1);
         let mut all: Vec<(Provider, ModelMapping)> = if let Some(combo) = combo {
             let target_limit = match combo.strategy {
                 ComboStrategy::Strict => 1,
@@ -1443,7 +1482,7 @@ impl AppState {
         if combo_strategy == ComboStrategy::RoundRobin
             && let Some(combo_id) = combo_id
         {
-            let mut rotation = self.0.rotation.lock().await;
+            let mut rotation = self.0.combo_rotation.lock().await;
             let mut index = 0;
             while index < all.len() {
                 let rank = model_capability_rank(&all[index].1, required_capabilities).unwrap_or(0);
@@ -1456,13 +1495,14 @@ impl AppState {
                 }
                 let group_len = end - index;
                 if group_len > 1 {
-                    let key = format!("combo:{combo_id}:capability:{rank}");
-                    let start = *rotation.entry(key.clone()).or_insert(0) % group_len;
+                    let key = (combo_id.clone(), rank);
+                    let start = next_combo_rotation_index(
+                        &mut rotation,
+                        key,
+                        group_len,
+                        combo_sticky_limit,
+                    );
                     all[index..end].rotate_left(start);
-                    let counter = rotation
-                        .get_mut(&key)
-                        .expect("rotation entry was just inserted");
-                    *counter = (*counter + 1) % group_len;
                 }
                 index = end;
             }
@@ -3216,6 +3256,76 @@ mod tests {
     use super::*;
     use crate::config::{ApiFormat, ComboTarget, Tier};
 
+    #[test]
+    fn combo_round_robin_sticky_limit_two_repeats_each_start_twice() {
+        let mut cursors = HashMap::new();
+        let key = ("combo".to_owned(), 0);
+        let starts = (0..5)
+            .map(|_| next_combo_rotation_index(&mut cursors, key.clone(), 2, 2))
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [0, 0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn combo_round_robin_default_sticky_limit_rotates_every_request() {
+        let mut cursors = HashMap::new();
+        let key = ("combo".to_owned(), 0);
+        let starts = (0..4)
+            .map(|_| next_combo_rotation_index(&mut cursors, key.clone(), 2, 1))
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [0, 1, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn combo_round_robin_cursor_resets_when_combo_is_edited_or_deleted() {
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-combo-rotation-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let combo = ModelCombo {
+            id: "sticky-rotation".to_owned(),
+            name: "sticky-rotation".to_owned(),
+            strategy: ComboStrategy::RoundRobin,
+            sticky_limit: 2,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        };
+        let mut config = AppConfig {
+            providers: vec![test_provider("provider-a"), test_provider("provider-b")],
+            combos: vec![combo.clone()],
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config.clone(), config_path.clone());
+        for _ in 0..3 {
+            state.candidates_for_model("sticky-rotation").await;
+        }
+        assert_eq!(
+            state.0.combo_rotation.lock().await[&(combo.id.clone(), 0)].index,
+            1
+        );
+
+        let mut edited = combo.clone();
+        edited.targets.reverse();
+        assert!(state.replace_combo(edited.clone()).await.unwrap());
+        assert!(state.0.combo_rotation.lock().await.is_empty());
+        let after_edit = state.candidates_for_model("sticky-rotation").await;
+        assert_eq!(after_edit.candidates[0].0.id, "provider-b");
+
+        assert!(state.delete_combo(&edited.id).await.unwrap());
+        assert!(state.0.combo_rotation.lock().await.is_empty());
+        config.combos.clear();
+        let _ = config;
+        let _ = std::fs::remove_file(config_path);
+    }
+
     #[tokio::test]
     async fn database_readiness_is_read_only_and_fails_fast_when_database_is_busy() {
         let state = AppState::test_with_config(AppConfig::default(), PathBuf::new());
@@ -3423,6 +3533,7 @@ mod tests {
             config_path: PathBuf::new(),
             usage_db: Mutex::new(open_usage_db(std::path::Path::new(":memory:")).unwrap()),
             rotation: Mutex::new(HashMap::new()),
+            combo_rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             account_model_cooldowns: Mutex::new(HashMap::new()),
@@ -3455,6 +3566,7 @@ mod tests {
             config_path,
             usage_db: Mutex::new(usage_db),
             rotation: Mutex::new(HashMap::new()),
+            combo_rotation: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
             account_cooldowns: Mutex::new(HashMap::new()),
             account_model_cooldowns: Mutex::new(HashMap::new()),
@@ -4258,6 +4370,7 @@ mod tests {
             config.providers.push(test_provider("provider-unknown"));
             config.combos.push(ModelCombo {
                 id: "capability-combo-id".to_owned(),
+                sticky_limit: 1,
                 name: "capability-combo".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: vec![
@@ -4369,6 +4482,7 @@ mod tests {
             config.providers[1].models[0].max_output_tokens = Some(64);
             config.combos.push(ModelCombo {
                 id: "capacity-combo-id".to_owned(),
+                sticky_limit: 1,
                 name: "capacity-combo".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: vec![
@@ -4408,6 +4522,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "combo-1".to_owned(),
+            sticky_limit: 1,
             name: "ordered-combo".to_owned(),
             strategy: ComboStrategy::Sequential,
             targets: vec![
@@ -4444,6 +4559,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "sticky-combo-id".to_owned(),
+            sticky_limit: 1,
             name: "sticky-combo".to_owned(),
             strategy: ComboStrategy::SessionSticky,
             targets: vec![
@@ -4604,6 +4720,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "strict-combo-id".to_owned(),
+            sticky_limit: 1,
             name: "strict-combo".to_owned(),
             strategy: ComboStrategy::Strict,
             targets: vec![
@@ -4690,6 +4807,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "combo-rr".to_owned(),
+            sticky_limit: 1,
             name: "rotating-combo".to_owned(),
             strategy: ComboStrategy::RoundRobin,
             targets: vec![
@@ -4722,6 +4840,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn round_robin_sticky_limit_two_keeps_each_start_for_two_requests() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "combo-rr-sticky-two".to_owned(),
+            sticky_limit: 2,
+            name: "sticky-two-combo".to_owned(),
+            strategy: ComboStrategy::RoundRobin,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+
+        for expected in [
+            ["provider-a", "provider-b"],
+            ["provider-a", "provider-b"],
+            ["provider-b", "provider-a"],
+            ["provider-b", "provider-a"],
+            ["provider-a", "provider-b"],
+        ] {
+            let route = state.candidates_for_model("sticky-two-combo").await;
+            assert_eq!(
+                route
+                    .candidates
+                    .iter()
+                    .map(|(provider, _)| provider.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn smart_combo_uses_recent_reliability_then_success_latency_and_keeps_cold_order() {
         let state = test_state();
         let target_b = ComboTarget {
@@ -4735,18 +4892,21 @@ mod tests {
         state.0.config.write().await.combos = vec![
             ModelCombo {
                 id: "smart-reliable".to_owned(),
+                sticky_limit: 1,
                 name: "smart-reliable".to_owned(),
                 strategy: ComboStrategy::Smart,
                 targets: vec![target_b.clone(), target_a.clone()],
             },
             ModelCombo {
                 id: "smart-fast".to_owned(),
+                sticky_limit: 1,
                 name: "smart-fast".to_owned(),
                 strategy: ComboStrategy::Smart,
                 targets: vec![target_b.clone(), target_a.clone()],
             },
             ModelCombo {
                 id: "smart-cold".to_owned(),
+                sticky_limit: 1,
                 name: "smart-cold".to_owned(),
                 strategy: ComboStrategy::Smart,
                 targets: vec![target_b, target_a],
@@ -4837,6 +4997,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "smart-quota".to_owned(),
+            sticky_limit: 1,
             name: "smart-quota".to_owned(),
             strategy: ComboStrategy::Smart,
             targets: vec![
@@ -4866,6 +5027,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "smart-quota-cooldown".to_owned(),
+            sticky_limit: 1,
             name: "smart-quota-cooldown".to_owned(),
             strategy: ComboStrategy::Smart,
             targets: vec![
@@ -4913,12 +5075,14 @@ mod tests {
         state.0.config.write().await.combos = vec![
             ModelCombo {
                 id: "sequential-quota".to_owned(),
+                sticky_limit: 1,
                 name: "sequential-quota".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: targets.clone(),
             },
             ModelCombo {
                 id: "strict-quota".to_owned(),
+                sticky_limit: 1,
                 name: "strict-quota".to_owned(),
                 strategy: ComboStrategy::Strict,
                 targets,
@@ -4942,6 +5106,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "smart-quota-score".to_owned(),
+            sticky_limit: 1,
             name: "smart-quota-score".to_owned(),
             strategy: ComboStrategy::Smart,
             targets: vec![
@@ -4985,6 +5150,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "smart-quota-unknown".to_owned(),
+            sticky_limit: 1,
             name: "smart-quota-unknown".to_owned(),
             strategy: ComboStrategy::Smart,
             targets: vec![
@@ -5031,6 +5197,7 @@ mod tests {
         let state = test_state();
         state.0.config.write().await.combos.push(ModelCombo {
             id: "combo-concurrent".to_owned(),
+            sticky_limit: 1,
             name: "concurrent-combo".to_owned(),
             strategy: ComboStrategy::RoundRobin,
             targets: vec![

@@ -3,9 +3,10 @@ use crate::{
         AccountInput, AccountSelection, AccountSelectionInput, AccountSummary, ApiFormat,
         AppConfig, AuthCapability, AuthMode, BudgetInput, ClientApiAccountRef, ClientApiEndpoint,
         ClientApiKey, ComboInput, ComboStrategy, ComboTarget, CredentialAccount,
-        MAX_RUNTIME_ENDPOINT_CANDIDATES, ModelCapability, ModelCombo, ModelMapping, OAuthConfig,
-        OAuthGrantType, OAuthRefreshStatus, Provider, ProviderBudgetInput, ProviderInput,
-        ProviderSummary, RuntimeTransportOverlay, SettingsInput, Tier, TokenRequestEncoding,
+        MAX_COMBO_STICKY_LIMIT, MAX_RUNTIME_ENDPOINT_CANDIDATES, ModelCapability, ModelCombo,
+        ModelMapping, OAuthConfig, OAuthGrantType, OAuthRefreshStatus, Provider,
+        ProviderBudgetInput, ProviderInput, ProviderSummary, RuntimeTransportOverlay,
+        SettingsInput, Tier, TokenRequestEncoding,
     },
     device_oauth::{
         DevicePollError, MAX_DEVICE_FLOW_POLLS, PendingDeviceOAuth,
@@ -1975,6 +1976,24 @@ fn validate_combo_input(
     {
         return Err("Combo name conflicts with an existing provider model alias".to_owned());
     }
+    if input
+        .sticky_limit
+        .is_some_and(|limit| !(1..=MAX_COMBO_STICKY_LIMIT).contains(&limit))
+    {
+        return Err(format!(
+            "Round-robin sticky limit must be between 1 and {MAX_COMBO_STICKY_LIMIT} requests"
+        ));
+    }
+    let sticky_limit = if input.strategy == ComboStrategy::RoundRobin {
+        input.sticky_limit.unwrap_or_else(|| {
+            editing_id
+                .and_then(|id| config.combos.iter().find(|combo| combo.id == id))
+                .map(|combo| combo.sticky_limit)
+                .unwrap_or(1)
+        })
+    } else {
+        1
+    };
     let min_targets = if input.strategy == ComboStrategy::Fusion {
         3
     } else {
@@ -2028,6 +2047,7 @@ fn validate_combo_input(
 
     Ok(ModelCombo {
         id: editing_id.map(str::to_owned).unwrap_or_default(),
+        sticky_limit,
         name: name.to_owned(),
         strategy: input.strategy,
         targets,
@@ -11770,6 +11790,7 @@ mod tests {
             ],
             combos: vec![ModelCombo {
                 id: "fusion-combo-id".to_owned(),
+                sticky_limit: 1,
                 name: "fusion-model".to_owned(),
                 strategy: ComboStrategy::Fusion,
                 targets: vec![
@@ -11829,6 +11850,7 @@ mod tests {
             providers: vec![provider],
             combos: vec![ModelCombo {
                 id: "request-scoped-combo".to_owned(),
+                sticky_limit: 1,
                 name: "same-provider-combo".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: vec![
@@ -14232,6 +14254,7 @@ mod tests {
                 providers: vec![provider, backup_provider],
                 combos: vec![ModelCombo {
                     id: "degraded-combo-id".to_owned(),
+                    sticky_limit: 1,
                     name: "degraded-combo".to_owned(),
                     strategy: ComboStrategy::Sequential,
                     targets: vec![
@@ -15862,6 +15885,7 @@ mod tests {
         let fusion = ComboInput {
             name: "too-small-fusion".to_owned(),
             strategy: ComboStrategy::Fusion,
+            sticky_limit: None,
             targets: two_targets.clone(),
         };
         assert!(
@@ -15872,9 +15896,62 @@ mod tests {
         let sequential = ComboInput {
             name: "two-target-sequential".to_owned(),
             strategy: ComboStrategy::Sequential,
+            sticky_limit: None,
             targets: two_targets,
         };
         assert!(validate_combo_input(sequential, &config, None).is_ok());
+    }
+
+    #[test]
+    fn combo_sticky_limit_defaults_validates_and_preserves_legacy_updates() {
+        let base_url = "http://127.0.0.1:1/v1";
+        let mut config = fusion_test_config(base_url);
+        let combo = &mut config.combos[0];
+        combo.name = "existing-round-robin".to_owned();
+        combo.strategy = ComboStrategy::RoundRobin;
+        combo.sticky_limit = 7;
+        let combo_id = combo.id.clone();
+        let targets = combo.targets.clone();
+
+        let create = ComboInput {
+            name: "new-round-robin".to_owned(),
+            strategy: ComboStrategy::RoundRobin,
+            sticky_limit: None,
+            targets: targets.clone(),
+        };
+        assert_eq!(
+            validate_combo_input(create, &config, None)
+                .unwrap()
+                .sticky_limit,
+            1
+        );
+
+        let old_client_update = ComboInput {
+            name: "existing-round-robin".to_owned(),
+            strategy: ComboStrategy::RoundRobin,
+            sticky_limit: None,
+            targets: targets.clone(),
+        };
+        assert_eq!(
+            validate_combo_input(old_client_update, &config, Some(&combo_id))
+                .unwrap()
+                .sticky_limit,
+            7
+        );
+
+        for invalid_limit in [0, MAX_COMBO_STICKY_LIMIT + 1] {
+            let invalid = ComboInput {
+                name: "invalid-sticky-limit".to_owned(),
+                strategy: ComboStrategy::RoundRobin,
+                sticky_limit: Some(invalid_limit),
+                targets: targets.clone(),
+            };
+            assert!(
+                validate_combo_input(invalid, &config, None)
+                    .unwrap_err()
+                    .contains("sticky limit must be between 1")
+            );
+        }
     }
 
     #[tokio::test]
@@ -16158,6 +16235,7 @@ mod tests {
                 providers: vec![nvidia, panel_b],
                 combos: vec![ModelCombo {
                     id: "fusion-account-fallback-id".to_owned(),
+                    sticky_limit: 1,
                     name: "fusion-account-fallback".to_owned(),
                     strategy: ComboStrategy::Fusion,
                     targets: vec![
@@ -16305,6 +16383,7 @@ mod tests {
                 ],
                 combos: vec![ModelCombo {
                     id: "sticky-combo-id".to_owned(),
+                    sticky_limit: 1,
                     name: "sticky-combo".to_owned(),
                     strategy: ComboStrategy::SessionSticky,
                     targets: vec![
@@ -16420,6 +16499,7 @@ mod tests {
                 &base_url,
                 vec![ModelCombo {
                     id: "combo-1".to_owned(),
+                    sticky_limit: 1,
                     name: "named-combo".to_owned(),
                     strategy: ComboStrategy::Sequential,
                     targets: combo_targets(),
@@ -16543,6 +16623,7 @@ mod tests {
                 ],
                 combos: vec![ModelCombo {
                     id: "stream-combo-id".to_owned(),
+                    sticky_limit: 1,
                     name: "stream-combo".to_owned(),
                     strategy: ComboStrategy::Sequential,
                     targets: vec![
@@ -16720,6 +16801,7 @@ mod tests {
             ],
             combos: vec![ModelCombo {
                 id: "json-combo-id".to_owned(),
+                sticky_limit: 1,
                 name: "json-combo".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: vec![
@@ -17315,6 +17397,7 @@ mod tests {
             &format!("http://{address}/v1"),
             vec![ModelCombo {
                 id: "deadline-combo".to_owned(),
+                sticky_limit: 1,
                 name: "deadline-combo".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: combo_targets(),
@@ -17381,6 +17464,7 @@ mod tests {
             &format!("http://{address}/v1"),
             vec![ModelCombo {
                 id: "deadline-combo".to_owned(),
+                sticky_limit: 1,
                 name: "deadline-combo".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: combo_targets(),
@@ -17469,6 +17553,7 @@ mod tests {
                 &base_url,
                 vec![ModelCombo {
                     id: "smart-combo-id".to_owned(),
+                    sticky_limit: 1,
                     name: "smart-combo".to_owned(),
                     strategy: ComboStrategy::Smart,
                     targets: combo_targets(),
@@ -17557,6 +17642,7 @@ mod tests {
                 &format!("http://{address}/v1"),
                 vec![ModelCombo {
                     id: "smart-quota-id".to_owned(),
+                    sticky_limit: 1,
                     name: "smart-quota-combo".to_owned(),
                     strategy: ComboStrategy::Smart,
                     targets: combo_targets(),
@@ -17593,6 +17679,7 @@ mod tests {
                 "http://127.0.0.1:1/v1",
                 vec![ModelCombo {
                     id: "smart-quota-id".to_owned(),
+                    sticky_limit: 1,
                     name: "smart-quota-combo".to_owned(),
                     strategy: ComboStrategy::Smart,
                     targets: combo_targets(),
@@ -17651,6 +17738,7 @@ mod tests {
                 &base_url,
                 vec![ModelCombo {
                     id: "strict-combo-id".to_owned(),
+                    sticky_limit: 1,
                     name: "strict-combo".to_owned(),
                     strategy: ComboStrategy::Strict,
                     targets: combo_targets(),
@@ -17702,6 +17790,7 @@ mod tests {
                 &base_url,
                 vec![ModelCombo {
                     id: "combo-rr".to_owned(),
+                    sticky_limit: 1,
                     name: "rotating-combo".to_owned(),
                     strategy: ComboStrategy::RoundRobin,
                     targets: combo_targets(),
@@ -18184,6 +18273,7 @@ mod tests {
             "http://127.0.0.1:1/v1",
             vec![ModelCombo {
                 id: "combo-1".to_owned(),
+                sticky_limit: 1,
                 name: "named-combo".to_owned(),
                 strategy: ComboStrategy::Sequential,
                 targets: combo_targets(),
@@ -19469,6 +19559,7 @@ mod tests {
             &format!("http://{upstream_address}/v1"),
             vec![ModelCombo {
                 id: "structured-output-combo".to_owned(),
+                sticky_limit: 1,
                 name: "structured-output".to_owned(),
                 strategy: Default::default(),
                 targets: combo_targets(),
@@ -19596,6 +19687,7 @@ mod tests {
         config.providers[0].api_key = Some("preserved-provider-secret".to_owned());
         config.combos.push(ModelCombo {
             id: "combo-responder-id".to_owned(),
+            sticky_limit: 1,
             name: "responder".to_owned(),
             strategy: Default::default(),
             targets: vec![ComboTarget {

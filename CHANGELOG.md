@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.21
+
+- Added native Rust round-robin combo `sticky_limit`: each capability-ranked target can be the starting target for 1–1,000 consecutive requests (default 1), then rotation advances. Ordinary fallback within each request is unchanged; the feature adds no provider calls.
+- Old config files default to 1. New API writes validate the inclusive 1–1,000 range, and updates from older clients that omit the field preserve an existing round-robin value. Rotation cursors are in-memory, independent per combo/capability rank, and reset on combo edit/delete or process restart. The dashboard exposes the control only for round-robin and previews the fallback behavior.
+- Verified offline/mock: 102 library tests, 421 binary tests, 63 frontend tests, Rust formatting, strict all-target Clippy, JavaScript syntax, and `git diff --check` passed. Sticky-limit behavior is mock-tested; no live provider request exercised this feature.
+- Separate live-routing smoke through the local v0.1.21 release binary sent one minimal Gemini request and received HTTP 200 with `OK`; this confirms general routing only, not `sticky_limit`. The Linux x86_64 archive checksum passed, and the extracted package passed health checks and all 16 dashboard-route smoke tests.
+
 ## v0.1.20
 
 - Added opt-in `session_sticky` combo routing. Chat Completions, legacy Completions, Responses, and Anthropic Messages can pass `X-D-Router-Session-ID`; when the combo uses this strategy, D-router prefers that session's last successful eligible member. Without a valid header, configured order and ordinary fallback are preserved. Clients must send the header themselves.

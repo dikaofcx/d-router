@@ -627,7 +627,7 @@
   function comboMarkup(combo) {
     const targets = combo.targets.map((target, index) => `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
     const strategyLabel = combo.strategy === 'round_robin'
-      ? 'round-robin start rotation'
+      ? `round-robin · ${Number(combo.sticky_limit) || 1} request${Number(combo.sticky_limit) === 1 ? '' : 's'} per starting target`
       : combo.strategy === 'smart' ? 'smart · recent performance'
         : combo.strategy === 'session_sticky' ? 'session sticky · last successful target'
           : combo.strategy === 'strict' ? 'strict · first target only'
@@ -680,6 +680,7 @@
       try { return JSON.parse(row.querySelector('select').value); } catch { return null; }
     }).filter(Boolean).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
     const strategy = $('#combo-strategy').value;
+    const stickyLimit = Math.min(1000, Math.max(1, Number($('#combo-sticky-limit').value) || 1));
     const attempts = Math.max(1, Number($('#attempts-setting').value) || 4);
     const previewTargets = strategy === 'strict'
       ? targets.slice(0, 1)
@@ -700,7 +701,7 @@
       }).join('')
       : '<li>Choose provider/model targets to preview the route.</li>';
     const strategyNote = strategy === 'round_robin'
-      ? 'This preview starts at target 1; later requests rotate the starting target before falling through.'
+      ? `This preview starts at target 1 and holds each starting target for ${stickyLimit} request${stickyLimit === 1 ? '' : 's'} before rotating. If a target errors, normal fallback continues to the remaining targets in that same request.`
       : strategy === 'smart'
         ? 'This preview shows configured candidates. At runtime, smart routing ranks targets by seven-day success history, then successful-response p95 latency; without recent data it keeps this order.'
         : strategy === 'session_sticky'
@@ -740,13 +741,19 @@
     updateComboTargetControls();
   }
 
+  function syncComboStickyLimitVisibility() {
+    $('#combo-sticky-limit-row').hidden = $('#combo-strategy').value !== 'round_robin';
+  }
+
   function openComboDialog(combo = null) {
     editingComboId = combo?.id || null;
     $('#combo-dialog-title').textContent = combo ? 'Edit model combo' : 'Create a model combo';
     $('#combo-name').value = combo?.name || '';
     $('#combo-strategy').value = combo?.strategy || 'sequential';
+    $('#combo-sticky-limit').value = String(Math.min(1000, Math.max(1, Number(combo?.sticky_limit) || 1)));
     $('#combo-form-error').textContent = '';
     comboTargetEditor.replaceChildren();
+    syncComboStickyLimitVisibility();
     (combo?.targets || [null, null]).forEach((target) => addComboTargetRow(target));
     comboDialog.showModal();
   }
@@ -756,6 +763,11 @@
     $('#combo-form-error').textContent = '';
     const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
     const strategy = $('#combo-strategy').value;
+    const stickyLimit = Number($('#combo-sticky-limit').value);
+    if (strategy === 'round_robin' && (!Number.isInteger(stickyLimit) || stickyLimit < 1 || stickyLimit > 1000)) {
+      $('#combo-form-error').textContent = 'Round-robin sticky limit must be a whole number from 1 to 1,000.';
+      return;
+    }
     const minimumTargets = strategy === 'fusion' ? 3 : 2;
     const maxAttempts = Math.max(1, Number($('#attempts-setting').value) || 4);
     if (strategy === 'fusion' && maxAttempts < 3) {
@@ -780,6 +792,7 @@
       return;
     }
     const payload = { name: $('#combo-name').value, strategy, targets };
+    if (strategy === 'round_robin') payload.sticky_limit = stickyLimit;
     const path = editingComboId ? `/api/combos/${encodeURIComponent(editingComboId)}` : '/api/combos';
     try {
       await api(path, { method: editingComboId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -1936,7 +1949,11 @@
   comboTargetEditor.addEventListener('change', (event) => {
     if (event.target.matches('.combo-target-select')) renderComboPreview();
   });
-  $('#combo-strategy').addEventListener('change', renderComboPreview);
+  $('#combo-strategy').addEventListener('change', () => {
+    syncComboStickyLimitVisibility();
+    renderComboPreview();
+  });
+  $('#combo-sticky-limit').addEventListener('input', renderComboPreview);
   document.querySelectorAll('.close-dialog').forEach((button) => button.addEventListener('click', () => dialog.close()));
   document.querySelectorAll('.close-account-dialog').forEach((button) => button.addEventListener('click', () => accountDialog.close()));
   $('#oauth-device-close').addEventListener('click', () => deviceOAuthDialog.close());
