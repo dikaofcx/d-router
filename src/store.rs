@@ -40,11 +40,58 @@ const QUOTA_ACCOUNT_SCOPE: &str = "account";
 const LOCAL_ADMISSION_STATE_TTL: Duration = Duration::from_secs(600);
 const LOCAL_ADMISSION_MAX_RPM: u32 = 1_000_000;
 const LOCAL_ADMISSION_MAX_BURST: u32 = 1_000;
+const SESSION_STICKY_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const SESSION_STICKY_LIMIT: usize = 5_000;
+const SESSION_STICKY_ID_MAX_BYTES: usize = 256;
+
+type SessionStickyKey = (String, [u8; 32]);
 
 struct ModelDiscoveryCacheEntry {
     models: Vec<String>,
     expires_at: Instant,
     stale_until: Instant,
+}
+
+struct SessionStickyTarget {
+    provider_id: String,
+    model_alias: String,
+    last_seen: Instant,
+}
+
+fn new_session_sticky_hash_key() -> [u8; 32] {
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    let mut hasher = Sha256::new();
+    hasher.update(first.as_bytes());
+    hasher.update(second.as_bytes());
+    hasher.finalize().into()
+}
+
+fn prune_session_sticky_targets(
+    targets: &mut HashMap<SessionStickyKey, SessionStickyTarget>,
+    now: Instant,
+) {
+    targets
+        .retain(|_, target| now.saturating_duration_since(target.last_seen) <= SESSION_STICKY_TTL);
+}
+
+fn insert_session_sticky_target(
+    targets: &mut HashMap<SessionStickyKey, SessionStickyTarget>,
+    key: SessionStickyKey,
+    target: SessionStickyTarget,
+    now: Instant,
+) {
+    prune_session_sticky_targets(targets, now);
+    if !targets.contains_key(&key)
+        && targets.len() >= SESSION_STICKY_LIMIT
+        && let Some(oldest_key) = targets
+            .iter()
+            .min_by_key(|(_, target)| target.last_seen)
+            .map(|(key, _)| key.clone())
+    {
+        targets.remove(&oldest_key);
+    }
+    targets.insert(key, target);
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -327,6 +374,14 @@ impl ApiRequestAccess {
         )
     }
 
+    fn session_namespace(&self) -> Option<&str> {
+        match self {
+            Self::Unrestricted => Some("unrestricted"),
+            Self::Managed { key_id, .. } => Some(key_id),
+            Self::Unauthorized => None,
+        }
+    }
+
     fn account_scope_key(&self) -> Option<&str> {
         match self {
             Self::Managed {
@@ -352,6 +407,8 @@ pub struct InnerState {
     api_rate_limiter: Mutex<ApiRateLimiter>,
     local_admission_limiter: Mutex<LocalAdmissionLimiter>,
     model_discovery_cache: Mutex<HashMap<String, ModelDiscoveryCacheEntry>>,
+    session_sticky_targets: Mutex<HashMap<SessionStickyKey, SessionStickyTarget>>,
+    session_sticky_hash_key: [u8; 32],
     oauth_refresh_locks: Mutex<OAuthRefreshLockMap>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
     pub oauth_device_pending: Mutex<HashMap<String, PendingDeviceOAuth>>,
@@ -442,6 +499,8 @@ impl AppState {
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
+            session_sticky_targets: Mutex::new(HashMap::new()),
+            session_sticky_hash_key: new_session_sticky_hash_key(),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             oauth_device_pending: Mutex::new(HashMap::new()),
@@ -469,6 +528,8 @@ impl AppState {
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
+            session_sticky_targets: Mutex::new(HashMap::new()),
+            session_sticky_hash_key: new_session_sticky_hash_key(),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             oauth_device_pending: Mutex::new(HashMap::new()),
@@ -481,6 +542,97 @@ impl AppState {
 
     pub async fn config_snapshot(&self) -> AppConfig {
         self.0.config.read().await.clone()
+    }
+
+    fn session_sticky_key(
+        &self,
+        combo_id: Option<&str>,
+        session_id: Option<&str>,
+        access: &ApiRequestAccess,
+    ) -> Option<SessionStickyKey> {
+        let combo_id = combo_id?;
+        let session_id = session_id?;
+        if session_id.trim().is_empty() || session_id.len() > SESSION_STICKY_ID_MAX_BYTES {
+            return None;
+        }
+        let namespace = access.session_namespace()?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"d-router/session-sticky/v1\0");
+        hasher.update(self.0.session_sticky_hash_key);
+        hasher.update((namespace.len() as u64).to_be_bytes());
+        hasher.update(namespace.as_bytes());
+        hasher.update((session_id.len() as u64).to_be_bytes());
+        hasher.update(session_id.as_bytes());
+        Some((combo_id.to_owned(), hasher.finalize().into()))
+    }
+
+    pub async fn prioritize_session_sticky_candidate(
+        &self,
+        combo_id: Option<&str>,
+        session_id: Option<&str>,
+        access: &ApiRequestAccess,
+        candidates: &mut [(Provider, ModelMapping)],
+    ) {
+        let Some(key) = self.session_sticky_key(combo_id, session_id, access) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut targets = self.0.session_sticky_targets.lock().await;
+        prune_session_sticky_targets(&mut targets, now);
+        let Some(target) = targets
+            .get(&key)
+            .map(|target| (target.provider_id.clone(), target.model_alias.clone()))
+        else {
+            return;
+        };
+        if let Some(index) = candidates
+            .iter()
+            .position(|(provider, mapping)| provider.id == target.0 && mapping.alias == target.1)
+        {
+            candidates.swap(0, index);
+            if let Some(entry) = targets.get_mut(&key) {
+                entry.last_seen = now;
+            }
+        } else {
+            targets.remove(&key);
+        }
+    }
+
+    pub async fn remember_session_sticky_target(
+        &self,
+        combo_id: Option<&str>,
+        session_id: Option<&str>,
+        access: &ApiRequestAccess,
+        provider_id: &str,
+        model_alias: &str,
+    ) {
+        let Some(key) = self.session_sticky_key(combo_id, session_id, access) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut targets = self.0.session_sticky_targets.lock().await;
+        insert_session_sticky_target(
+            &mut targets,
+            key,
+            SessionStickyTarget {
+                provider_id: provider_id.to_owned(),
+                model_alias: model_alias.to_owned(),
+                last_seen: now,
+            },
+            now,
+        );
+    }
+
+    pub async fn clear_session_sticky_target(
+        &self,
+        combo_id: Option<&str>,
+        session_id: Option<&str>,
+        access: &ApiRequestAccess,
+    ) {
+        let Some(key) = self.session_sticky_key(combo_id, session_id, access) else {
+            return;
+        };
+        self.0.session_sticky_targets.lock().await.remove(&key);
     }
 
     pub fn database_readiness(&self) -> Result<(), &'static str> {
@@ -970,15 +1122,22 @@ impl AppState {
 
     pub async fn replace_combo(&self, combo: ModelCombo) -> anyhow::Result<bool> {
         let mut cfg = self.config_snapshot().await;
+        let id = combo.id.clone();
         let Some(existing) = cfg.combos.iter_mut().find(|item| item.id == combo.id) else {
             return Ok(false);
         };
         *existing = combo;
         self.save_config(cfg).await?;
+        self.0
+            .session_sticky_targets
+            .lock()
+            .await
+            .retain(|(combo_id, _), _| combo_id != &id);
         Ok(true)
     }
 
     pub async fn delete_combo(&self, id: &str) -> anyhow::Result<bool> {
+        let combo_id = id.to_owned();
         let mut cfg = self.config_snapshot().await;
         let old_len = cfg.combos.len();
         cfg.combos.retain(|combo| combo.id != id);
@@ -986,6 +1145,11 @@ impl AppState {
             return Ok(false);
         }
         self.save_config(cfg).await?;
+        self.0
+            .session_sticky_targets
+            .lock()
+            .await
+            .retain(|(stored_combo_id, _), _| stored_combo_id != &combo_id);
         Ok(true)
     }
 
@@ -3267,6 +3431,8 @@ mod tests {
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
+            session_sticky_targets: Mutex::new(HashMap::new()),
+            session_sticky_hash_key: new_session_sticky_hash_key(),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             oauth_device_pending: Mutex::new(HashMap::new()),
@@ -3297,6 +3463,8 @@ mod tests {
             api_rate_limiter: Mutex::new(ApiRateLimiter::default()),
             local_admission_limiter: Mutex::new(LocalAdmissionLimiter::default()),
             model_discovery_cache: Mutex::new(HashMap::new()),
+            session_sticky_targets: Mutex::new(HashMap::new()),
+            session_sticky_hash_key: new_session_sticky_hash_key(),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             oauth_device_pending: Mutex::new(HashMap::new()),
@@ -4269,6 +4437,165 @@ mod tests {
         let after_cooldown = state.candidates_for_model("ordered-combo").await;
         assert_eq!(after_cooldown.candidates.len(), 1);
         assert_eq!(after_cooldown.candidates[0].0.id, "provider-a");
+    }
+
+    #[tokio::test]
+    async fn session_sticky_prefers_last_success_and_isolates_clients_and_sessions() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "sticky-combo-id".to_owned(),
+            name: "sticky-combo".to_owned(),
+            strategy: ComboStrategy::SessionSticky,
+            targets: vec![
+                ComboTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+                ComboTarget {
+                    provider_id: "provider-b".to_owned(),
+                    model_alias: "shared-model".to_owned(),
+                },
+            ],
+        });
+        let client_a = ApiRequestAccess::Managed {
+            key_id: "managed-a".to_owned(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: None,
+            allowed_endpoints: None,
+        };
+        let client_b = ApiRequestAccess::Managed {
+            key_id: "managed-b".to_owned(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: None,
+            allowed_endpoints: None,
+        };
+        state
+            .remember_session_sticky_target(
+                Some("sticky-combo-id"),
+                Some("session-1"),
+                &client_a,
+                "provider-b",
+                "shared-model",
+            )
+            .await;
+
+        let mut same_client = state.candidates_for_model("sticky-combo").await.candidates;
+        state
+            .prioritize_session_sticky_candidate(
+                Some("sticky-combo-id"),
+                Some("session-1"),
+                &client_a,
+                &mut same_client,
+            )
+            .await;
+        assert_eq!(same_client[0].0.id, "provider-b");
+
+        let mut other_session = state.candidates_for_model("sticky-combo").await.candidates;
+        state
+            .prioritize_session_sticky_candidate(
+                Some("sticky-combo-id"),
+                Some("session-2"),
+                &client_a,
+                &mut other_session,
+            )
+            .await;
+        assert_eq!(other_session[0].0.id, "provider-a");
+
+        let mut other_client = state.candidates_for_model("sticky-combo").await.candidates;
+        state
+            .prioritize_session_sticky_candidate(
+                Some("sticky-combo-id"),
+                Some("session-1"),
+                &client_b,
+                &mut other_client,
+            )
+            .await;
+        assert_eq!(other_client[0].0.id, "provider-a");
+
+        let mut no_session_identity = state.candidates_for_model("sticky-combo").await.candidates;
+        state
+            .prioritize_session_sticky_candidate(
+                Some("sticky-combo-id"),
+                None,
+                &client_a,
+                &mut no_session_identity,
+            )
+            .await;
+        assert_eq!(no_session_identity[0].0.id, "provider-a");
+
+        state
+            .clear_session_sticky_target(Some("sticky-combo-id"), Some("session-1"), &client_a)
+            .await;
+        let mut after_failure = state.candidates_for_model("sticky-combo").await.candidates;
+        state
+            .prioritize_session_sticky_candidate(
+                Some("sticky-combo-id"),
+                Some("session-1"),
+                &client_a,
+                &mut after_failure,
+            )
+            .await;
+        assert_eq!(after_failure[0].0.id, "provider-a");
+    }
+
+    #[test]
+    fn session_sticky_state_expires_and_evicts_oldest_at_capacity() {
+        let started = Instant::now();
+        let mut targets = HashMap::new();
+        let expired_key = ("combo".to_owned(), [1; 32]);
+        let fresh_key = ("combo".to_owned(), [2; 32]);
+        targets.insert(
+            expired_key.clone(),
+            SessionStickyTarget {
+                provider_id: "provider-a".to_owned(),
+                model_alias: "model".to_owned(),
+                last_seen: started - SESSION_STICKY_TTL - Duration::from_secs(1),
+            },
+        );
+        targets.insert(
+            fresh_key.clone(),
+            SessionStickyTarget {
+                provider_id: "provider-b".to_owned(),
+                model_alias: "model".to_owned(),
+                last_seen: started,
+            },
+        );
+        prune_session_sticky_targets(&mut targets, started);
+        assert!(!targets.contains_key(&expired_key));
+        assert!(targets.contains_key(&fresh_key));
+
+        targets.clear();
+        for index in 0..SESSION_STICKY_LIMIT {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            targets.insert(
+                ("combo".to_owned(), digest),
+                SessionStickyTarget {
+                    provider_id: "provider-a".to_owned(),
+                    model_alias: "model".to_owned(),
+                    last_seen: started + Duration::from_nanos(index as u64),
+                },
+            );
+        }
+        let oldest_key = ("combo".to_owned(), [0; 32]);
+        let mut newest_digest = [0; 32];
+        newest_digest[..8].copy_from_slice(&(SESSION_STICKY_LIMIT as u64).to_be_bytes());
+        let now = started + Duration::from_secs(1);
+        insert_session_sticky_target(
+            &mut targets,
+            ("combo".to_owned(), newest_digest),
+            SessionStickyTarget {
+                provider_id: "provider-b".to_owned(),
+                model_alias: "model".to_owned(),
+                last_seen: now,
+            },
+            now,
+        );
+        assert_eq!(targets.len(), SESSION_STICKY_LIMIT);
+        assert!(!targets.contains_key(&oldest_key));
+        assert!(targets.contains_key(&("combo".to_owned(), newest_digest)));
     }
 
     #[tokio::test]

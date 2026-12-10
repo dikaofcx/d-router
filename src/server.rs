@@ -410,6 +410,14 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.strip_prefix("Bearer "))
 }
 
+fn combo_session_id(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get("x-d-router-session-id")?.to_str().ok()?.trim();
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
 fn has_bearer(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
@@ -3687,7 +3695,19 @@ async fn chat_completions(
     if let Err(message) = native_prompt::apply_prompt_style(&mut body, prompt_style) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    execute_chat(state, body, false, None, false, None, access).await
+    execute_chat(
+        state,
+        body,
+        false,
+        None,
+        false,
+        None,
+        ChatExecutionIdentity {
+            access,
+            session_id: combo_session_id(&headers),
+        },
+    )
+    .await
 }
 
 async fn completions(
@@ -3748,7 +3768,19 @@ async fn completions(
             "invalid_request_error",
         );
     }
-    let response = execute_chat(state, body, false, None, false, None, access).await;
+    let response = execute_chat(
+        state,
+        body,
+        false,
+        None,
+        false,
+        None,
+        ChatExecutionIdentity {
+            access,
+            session_id: combo_session_id(&headers),
+        },
+    )
+    .await;
     if streaming {
         legacy_completion_stream(response, requested_model)
     } else {
@@ -3919,7 +3951,10 @@ async fn responses(
             .map(|_| MAX_STRUCTURED_RESPONSE_BYTES),
         !streaming,
         response_deadline,
-        access,
+        ChatExecutionIdentity {
+            access,
+            session_id: combo_session_id(&headers),
+        },
     )
     .await;
     if streaming {
@@ -4220,7 +4255,19 @@ async fn anthropic_messages(
     if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    execute_chat(state, body, true, None, false, None, access).await
+    execute_chat(
+        state,
+        body,
+        true,
+        None,
+        false,
+        None,
+        ChatExecutionIdentity {
+            access,
+            session_id: combo_session_id(&headers),
+        },
+    )
+    .await
 }
 
 async fn anthropic_count_tokens(
@@ -5597,6 +5644,11 @@ async fn fusion_provider_call(
     Ok(response)
 }
 
+struct ChatExecutionIdentity {
+    access: ApiRequestAccess,
+    session_id: Option<String>,
+}
+
 async fn execute_chat(
     state: AppState,
     body: Value,
@@ -5604,7 +5656,7 @@ async fn execute_chat(
     max_response_bytes: Option<usize>,
     force_stream_for_json: bool,
     deadline: Option<Instant>,
-    access: ApiRequestAccess,
+    identity: ChatExecutionIdentity,
 ) -> Response {
     let deadline = match deadline {
         Some(deadline) => deadline,
@@ -5624,7 +5676,7 @@ async fn execute_chat(
             caller_anthropic,
             max_response_bytes,
             force_stream_for_json,
-            access,
+            identity,
         ),
     )
     .await
@@ -5643,8 +5695,9 @@ async fn execute_chat_inner(
     caller_anthropic: bool,
     max_response_bytes: Option<usize>,
     force_stream_for_json: bool,
-    access: ApiRequestAccess,
+    identity: ChatExecutionIdentity,
 ) -> Response {
+    let ChatExecutionIdentity { access, session_id } = identity;
     let requested_model = body
         .get("model")
         .and_then(Value::as_str)
@@ -5688,7 +5741,7 @@ async fn execute_chat_inner(
         chat_request_capabilities(&body)
     };
     let output_budget = requested_output_tokens(&body);
-    let route = if required_capabilities.is_empty() && output_budget.is_none() {
+    let mut route = if required_capabilities.is_empty() && output_budget.is_none() {
         state.candidates_for_model(&requested_model).await
     } else {
         state
@@ -5699,6 +5752,21 @@ async fn execute_chat_inner(
             )
             .await
     };
+    let sticky_combo_id = cfg
+        .combos
+        .iter()
+        .find(|combo| {
+            combo.name == requested_model && combo.strategy == ComboStrategy::SessionSticky
+        })
+        .map(|combo| combo.id.clone());
+    state
+        .prioritize_session_sticky_candidate(
+            sticky_combo_id.as_deref(),
+            session_id.as_deref(),
+            &access,
+            &mut route.candidates,
+        )
+        .await;
     let is_combo = route.is_combo;
     let route_configured = route.configured;
     let route_had_candidates = !route.candidates.is_empty();
@@ -5853,6 +5921,9 @@ async fn execute_chat_inner(
                 Some(local_admission_retry_after.map_or(seconds, |old: u64| old.min(seconds)));
             continue;
         }
+        state
+            .clear_session_sticky_target(sticky_combo_id.as_deref(), session_id.as_deref(), &access)
+            .await;
         tried += 1;
         let attempt_started = Instant::now();
         let original_provider_name = provider.name.clone();
@@ -6156,6 +6227,15 @@ async fn execute_chat_inner(
                 .await;
             state.mark_provider_success(&provider.id).await;
             state
+                .remember_session_sticky_target(
+                    sticky_combo_id.as_deref(),
+                    session_id.as_deref(),
+                    &access,
+                    &provider.id,
+                    &mapping.alias,
+                )
+                .await;
+            state
                 .record(event(
                     &provider.name,
                     "success",
@@ -6212,6 +6292,13 @@ async fn execute_chat_inner(
                 } else {
                     Box::pin(openai_stream)
                 };
+                let stream = clear_session_sticky_on_stream_failure(
+                    stream,
+                    state.clone(),
+                    sticky_combo_id.clone(),
+                    session_id.clone(),
+                    access.clone(),
+                );
                 return Response::builder()
                     .status(status)
                     .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -6238,6 +6325,13 @@ async fn execute_chat_inner(
             });
             if provider.format == ApiFormat::OpenAi && !caller_anthropic {
                 let stream = tracked.map(|chunk| chunk.map_err(std::io::Error::other));
+                let stream = clear_session_sticky_on_stream_failure(
+                    stream,
+                    state.clone(),
+                    sticky_combo_id.clone(),
+                    session_id.clone(),
+                    access.clone(),
+                );
                 return Response::builder()
                     .status(status)
                     .header(header::CONTENT_TYPE, content_type)
@@ -6269,6 +6363,13 @@ async fn execute_chat_inner(
                 (_, ApiFormat::Ollama) => unreachable!("Ollama streaming is handled above"),
             };
             let stream = relay(tracked, mode);
+            let stream = clear_session_sticky_on_stream_failure(
+                stream,
+                state.clone(),
+                sticky_combo_id.clone(),
+                session_id.clone(),
+                access.clone(),
+            );
             return Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -6538,6 +6639,15 @@ async fn execute_chat_inner(
             .await;
         state.mark_provider_success(&provider.id).await;
         state
+            .remember_session_sticky_target(
+                sticky_combo_id.as_deref(),
+                session_id.as_deref(),
+                &access,
+                &provider.id,
+                &mapping.alias,
+            )
+            .await;
+        state
             .record(event_with_usage(
                 event(
                     &provider.name,
@@ -6578,6 +6688,37 @@ fn relay_prefetched_stream(
     remaining: UpstreamByteStream,
 ) -> UpstreamByteStream {
     Box::pin(futures_util::stream::iter(prefetched).chain(remaining))
+}
+
+fn clear_session_sticky_on_stream_failure<S, E>(
+    stream: S,
+    state: AppState,
+    combo_id: Option<String>,
+    session_id: Option<String>,
+    access: ApiRequestAccess,
+) -> impl Stream<Item = Result<bytes::Bytes, E>> + Send + 'static
+where
+    S: Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    stream.then(move |item| {
+        let state = state.clone();
+        let combo_id = combo_id.clone();
+        let session_id = session_id.clone();
+        let access = access.clone();
+        async move {
+            if item.is_err() {
+                state
+                    .clear_session_sticky_target(
+                        combo_id.as_deref(),
+                        session_id.as_deref(),
+                        &access,
+                    )
+                    .await;
+            }
+            item
+        }
+    })
 }
 
 async fn preflight_empty_stream(response: reqwest::Response) -> StreamPreflight {
@@ -10005,6 +10146,22 @@ mod tests {
         assert!(!model_output_capacity_is_valid(&mapping));
     }
 
+    #[test]
+    fn combo_session_header_is_optional_and_bounded() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(combo_session_id(&headers), None);
+        headers.insert(
+            "x-d-router-session-id",
+            HeaderValue::from_static("  session-a  "),
+        );
+        assert_eq!(combo_session_id(&headers).as_deref(), Some("session-a"));
+        headers.insert(
+            "x-d-router-session-id",
+            HeaderValue::from_bytes(&vec![b'x'; 257]).unwrap(),
+        );
+        assert_eq!(combo_session_id(&headers), None);
+    }
+
     #[tokio::test]
     async fn chat_with_output_budget_above_all_declared_limits_is_rejected_before_dispatch() {
         let mut provider = combo_provider(
@@ -10034,7 +10191,10 @@ mod tests {
             false,
             None,
             false,
-            ApiRequestAccess::Unrestricted,
+            ChatExecutionIdentity {
+                access: ApiRequestAccess::Unrestricted,
+                session_id: None,
+            },
         )
         .await;
 
@@ -10458,6 +10618,12 @@ mod tests {
         first_status: Arc<Mutex<StatusCode>>,
         openai_delay: Duration,
         anthropic_delay: Duration,
+    }
+
+    #[derive(Clone)]
+    struct SessionStickyMockState {
+        calls: Arc<Mutex<Vec<String>>>,
+        statuses: Arc<Mutex<HashMap<String, StatusCode>>>,
     }
 
     #[derive(Clone)]
@@ -11097,6 +11263,37 @@ mod tests {
             "created":1,
             "model":model,
             "choices":[{"index":0,"message":{"role":"assistant","content":"openai fallback"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
+        }))
+        .into_response()
+    }
+
+    async fn mock_session_sticky_openai(
+        State(mock): State<SessionStickyMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        mock.calls.lock().unwrap().push(model.clone());
+        let status = mock
+            .statuses
+            .lock()
+            .unwrap()
+            .get(&model)
+            .copied()
+            .unwrap_or(StatusCode::OK);
+        if !status.is_success() {
+            return (
+                status,
+                Json(json!({"error":{"message":"unsupported parameter: effort"}})),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "id":"chatcmpl-sticky-mock",
+            "object":"chat.completion",
+            "created":1,
+            "model":model,
+            "choices":[{"index":0,"message":{"role":"assistant","content":"sticky mock success"},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
         }))
         .into_response()
@@ -16058,6 +16255,138 @@ mod tests {
                 )
                 .await
                 .is_some()
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn session_sticky_fallback_replaces_failed_target_with_new_success() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let statuses = Arc::new(Mutex::new(HashMap::from([
+            ("primary-upstream".to_owned(), StatusCode::BAD_REQUEST),
+            ("backup-upstream".to_owned(), StatusCode::OK),
+        ])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = SessionStickyMockState {
+            calls: calls.clone(),
+            statuses: statuses.clone(),
+        };
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_session_sticky_openai))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![
+                    combo_provider(
+                        "p-primary",
+                        "Primary",
+                        &base_url,
+                        ApiFormat::OpenAi,
+                        "primary",
+                        "primary-upstream",
+                    ),
+                    combo_provider(
+                        "p-backup",
+                        "Backup",
+                        &base_url,
+                        ApiFormat::OpenAi,
+                        "backup",
+                        "backup-upstream",
+                    ),
+                ],
+                combos: vec![ModelCombo {
+                    id: "sticky-combo-id".to_owned(),
+                    name: "sticky-combo".to_owned(),
+                    strategy: ComboStrategy::SessionSticky,
+                    targets: vec![
+                        ComboTarget {
+                            provider_id: "p-primary".to_owned(),
+                            model_alias: "primary".to_owned(),
+                        },
+                        ComboTarget {
+                            provider_id: "p-backup".to_owned(),
+                            model_alias: "backup".to_owned(),
+                        },
+                    ],
+                }],
+                max_attempts: 4,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let body = json!({
+            "model":"sticky-combo",
+            "messages":[{"role":"user","content":"hello"}]
+        });
+
+        let first = execute_chat_inner(
+            state.clone(),
+            body.clone(),
+            false,
+            None,
+            false,
+            ChatExecutionIdentity {
+                access: ApiRequestAccess::Unrestricted,
+                session_id: Some("session-1".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["primary-upstream", "backup-upstream"]
+        );
+
+        {
+            let mut statuses = statuses.lock().unwrap();
+            statuses.insert("primary-upstream".to_owned(), StatusCode::OK);
+            statuses.insert("backup-upstream".to_owned(), StatusCode::BAD_REQUEST);
+        }
+        let second = execute_chat_inner(
+            state.clone(),
+            body.clone(),
+            false,
+            None,
+            false,
+            ChatExecutionIdentity {
+                access: ApiRequestAccess::Unrestricted,
+                session_id: Some("session-1".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::OK);
+
+        let third = execute_chat_inner(
+            state,
+            body,
+            false,
+            None,
+            false,
+            ChatExecutionIdentity {
+                access: ApiRequestAccess::Unrestricted,
+                session_id: Some("session-1".to_owned()),
+            },
+        )
+        .await;
+        assert_eq!(third.status(), StatusCode::OK);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "primary-upstream",
+                "backup-upstream",
+                "backup-upstream",
+                "primary-upstream",
+                "primary-upstream"
+            ]
         );
         upstream.abort();
     }

@@ -629,8 +629,9 @@
     const strategyLabel = combo.strategy === 'round_robin'
       ? 'round-robin start rotation'
       : combo.strategy === 'smart' ? 'smart · recent performance'
-        : combo.strategy === 'strict' ? 'strict · first target only'
-          : combo.strategy === 'fusion' ? 'fusion · parallel panel + judge' : 'sequential fallback';
+        : combo.strategy === 'session_sticky' ? 'session sticky · last successful target'
+          : combo.strategy === 'strict' ? 'strict · first target only'
+            : combo.strategy === 'fusion' ? 'fusion · parallel panel + judge' : 'sequential fallback';
     return `<article class="combo-row" data-id="${escapeHtml(combo.id)}">
       <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${combo.targets.length} targets · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
       <ol class="combo-sequence">${targets}</ol>
@@ -702,6 +703,8 @@
       ? 'This preview starts at target 1; later requests rotate the starting target before falling through.'
       : strategy === 'smart'
         ? 'This preview shows configured candidates. At runtime, smart routing ranks targets by seven-day success history, then successful-response p95 latency; without recent data it keeps this order.'
+        : strategy === 'session_sticky'
+          ? 'This preview shows configured candidates. At runtime, requests with the same X-D-Router-Session-ID prefer that session’s last successful provider/model; failures clear the preference and fall through to remaining targets.'
         : strategy === 'strict'
           ? 'Strict uses only target 1 and never switches to another provider/model. Eligible accounts belonging to that provider may still be tried.'
           : strategy === 'fusion'
@@ -709,7 +712,9 @@
           : 'Each request starts at target 1 and follows the listed order.';
     const runtimeNote = strategy === 'fusion'
       ? `Fusion accepts only non-streaming text chat without tools, images, structured output, Anthropic Messages, or embeddings. One request can make several provider calls and increase cost. Runtime may skip disabled or cooling providers; this preview does not test upstream availability.${attempts < 3 ? ' Maximum provider attempts must be at least 3 for two panel calls plus the judge.' : ''}`
-      : 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
+      : strategy === 'session_sticky'
+        ? 'Session IDs are keyed before storage (never kept in plaintext); state is memory-only, expires after 2 hours, and is capped at 5,000 sessions. Without the session header, routing follows the configured order.'
+        : 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
     $('#combo-preview-note').textContent = `${strategyNote} ${runtimeNote}`;
   }
 

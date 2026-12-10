@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.20
+
+- Added opt-in `session_sticky` combo routing. Chat Completions, legacy Completions, Responses, and Anthropic Messages can pass `X-D-Router-Session-ID`; when the combo uses this strategy, D-router prefers that session's last successful eligible member. Without a valid header, configured order and ordinary fallback are preserved. Clients must send the header themselves.
+- Session state stores only a process-keyed hash, is isolated by managed API key, and is kept in memory with a 2-hour idle TTL and 5,000-entry cap. Failed provider attempts clear the remembered target before normal fallback; combo replacement/deletion invalidates related state. State resets on process restart. Concurrent requests are not serialized, so whichever successful request finishes last can update the remembered member. If a client disconnects before a stream emits an error item, the remembered target may remain until TTL.
+- This is a bounded native subset, not 9Router System One confidence selection, Strict Lock, or Per-Turn policy parity. The sticky routing and fallback lifecycle were tested with local mocks; no live provider request exercised this feature.
+- Separate live-routing smoke: the v0.1.20 release binary sent one minimal OpenAI-compatible request to Gemini 3.5 Flash Lite and received HTTP 200 with `OK`; this confirms general provider routing only, not `session_sticky`.
+- Verified offline/mock: 102 library tests, 416 binary tests, all 63 frontend tests, formatting, strict all-target Clippy, JavaScript and Python syntax checks, and `git diff --check` passed.
+
 ## v0.1.19
 
 - Added combo-only fallback for successful `application/json` Chat responses with no usable completion. OpenAI content/tool/reasoning results and `stop`, `length`, `tool_calls`, or `function_call` finish reasons remain intact; Anthropic uses its text/tool-use and incomplete-stop rules, while Ollama is checked after normalization.

@@ -105,6 +105,7 @@ pub enum ComboStrategy {
     Sequential,
     RoundRobin,
     Smart,
+    SessionSticky,
     Strict,
     Fusion,
 }
@@ -1076,6 +1077,19 @@ mod tests {
 
         assert_eq!(combo.strategy, ComboStrategy::Sequential);
         assert_eq!(input.strategy, ComboStrategy::Sequential);
+    }
+
+    #[test]
+    fn session_sticky_combo_strategy_has_a_stable_api_value() {
+        let input: ComboInput = serde_json::from_str(
+            r#"{"name":"sticky","strategy":"session_sticky","targets":[{"provider_id":"p","model_alias":"m"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(input.strategy, ComboStrategy::SessionSticky);
+        assert_eq!(
+            serde_json::to_value(input.strategy).unwrap(),
+            serde_json::json!("session_sticky")
+        );
     }
 
     #[test]
