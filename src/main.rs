@@ -26,6 +26,27 @@ async fn main() -> anyhow::Result<()> {
     let mut args = env::args_os().skip(1);
     let command = args.next();
     match command.as_deref() {
+        Some(arg) if arg == OsStr::new("doctor") => {
+            if args.next().is_some() {
+                anyhow::bail!("Usage: d-router doctor");
+            }
+            let config = store::load_config_read_only()?;
+            let (host, port) = store::configured_bind();
+            let api_key = env::var("D_ROUTER_API_KEY").ok();
+            let report = diagnostics::doctor_report(
+                &config,
+                &host,
+                port,
+                AppState::api_auth_configured_for(&config, api_key.as_deref()),
+                env::var("D_ROUTER_ADMIN_TOKEN").is_ok_and(|token| !token.is_empty()),
+                store::read_only_database_readiness(&store::configured_usage_db_path()),
+            );
+            print!("{}", report.render_text());
+            if report.has_errors() {
+                anyhow::bail!("Doctor found blocking issues");
+            }
+            return Ok(());
+        }
         Some(arg) if arg == OsStr::new("update") => {
             if args.next().is_some() {
                 anyhow::bail!("Usage: d-router update");
@@ -59,7 +80,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(arg) if arg == OsStr::new("--help") || arg == OsStr::new("-h") => {
             println!(
-                "D-router {}\n\nUsage: d-router [update]\n       d-router restore <backup-path> [database-path]\n       d-router --version\n\nRestore validates the backup checksum and SQLite integrity before replacing the database; stop the gateway first. Without a command, start the local gateway. An interactive menu appears when stdin and stdout are terminals; non-interactive runs continue as a server.",
+                "D-router {}\n\nUsage: d-router [update]\n       d-router doctor\n       d-router restore <backup-path> [database-path]\n       d-router --version\n\nDoctor reads configuration and SQLite without modifying them or contacting providers. Restore validates the backup checksum and SQLite integrity before replacing the database; stop the gateway first. Without a command, start the local gateway. An interactive menu appears when stdin and stdout are terminals; non-interactive runs continue as a server.",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -78,11 +99,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let host = env::var("D_ROUTER_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let port = env::var("D_ROUTER_PORT")
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(20128);
+    let (host, port) = store::configured_bind();
     let ip: IpAddr = host.parse()?;
     let state = AppState::load()?;
     let config = state.config_snapshot().await;

@@ -1,5 +1,7 @@
 use crate::config::{AppConfig, ModelCapability, Provider};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigDiagnostic {
@@ -266,6 +268,188 @@ fn report(diagnostics: &mut Vec<ConfigDiagnostic>, code: &'static str, message: 
     diagnostics.push(ConfigDiagnostic { code, message });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorLevel {
+    Ok,
+    Warning,
+    Error,
+}
+
+impl DoctorLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DoctorCheck {
+    pub code: String,
+    pub status: DoctorLevel,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    pub status: DoctorLevel,
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub fn has_errors(&self) -> bool {
+        self.status == DoctorLevel::Error
+    }
+
+    pub fn render_text(&self) -> String {
+        let mut output = format!("D-router doctor: {}\n", self.status.as_str());
+        for check in &self.checks {
+            output.push_str(&format!(
+                "[{}] {}: {}\n",
+                check.status.as_str(),
+                check.code,
+                check.message
+            ));
+        }
+        output
+    }
+}
+
+const MAX_DOCTOR_CONFIG_DIAGNOSTICS: usize = 100;
+
+/// Build an offline readiness report. Messages intentionally omit config values and secrets.
+pub fn doctor_report(
+    config: &AppConfig,
+    bind_host: &str,
+    bind_port: u16,
+    api_auth_configured: bool,
+    admin_token_configured: bool,
+    database_readiness: Result<(), &'static str>,
+) -> DoctorReport {
+    let mut checks = Vec::new();
+    let bind_ip = bind_host.parse::<IpAddr>();
+    match &bind_ip {
+        Ok(_) => checks.push(DoctorCheck {
+            code: "bind.address".to_owned(),
+            status: DoctorLevel::Ok,
+            message: format!("Configured bind address is valid (port {bind_port})."),
+        }),
+        Err(_) => checks.push(DoctorCheck {
+            code: "bind.address".to_owned(),
+            status: DoctorLevel::Error,
+            message: "Bind host must be a valid IP address.".to_owned(),
+        }),
+    }
+
+    if let Ok(ip) = bind_ip {
+        let (status, message) = if ip.is_loopback() {
+            (
+                DoctorLevel::Ok,
+                "Loopback-only binding is suitable for local use.".to_owned(),
+            )
+        } else if api_auth_configured && admin_token_configured {
+            (
+                DoctorLevel::Ok,
+                "Remote binding has both API authentication and an admin token configured."
+                    .to_owned(),
+            )
+        } else {
+            (
+                DoctorLevel::Error,
+                "Remote binding requires an active API key and D_ROUTER_ADMIN_TOKEN.".to_owned(),
+            )
+        };
+        checks.push(DoctorCheck {
+            code: "security.remote_bind".to_owned(),
+            status,
+            message,
+        });
+    }
+
+    match database_readiness {
+        Ok(()) => checks.push(DoctorCheck {
+            code: "storage.sqlite".to_owned(),
+            status: DoctorLevel::Ok,
+            message: "SQLite is readable and ready.".to_owned(),
+        }),
+        Err("storage_busy") => checks.push(DoctorCheck {
+            code: "storage.sqlite".to_owned(),
+            status: DoctorLevel::Error,
+            message: "SQLite is busy; retry after the current operation finishes.".to_owned(),
+        }),
+        Err(_) => checks.push(DoctorCheck {
+            code: "storage.sqlite".to_owned(),
+            status: DoctorLevel::Error,
+            message: "SQLite is unavailable or has an invalid schema.".to_owned(),
+        }),
+    }
+
+    let config_diagnostics = diagnose_config(config);
+    if config_diagnostics.is_empty() {
+        checks.push(DoctorCheck {
+            code: "config.consistency".to_owned(),
+            status: DoctorLevel::Ok,
+            message: "No structural configuration issues were found.".to_owned(),
+        });
+    } else {
+        for diagnostic in config_diagnostics
+            .iter()
+            .take(MAX_DOCTOR_CONFIG_DIAGNOSTICS)
+        {
+            checks.push(DoctorCheck {
+                code: diagnostic.code.to_owned(),
+                status: DoctorLevel::Warning,
+                message: "Configuration issue detected; review provider, model, or combo settings."
+                    .to_owned(),
+            });
+        }
+        if config_diagnostics.len() > MAX_DOCTOR_CONFIG_DIAGNOSTICS {
+            checks.push(DoctorCheck {
+                code: "config.diagnostics_truncated".to_owned(),
+                status: DoctorLevel::Warning,
+                message: format!(
+                    "Only the first {MAX_DOCTOR_CONFIG_DIAGNOSTICS} of {} configuration issues are shown.",
+                    config_diagnostics.len()
+                ),
+            });
+        }
+    }
+
+    if config.providers.iter().any(|provider| provider.enabled) {
+        checks.push(DoctorCheck {
+            code: "provider.enabled".to_owned(),
+            status: DoctorLevel::Ok,
+            message: "At least one provider is enabled; provider connectivity was not tested."
+                .to_owned(),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            code: "provider.enabled".to_owned(),
+            status: DoctorLevel::Warning,
+            message: "No provider is enabled; add one in the dashboard before routing requests."
+                .to_owned(),
+        });
+    }
+
+    let status = if checks
+        .iter()
+        .any(|check| check.status == DoctorLevel::Error)
+    {
+        DoctorLevel::Error
+    } else if checks
+        .iter()
+        .any(|check| check.status == DoctorLevel::Warning)
+    {
+        DoctorLevel::Warning
+    } else {
+        DoctorLevel::Ok
+    };
+    DoctorReport { status, checks }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +632,73 @@ mod tests {
                 "combo.no_active_targets",
             ]
         );
+    }
+
+    #[test]
+    fn doctor_blocks_remote_bind_without_both_auth_layers_and_reports_database_failure() {
+        let report = doctor_report(
+            &AppConfig::default(),
+            "0.0.0.0",
+            20128,
+            true,
+            false,
+            Err("storage_unavailable"),
+        );
+
+        assert_eq!(report.status, DoctorLevel::Error);
+        assert!(report.has_errors());
+        assert!(report.checks.iter().any(|check| {
+            check.code == "security.remote_bind" && check.status == DoctorLevel::Error
+        }));
+        assert!(
+            report.checks.iter().any(|check| {
+                check.code == "storage.sqlite" && check.status == DoctorLevel::Error
+            })
+        );
+    }
+
+    #[test]
+    fn doctor_allows_loopback_without_credentials_but_warns_when_no_provider_is_enabled() {
+        let report = doctor_report(
+            &AppConfig::default(),
+            "127.0.0.1",
+            20128,
+            false,
+            false,
+            Ok(()),
+        );
+
+        assert_eq!(report.status, DoctorLevel::Warning);
+        assert!(!report.has_errors());
+        assert!(report.checks.iter().any(|check| {
+            check.code == "security.remote_bind" && check.status == DoctorLevel::Ok
+        }));
+        assert!(report.checks.iter().any(|check| {
+            check.code == "provider.enabled" && check.status == DoctorLevel::Warning
+        }));
+    }
+
+    #[test]
+    fn doctor_report_never_serializes_credentials_or_user_supplied_config_values() {
+        let mut invalid = provider(
+            "provider-secret-sentinel",
+            true,
+            vec![model("m", "upstream")],
+        );
+        invalid.api_key = Some("credential-secret-sentinel".to_owned());
+        invalid.auth = Some(crate::config::AuthCapability {
+            modes: Vec::new(),
+            placement: crate::config::AuthPlacement::Default,
+        });
+        let config = AppConfig {
+            providers: vec![invalid],
+            ..AppConfig::default()
+        };
+
+        let report = doctor_report(&config, "127.0.0.1", 20128, false, false, Ok(()));
+        let output = serde_json::to_string(&report).unwrap();
+        assert!(!output.contains("credential-secret-sentinel"));
+        assert!(!output.contains("provider-secret-sentinel"));
+        assert!(output.contains("auth.credential.mismatch"));
     }
 }

@@ -7,7 +7,7 @@ use crate::oauth::PendingOAuth;
 use crate::quota::{QuotaStatus, QuotaStatusView, StoredQuotaStatus};
 use crate::streaming::TokenUsage;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -332,7 +332,7 @@ pub struct InnerState {
     started: Instant,
 }
 
-fn configured_config_path() -> PathBuf {
+pub fn configured_config_path() -> PathBuf {
     env::var_os("D_ROUTER_CONFIG")
         .map(PathBuf::from)
         .or_else(|| {
@@ -355,6 +355,37 @@ fn configured_usage_db_path_for(config_path: &Path) -> PathBuf {
 
 pub fn configured_usage_db_path() -> PathBuf {
     configured_usage_db_path_for(&configured_config_path())
+}
+
+pub fn configured_bind() -> (String, u16) {
+    let host = env::var("D_ROUTER_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let port = env::var("D_ROUTER_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(20128);
+    (host, port)
+}
+
+/// Read configuration without creating or modifying the file.
+pub fn load_config_read_only() -> anyhow::Result<AppConfig> {
+    match fs::read(configured_config_path()) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Probe an existing SQLite file with a read-only connection; never creates a database.
+pub fn read_only_database_readiness(path: &Path) -> Result<(), &'static str> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| "storage_unavailable")?;
+    db.busy_timeout(Duration::from_millis(25))
+        .map_err(|_| "storage_unavailable")?;
+    db.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map(|_| ())
+    .map_err(|_| "storage_unavailable")
 }
 
 impl AppState {
@@ -596,6 +627,17 @@ impl AppState {
             .unwrap_or(true)
     }
 
+    pub fn api_auth_configured_for(config: &AppConfig, environment_api_key: Option<&str>) -> bool {
+        if environment_api_key.is_some_and(|key| !key.is_empty()) {
+            return true;
+        }
+        config.require_api_key
+            && config.client_api_keys.iter().any(|key| {
+                key.enabled
+                    && !Self::client_api_key_expired_at(key.expires_at.as_deref(), Utc::now())
+            })
+    }
+
     pub async fn api_request_access(&self, presented: Option<&str>) -> ApiRequestAccess {
         let config = self.0.config.read().await;
         if let Some(presented) = presented {
@@ -633,15 +675,8 @@ impl AppState {
     }
 
     pub async fn api_auth_configured(&self) -> bool {
-        if self.0.api_key.is_some() {
-            return true;
-        }
         let config = self.0.config.read().await;
-        config.require_api_key
-            && config.client_api_keys.iter().any(|key| {
-                key.enabled
-                    && !Self::client_api_key_expired_at(key.expires_at.as_deref(), Utc::now())
-            })
+        Self::api_auth_configured_for(&config, self.0.api_key.as_deref())
     }
 
     pub async fn rate_limit_delay(&self, access: &ApiRequestAccess) -> Option<u64> {
@@ -2737,6 +2772,19 @@ mod tests {
         drop(guard);
 
         assert_eq!(state.database_readiness(), Ok(()));
+    }
+
+    #[test]
+    fn doctor_read_only_probe_does_not_create_a_missing_database() {
+        let path = std::env::temp_dir().join(format!(
+            "d-router-doctor-readonly-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        assert_eq!(
+            read_only_database_readiness(&path),
+            Err("storage_unavailable")
+        );
+        assert!(!path.exists());
     }
 
     #[test]

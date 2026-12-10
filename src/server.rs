@@ -33,7 +33,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -95,6 +95,7 @@ pub fn app(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/livez", get(livez))
         .route("/readyz", get(readyz))
+        .route("/api/doctor", get(doctor))
         .route("/api/overview", get(overview))
         .route("/api/analytics", get(analytics))
         .route("/api/latency", get(latency))
@@ -305,6 +306,28 @@ async fn readyz(State(state): State<AppState>) -> Response {
         )
             .into_response(),
     }
+}
+
+async fn doctor(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    let (host, port) = crate::store::configured_bind();
+    let report = crate::diagnostics::doctor_report(
+        &config,
+        &host,
+        port,
+        state.api_auth_configured().await,
+        state.0.admin_token.is_some(),
+        state.database_readiness(),
+    );
+    let status = if report.has_errors() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(report)).into_response()
 }
 
 fn unauthorized(message: &str) -> Response {
@@ -5582,7 +5605,14 @@ async fn test_provider(
     };
     let (provider, account, token) = match credential_for(&state, provider).await {
         Ok(credentials) => credentials,
-        Err(message) => return error(StatusCode::BAD_GATEWAY, message, "upstream_error"),
+        Err(_) => {
+            return provider_preflight_failure(
+                StatusCode::BAD_GATEWAY,
+                ProviderPreflightCategory::CredentialsUnavailable,
+                "Could not prepare provider credentials",
+                "upstream_error",
+            );
+        }
     };
     let (client, url) = match network::prepare_client(
         &endpoint(&provider.base_url, provider.format, true),
@@ -5592,27 +5622,103 @@ async fn test_provider(
     {
         Ok(prepared) => prepared,
         Err(failure) if failure.is_policy_rejection() => {
-            return error(
+            return provider_preflight_failure(
                 StatusCode::BAD_GATEWAY,
+                ProviderPreflightCategory::UnsafeEndpoint,
                 "Provider endpoint is blocked by network policy",
                 "unsafe_endpoint",
             );
         }
         Err(_) => {
-            return error(
+            return provider_preflight_failure(
                 StatusCode::BAD_GATEWAY,
+                ProviderPreflightCategory::Unreachable,
                 "Could not resolve the provider endpoint",
                 "upstream_error",
             );
         }
     };
-    let request = auth_headers(
-        client.get(url),
+    let mut response = auth_headers(
+        client.get(url.clone()),
         provider.format,
         provider.auth.as_ref(),
         &token,
-    );
-    match request.send().await {
+    )
+    .send()
+    .await;
+    let rejected = response.as_ref().is_ok_and(|response| {
+        matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    });
+    let refresh_source_selected = provider.auth.is_none()
+        || selected_auth_mode_for_account(&provider, &account) == Some(AuthMode::OAuth);
+    let refreshable_token = refresh_source_selected
+        && account.oauth.as_ref().is_some_and(|oauth| {
+            oauth.access_token.as_deref() == Some(token.as_str())
+                && oauth
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|refresh_token| !refresh_token.is_empty())
+        });
+    let mut oauth_refresh_attempted = false;
+    let mut retry_attempted = false;
+    if rejected && refreshable_token {
+        oauth_refresh_attempted = true;
+        match refresh_account_after_rejection(&state, &provider, &account, &token).await {
+            Ok((refreshed_account, refreshed_token)) => {
+                drop(response);
+                retry_attempted = true;
+                response = auth_headers(
+                    client.get(url),
+                    provider.format,
+                    provider.auth.as_ref(),
+                    &refreshed_token,
+                )
+                .send()
+                .await;
+                let account = refreshed_account;
+                return provider_preflight_result_from_response(
+                    &state,
+                    &provider,
+                    &account,
+                    response,
+                    oauth_refresh_attempted,
+                    retry_attempted,
+                )
+                .await;
+            }
+            Err(refresh_error) => {
+                tracing::warn!(
+                    provider_id = %provider.id,
+                    account_id = %account.id,
+                    error = %refresh_error,
+                    "OAuth refresh after provider preflight rejection failed"
+                );
+            }
+        }
+    }
+    provider_preflight_result_from_response(
+        &state,
+        &provider,
+        &account,
+        response,
+        oauth_refresh_attempted,
+        retry_attempted,
+    )
+    .await
+}
+
+async fn provider_preflight_result_from_response(
+    state: &AppState,
+    provider: &Provider,
+    account: &CredentialAccount,
+    response: Result<reqwest::Response, reqwest::Error>,
+    oauth_refresh_attempted: bool,
+    retry_attempted: bool,
+) -> Response {
+    match response {
         Ok(response) => {
             state
                 .observe_provider_quota(&provider.id, response.headers())
@@ -5621,10 +5727,90 @@ async fn test_provider(
                 .observe_account_quota(&provider.id, &account.id, response.headers())
                 .await;
             let status = response.status();
-            Json(json!({"ok":status.is_success(),"status":status.as_u16(),"message":if status.is_success() { "Provider responded to a non-billable models check" } else { "Provider returned an error" }})).into_response()
+            Json(ProviderPreflightResult {
+                ok: status.is_success(),
+                status: Some(status.as_u16()),
+                message: if status.is_success() {
+                    "Provider responded to a non-billable models check"
+                } else {
+                    "Provider returned an error"
+                },
+                category: if status.is_success() {
+                    ProviderPreflightCategory::Reachable
+                } else {
+                    ProviderPreflightCategory::ProviderError
+                },
+                oauth_refresh_attempted,
+                retry_attempted,
+                error: None,
+            })
+            .into_response()
         }
-        Err(_) => Json(json!({"ok":false,"message":"Could not reach provider"})).into_response(),
+        Err(_) => Json(ProviderPreflightResult {
+            ok: false,
+            status: None,
+            message: "Could not reach provider",
+            category: ProviderPreflightCategory::Unreachable,
+            oauth_refresh_attempted,
+            retry_attempted,
+            error: None,
+        })
+        .into_response(),
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProviderPreflightCategory {
+    Reachable,
+    ProviderError,
+    Unreachable,
+    UnsafeEndpoint,
+    CredentialsUnavailable,
+}
+
+#[derive(Serialize)]
+struct ProviderPreflightError {
+    message: &'static str,
+    #[serde(rename = "type")]
+    error_type: &'static str,
+}
+
+#[derive(Serialize)]
+struct ProviderPreflightResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    message: &'static str,
+    category: ProviderPreflightCategory,
+    oauth_refresh_attempted: bool,
+    retry_attempted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ProviderPreflightError>,
+}
+
+fn provider_preflight_failure(
+    status: StatusCode,
+    category: ProviderPreflightCategory,
+    message: &'static str,
+    error_type: &'static str,
+) -> Response {
+    (
+        status,
+        Json(ProviderPreflightResult {
+            ok: false,
+            status: None,
+            message,
+            category,
+            oauth_refresh_attempted: false,
+            retry_attempted: false,
+            error: Some(ProviderPreflightError {
+                message,
+                error_type,
+            }),
+        }),
+    )
+        .into_response()
 }
 
 const MODEL_LIST_RESPONSE_LIMIT: usize = 1_048_576;
@@ -7154,6 +7340,56 @@ mod tests {
         reject_rotated_access: bool,
     }
 
+    #[derive(Clone)]
+    struct PreflightMockState {
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        credentials: Arc<Mutex<Vec<String>>>,
+        accepted_token: Option<&'static str>,
+        failure_status: StatusCode,
+    }
+
+    async fn mock_provider_preflight(
+        State(mock): State<PreflightMockState>,
+        headers: HeaderMap,
+    ) -> Response {
+        mock.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        mock.credentials.lock().unwrap().push(token.clone());
+        if mock.accepted_token == Some(token.as_str()) {
+            StatusCode::OK.into_response()
+        } else {
+            (
+                mock.failure_status,
+                Json(json!({"error":"body-must-not-be-exposed"})),
+            )
+                .into_response()
+        }
+    }
+
+    async fn serve_provider_preflight_mock(
+        mock: PreflightMockState,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/models", get(mock_provider_preflight))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
     async fn mock_oauth_refresh_endpoint(
         State(mock): State<OAuthRefreshMockState>,
         Form(fields): Form<HashMap<String, String>>,
@@ -7920,6 +8156,222 @@ mod tests {
             response_json(legacy).await,
             json!({"ok":true,"service":"d-router"})
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_endpoint_returns_safe_offline_report() {
+        let mut provider = combo_provider(
+            "doctor-provider",
+            "Doctor provider",
+            "https://provider.example.test/v1",
+            ApiFormat::OpenAi,
+            "model",
+            "upstream-model",
+        );
+        provider.api_key = Some("doctor-secret-sentinel".to_owned());
+        provider.auth = Some(AuthCapability {
+            modes: Vec::new(),
+            placement: AuthPlacement::Default,
+        });
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state)
+            .oneshot(json_request("GET", "/api/doctor", &json!({})))
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE
+        ));
+        let body = response_json(response).await;
+        let output = body.to_string();
+        assert!(!output.contains("doctor-secret-sentinel"));
+        assert!(
+            body["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| { check["code"] == "storage.sqlite" && check["status"] == "ok" })
+        );
+        assert!(
+            body["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| { check["code"] == "auth.credential.mismatch" })
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_preflight_uses_non_inference_get_and_does_not_retry_api_key_rejection() {
+        let mock = PreflightMockState {
+            requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            credentials: Arc::new(Mutex::new(Vec::new())),
+            accepted_token: None,
+            failure_status: StatusCode::UNAUTHORIZED,
+        };
+        let (base_url, upstream) = serve_provider_preflight_mock(mock.clone()).await;
+        let mut provider = combo_provider(
+            "preflight-provider",
+            "Preflight provider",
+            &format!("{base_url}/v1"),
+            ApiFormat::OpenAi,
+            "model",
+            "upstream-model",
+        );
+        provider.api_key = Some("preflight-api-key-sentinel".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/preflight-provider/test",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], 401);
+        assert_eq!(body["category"], "provider_error");
+        assert_eq!(body["oauth_refresh_attempted"], false);
+        assert_eq!(body["retry_attempted"], false);
+        assert!(!body.to_string().contains("preflight-api-key-sentinel"));
+        assert!(!body.to_string().contains("body-must-not-be-exposed"));
+        assert_eq!(mock.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            *mock.credentials.lock().unwrap(),
+            ["preflight-api-key-sentinel"]
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_preflight_refreshes_oauth_once_after_401_and_retries() {
+        let oauth_mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (oauth_url, oauth_server) = serve_oauth_refresh_mock(oauth_mock.clone()).await;
+        let provider_mock = PreflightMockState {
+            requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            credentials: Arc::new(Mutex::new(Vec::new())),
+            accepted_token: Some("rotated-access-token"),
+            failure_status: StatusCode::UNAUTHORIZED,
+        };
+        let (provider_url, provider_server) =
+            serve_provider_preflight_mock(provider_mock.clone()).await;
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-preflight-oauth-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{provider_url}/v1"), &format!("{oauth_url}/token")),
+            config_path.clone(),
+        );
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/oauth-provider/test",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["status"], 200);
+        assert_eq!(body["category"], "reachable");
+        assert_eq!(body["oauth_refresh_attempted"], true);
+        assert_eq!(body["retry_attempted"], true);
+        assert_eq!(
+            *provider_mock.credentials.lock().unwrap(),
+            ["rejected-access-token", "rotated-access-token"]
+        );
+        assert_eq!(
+            oauth_mock
+                .refresh_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        std::fs::remove_file(config_path).unwrap();
+        oauth_server.abort();
+        provider_server.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_preflight_never_retries_more_than_once_after_oauth_refresh() {
+        let oauth_mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (oauth_url, oauth_server) = serve_oauth_refresh_mock(oauth_mock.clone()).await;
+        let provider_mock = PreflightMockState {
+            requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            credentials: Arc::new(Mutex::new(Vec::new())),
+            accepted_token: None,
+            failure_status: StatusCode::FORBIDDEN,
+        };
+        let (provider_url, provider_server) =
+            serve_provider_preflight_mock(provider_mock.clone()).await;
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-preflight-forbidden-{}.json",
+            Uuid::new_v4()
+        ));
+        let state = AppState::test_with_config(
+            oauth_refresh_config(&format!("{provider_url}/v1"), &format!("{oauth_url}/token")),
+            config_path.clone(),
+        );
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/oauth-provider/test",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["status"], 403);
+        assert_eq!(body["oauth_refresh_attempted"], true);
+        assert_eq!(body["retry_attempted"], true);
+        assert_eq!(
+            provider_mock
+                .requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(
+            oauth_mock
+                .refresh_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        std::fs::remove_file(config_path).unwrap();
+        oauth_server.abort();
+        provider_server.abort();
     }
 
     #[derive(Clone)]

@@ -88,6 +88,10 @@ Tanpa argumen database kedua, restore memakai path dari `D_ROUTER_USAGE_DB` atau
 
 ## Tambahkan provider
 
+Perintah `d-router doctor` memeriksa konfigurasi, bind/auth, dan readiness SQLite secara offline. Perintah ini hanya membaca file config dan membuka database yang sudah ada secara read-only; tidak membuat database, mengubah file, atau menghubungi provider. Exit code non-zero berarti ada masalah yang memblokir. Endpoint admin `GET /api/doctor` mengembalikan report JSON serupa dan memakai kontrol akses admin yang sama dengan dashboard.
+
+**Test connection** hanya melakukan GET non-inference ke `/models`; tidak ada prompt yang dikirim dan body respons provider tidak diteruskan ke UI. Bila OAuth mendapat 401/403, D-router mencoba refresh token lalu mengulang GET paling banyak satu kali. API key tidak di-retry. Hasil mempertahankan `ok`, `status`, dan `message` untuk kompatibilitas UI, dengan kategori serta status retry tambahan.
+
 Dari dashboard pilih **Add provider**, lalu isi nama, base URL, format wire, tier, dan mapping model. Contoh mapping:
 
 ```text
