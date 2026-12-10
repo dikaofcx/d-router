@@ -15,7 +15,10 @@ use crate::{
     },
     quota::retry_after_delay,
     store::{ApiRequestAccess, AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
-    streaming::{StreamMode, relay, relay_legacy, relay_responses, track_usage},
+    streaming::{
+        MAX_RESPONSES_JSON_STREAM_BYTES, StreamMode, relay, relay_legacy, relay_responses,
+        relay_responses_bounded, responses_json_from_sse, track_usage,
+    },
     tool_compaction::compact_tool_results,
     translate::{
         MAX_RESPONSES_REASONING_BYTES, anthropic_to_openai, anthropic_to_openai_response,
@@ -3443,7 +3446,7 @@ async fn chat_completions(
     if let Err(message) = native_prompt::apply_prompt_style(&mut body, prompt_style) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    execute_chat(state, body, false, None, access).await
+    execute_chat(state, body, false, None, false, None, access).await
 }
 
 async fn completions(
@@ -3504,7 +3507,7 @@ async fn completions(
             "invalid_request_error",
         );
     }
-    let response = execute_chat(state, body, false, None, access).await;
+    let response = execute_chat(state, body, false, None, false, None, access).await;
     if streaming {
         legacy_completion_stream(response, requested_model)
     } else {
@@ -3646,9 +3649,8 @@ async fn responses(
     if let Err(message) = images::normalize_openai_request(&mut body).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    if streaming {
-        body["stream_options"] = json!({"include_usage":true});
-    }
+    body["stream"] = json!(true);
+    body["stream_options"] = json!({"include_usage":true});
     if state
         .config_snapshot()
         .await
@@ -3662,6 +3664,11 @@ async fn responses(
             "invalid_request_error",
         );
     }
+    let response_deadline = if streaming {
+        None
+    } else {
+        Some(request_deadline(&state.config_snapshot().await))
+    };
     let response = execute_chat(
         state,
         body,
@@ -3669,13 +3676,24 @@ async fn responses(
         structured_validator
             .as_ref()
             .map(|_| MAX_STRUCTURED_RESPONSE_BYTES),
+        !streaming,
+        response_deadline,
         access,
     )
     .await;
     if streaming {
         responses_stream(response, requested_model)
     } else {
-        responses_response(response, &requested_model, structured_validator.as_ref()).await
+        let deadline = response_deadline.expect("non-streaming Responses has a routing deadline");
+        match tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            responses_json_response(response, &requested_model, structured_validator.as_ref()),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(_) => request_timeout_response(),
+        }
     }
 }
 
@@ -3699,6 +3717,31 @@ fn responses_stream(response: Response, model: String) -> Response {
         body.into_data_stream()
             .map(|chunk| chunk.map_err(std::io::Error::other)),
         model,
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+fn responses_stream_bounded(response: Response, model: String, max_input_bytes: usize) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    parts
+        .headers
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    parts
+        .headers
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let stream = relay_responses_bounded(
+        body.into_data_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other)),
+        model,
+        max_input_bytes,
     );
     Response::from_parts(parts, Body::from_stream(stream))
 }
@@ -3743,11 +3786,12 @@ async fn responses_response(
         && response.get("status").and_then(Value::as_str) == Some("completed")
         && let Err(message) = validate_responses_output(validator, &response)
     {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            message,
-            "structured_output_invalid",
-        );
+        let kind = if message.contains("8 MiB") {
+            "structured_output_too_large"
+        } else {
+            "structured_output_invalid"
+        };
+        return error(StatusCode::BAD_GATEWAY, message, kind);
     }
     let body = match serde_json::to_vec(&response) {
         Ok(body) => body,
@@ -3760,6 +3804,77 @@ async fn responses_response(
         }
     };
     parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Body::from(body))
+}
+
+async fn responses_json_response(
+    response: Response,
+    model: &str,
+    validator: Option<&jsonschema::Validator>,
+) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if content_type.starts_with("application/json") {
+        return responses_response(response, model, validator).await;
+    }
+
+    let streamed =
+        responses_stream_bounded(response, model.to_owned(), MAX_RESPONSES_JSON_STREAM_BYTES);
+    let (mut parts, body) = streamed.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_RESPONSES_JSON_STREAM_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not read the provider's streamed Responses output within the 16 MiB limit",
+                "upstream_error",
+            );
+        }
+    };
+    let response = match responses_json_from_sse(&bytes) {
+        Ok(response) => response,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Provider returned an incomplete or invalid Responses stream",
+                "upstream_error",
+            );
+        }
+    };
+    if let Some(validator) = validator
+        && response.get("status").and_then(Value::as_str) == Some("completed")
+        && let Err(message) = validate_responses_output(validator, &response)
+    {
+        let kind = if message.contains("8 MiB") {
+            "structured_output_too_large"
+        } else {
+            "structured_output_invalid"
+        };
+        return error(StatusCode::BAD_GATEWAY, message, kind);
+    }
+    let body = match serde_json::to_vec(&response) {
+        Ok(body) => body,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not encode the Responses API response",
+                "upstream_error",
+            );
+        }
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
     parts.headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -3794,6 +3909,9 @@ fn validate_responses_output(
                 }
             }
         }
+    }
+    if text.len() > MAX_STRUCTURED_RESPONSE_BYTES {
+        return Err("Provider output exceeded the 8 MiB JSON Schema validation limit");
     }
     if !has_text && has_function_call {
         return Ok(());
@@ -3861,7 +3979,7 @@ async fn anthropic_messages(
     if let Err(message) = normalize_request(&mut body, &state, &headers).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
-    execute_chat(state, body, true, None, access).await
+    execute_chat(state, body, true, None, false, None, access).await
 }
 
 async fn embeddings(
@@ -5125,9 +5243,14 @@ async fn execute_chat(
     body: Value,
     caller_anthropic: bool,
     max_response_bytes: Option<usize>,
+    force_stream_for_json: bool,
+    deadline: Option<Instant>,
     access: ApiRequestAccess,
 ) -> Response {
-    let deadline = request_deadline(&state.config_snapshot().await);
+    let deadline = match deadline {
+        Some(deadline) => deadline,
+        None => request_deadline(&state.config_snapshot().await),
+    };
     let remaining = deadline.saturating_duration_since(Instant::now());
     let model = body
         .get("model")
@@ -5136,7 +5259,14 @@ async fn execute_chat(
         .to_owned();
     match tokio::time::timeout(
         remaining,
-        execute_chat_inner(state, body, caller_anthropic, max_response_bytes, access),
+        execute_chat_inner(
+            state,
+            body,
+            caller_anthropic,
+            max_response_bytes,
+            force_stream_for_json,
+            access,
+        ),
     )
     .await
     {
@@ -5153,6 +5283,7 @@ async fn execute_chat_inner(
     body: Value,
     caller_anthropic: bool,
     max_response_bytes: Option<usize>,
+    force_stream_for_json: bool,
     access: ApiRequestAccess,
 ) -> Response {
     let requested_model = body
@@ -5190,7 +5321,13 @@ async fn execute_chat_inner(
             );
         }
     }
-    let required_capabilities = chat_request_capabilities(&body);
+    let required_capabilities = if force_stream_for_json {
+        let mut capability_body = body.clone();
+        capability_body["stream"] = json!(false);
+        chat_request_capabilities(&capability_body)
+    } else {
+        chat_request_capabilities(&body)
+    };
     let output_budget = requested_output_tokens(&body);
     let route = if required_capabilities.is_empty() && output_budget.is_none() {
         state.candidates_for_model(&requested_model).await
@@ -8252,6 +8389,7 @@ mod tests {
             }),
             false,
             None,
+            false,
             ApiRequestAccess::Unrestricted,
         )
         .await;
@@ -8938,6 +9076,24 @@ mod tests {
             "large" => ("x".repeat(MAX_STRUCTURED_RESPONSE_BYTES + 1), "stop"),
             _ => (r#"{"name":"Dika"}"#.to_owned(), "stop"),
         };
+        if body.get("stream").and_then(Value::as_bool) == Some(true) && prompt != "large" {
+            let initial = json!({
+                "id":"chatcmpl-structured",
+                "created":42,
+                "choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":Value::Null}]
+            });
+            let content_chunk = json!({
+                "choices":[{"index":0,"delta":{"content":content},"finish_reason":finish_reason}]
+            });
+            let usage_chunk = json!({
+                "choices":[],
+                "usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}
+            });
+            let stream = format!(
+                "data: {initial}\n\ndata: {content_chunk}\n\ndata: {usage_chunk}\n\ndata: [DONE]\n\n"
+            );
+            return mock_sse_response(&stream);
+        }
         Json(json!({
             "id":"chatcmpl-structured",
             "object":"chat.completion",
@@ -9256,6 +9412,19 @@ mod tests {
         Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
             .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .unwrap()
+    }
+
+    async fn mock_delayed_responses_chat() -> Response {
+        let chunks = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(
+                b"data: {\"id\":\"chatcmpl-delayed\",\"created\":1,\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n",
+            ))
+        });
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(chunks))
             .unwrap()
     }
 
@@ -13108,6 +13277,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_streaming_responses_aggregation_respects_routing_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/v1/chat/completions", post(mock_delayed_responses_chat)),
+            )
+            .await
+            .unwrap();
+        });
+        let mut config = combo_config(&format!("http://{address}/v1"), Vec::new());
+        config.request_timeout_seconds = 1;
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/responses",
+                &json!({"model":"primary","input":"wait for a delayed stream"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            response_json(response).await["error"]["type"],
+            "request_timeout"
+        );
+        upstream.abort();
+    }
+
+    #[tokio::test]
     async fn smart_combo_routes_to_the_more_reliable_recent_target() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mock = ComboMockState {
@@ -14798,23 +14999,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(completed.status(), StatusCode::OK);
+        assert!(
+            completed.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
         let completed = response_json(completed).await;
         assert_eq!(completed["object"], "response");
         assert_eq!(completed["model"], "primary");
         assert_eq!(completed["status"], "completed");
         assert_eq!(completed["output"][0]["type"], "message");
-        assert_eq!(
-            completed["output"][0]["content"][0]["text"],
-            "Responses adapter ok"
-        );
+        assert_eq!(completed["output"][0]["content"][0]["text"], "hello world");
         assert_eq!(completed["output"][1]["type"], "function_call");
         assert_eq!(completed["output"][1]["call_id"], "call_weather");
         assert_eq!(completed["output"][1]["arguments"], "{\"city\":\"Paris\"}");
-        assert_eq!(completed["usage"]["input_tokens"], 5);
-        assert_eq!(completed["usage"]["output_tokens"], 6);
+        assert_eq!(completed["usage"]["input_tokens"], 3);
+        assert_eq!(completed["usage"]["output_tokens"], 4);
         {
             let captured = upstream_requests.lock().unwrap();
             assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0]["stream"], true);
+            assert_eq!(captured[0]["stream_options"]["include_usage"], true);
             assert_eq!(captured[0]["model"], "first-upstream");
             assert_eq!(captured[0]["messages"][0]["role"], "system");
             assert_eq!(captured[0]["messages"][0]["content"], "Be concise");

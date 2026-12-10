@@ -96,6 +96,49 @@ pub fn relay_responses<S>(
 where
     S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
 {
+    relay_responses_inner(upstream, model)
+}
+
+pub fn relay_responses_bounded<S>(
+    upstream: S,
+    model: String,
+    max_input_bytes: usize,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
+    let limited = upstream.scan((0usize, false), move |(total, stopped), item| {
+        if *stopped {
+            return std::future::ready(None);
+        }
+        let result = match item {
+            Ok(chunk) if chunk.len() <= max_input_bytes.saturating_sub(*total) => {
+                *total = total.saturating_add(chunk.len());
+                Some(Ok(chunk))
+            }
+            Ok(_) => {
+                *stopped = true;
+                Some(Err(io::Error::other(
+                    "Responses stream exceeded the JSON aggregation input limit",
+                )))
+            }
+            Err(error) => {
+                *stopped = true;
+                Some(Err(error))
+            }
+        };
+        std::future::ready(result)
+    });
+    relay_responses_inner(limited, model)
+}
+
+fn relay_responses_inner<S>(
+    upstream: S,
+    model: String,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
     let state = RelayState {
         upstream: Box::pin(upstream),
         translator: SseTranslator::new(StreamMode::OpenAiToResponses { model }),
@@ -436,6 +479,62 @@ fn event_name(frame: &SseFrame, value: &Value) -> String {
         .clone()
         .or_else(|| value.get("type").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default()
+}
+
+pub const MAX_RESPONSES_JSON_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn responses_json_from_sse(input: &[u8]) -> Result<Value, &'static str> {
+    if input.len() > MAX_RESPONSES_JSON_STREAM_BYTES {
+        return Err("Responses stream exceeded the JSON aggregation limit");
+    }
+
+    let mut remaining = input;
+    let mut completed = None;
+    while let Some((position, delimiter_len)) = find_frame_end(remaining) {
+        process_responses_json_frame(&remaining[..position], &mut completed)?;
+        remaining = &remaining[position + delimiter_len..];
+    }
+    if !remaining.is_empty() {
+        process_responses_json_frame(remaining, &mut completed)?;
+    }
+    completed.ok_or("Responses stream ended without a completed response")
+}
+
+fn process_responses_json_frame(
+    raw: &[u8],
+    completed: &mut Option<Value>,
+) -> Result<(), &'static str> {
+    let Some(frame) = parse_frame(raw) else {
+        return Ok(());
+    };
+    if frame.data == "[DONE]" {
+        return Ok(());
+    }
+    let value: Value = serde_json::from_str(&frame.data)
+        .map_err(|_| "Responses stream contained malformed JSON")?;
+    match event_name(&frame, &value).as_str() {
+        "error" => Err("Responses stream returned an error event"),
+        "response.completed" => {
+            if completed.is_some() {
+                return Err("Responses stream contained multiple completed responses");
+            }
+            let response = value
+                .get("response")
+                .filter(|response| {
+                    response.get("object").and_then(Value::as_str) == Some("response")
+                        && response.get("output").is_some_and(Value::is_array)
+                        && matches!(
+                            response.get("status").and_then(Value::as_str),
+                            Some("completed" | "incomplete")
+                        )
+                })
+                .cloned()
+                .ok_or("Responses stream contained a malformed completed response")?;
+            *completed = Some(response);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn format_openai(value: &Value) -> String {
@@ -2147,5 +2246,74 @@ mod tests {
         assert!(output.contains("Tool-call responses cannot be represented"));
         assert!(!output.contains("secret-args"));
         assert_eq!(output.matches("data: [DONE]").count(), 1);
+    }
+
+    #[test]
+    fn responses_json_reducer_extracts_completed_response_from_crlf_sse() {
+        let expected = json!({
+            "id":"resp_42",
+            "object":"response",
+            "status":"completed",
+            "output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]
+        });
+        let event = json!({"type":"response.completed","sequence_number":4,"response":expected});
+        let input = format!(
+            ": keepalive\r\n\r\nevent: response.created\r\ndata: {{\"type\":\"response.created\"}}\r\n\r\nevent: response.completed\r\ndata: {event}\r\n\r\n"
+        );
+
+        assert_eq!(responses_json_from_sse(input.as_bytes()).unwrap(), expected);
+        let trailing = format!("event: response.completed\ndata: {event}");
+        assert_eq!(
+            responses_json_from_sse(trailing.as_bytes()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn responses_json_reducer_rejects_error_and_malformed_events() {
+        for input in [
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"failed\"}}\n\n"
+                .as_slice(),
+            b"event: response.output_text.delta\ndata: {\n\n",
+        ] {
+            assert!(responses_json_from_sse(input).is_err());
+        }
+    }
+
+    #[test]
+    fn responses_json_reducer_requires_exactly_one_completed_response() {
+        let completed = concat!(
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n"
+        );
+        assert!(responses_json_from_sse(b"data: [DONE]\n\n").is_err());
+        assert!(responses_json_from_sse(completed.as_bytes()).is_ok());
+        let duplicate = format!("{completed}{completed}");
+        assert!(responses_json_from_sse(duplicate.as_bytes()).is_err());
+        let failed_status = completed.replace("\"completed\"", "\"failed\"");
+        assert!(responses_json_from_sse(failed_status.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn responses_json_reducer_rejects_streams_over_the_aggregation_limit() {
+        let input = vec![b'x'; MAX_RESPONSES_JSON_STREAM_BYTES + 1];
+        assert!(responses_json_from_sse(&input).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_responses_relay_rejects_oversized_unterminated_sse_frame() {
+        let chunks = vec![
+            Ok::<_, io::Error>(Bytes::from_static(b"data: ")),
+            Ok(Bytes::from_static(b"unterminated")),
+        ];
+        let mut relay = Box::pin(relay_responses_bounded(
+            stream::iter(chunks),
+            "public-model".to_owned(),
+            8,
+        ));
+
+        let error = relay.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("input limit"));
+        assert!(relay.next().await.is_none());
     }
 }
