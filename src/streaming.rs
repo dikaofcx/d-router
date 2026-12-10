@@ -2,9 +2,8 @@ use crate::translate::MAX_RESPONSES_REASONING_BYTES;
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     io,
     pin::Pin,
@@ -66,6 +65,7 @@ struct OllamaRelayState<S, F> {
 
 /// Incrementally translate Ollama's native `/api/chat` NDJSON stream into OpenAI Chat SSE.
 /// Invalid records are surfaced as stream errors and are never forwarded as assistant text.
+#[cfg(test)]
 pub fn relay_ollama<S, F, Fut>(
     upstream: S,
     model: String,
@@ -76,9 +76,28 @@ where
     F: FnOnce(Result<TokenUsage, String>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    relay_ollama_with_tool_limit(
+        upstream,
+        model,
+        crate::ollama_tools::MAX_TOOL_CALLS,
+        on_terminal,
+    )
+}
+
+pub fn relay_ollama_with_tool_limit<S, F, Fut>(
+    upstream: S,
+    model: String,
+    max_tool_calls: usize,
+    on_terminal: F,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    F: FnOnce(Result<TokenUsage, String>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let state = OllamaRelayState {
         upstream: Box::pin(upstream),
-        translator: OllamaNdjsonTranslator::new(model),
+        translator: OllamaNdjsonTranslator::new(model, max_tool_calls),
         on_terminal: Some(on_terminal),
         ended: false,
     };
@@ -149,12 +168,15 @@ struct OllamaNdjsonTranslator {
     created: u64,
     model: String,
     usage: TokenUsage,
+    max_tool_calls: usize,
+    tool_calls: BTreeMap<u64, String>,
+    tool_call_ids: BTreeSet<String>,
     started: bool,
     done: bool,
 }
 
 impl OllamaNdjsonTranslator {
-    fn new(model: String) -> Self {
+    fn new(model: String, max_tool_calls: usize) -> Self {
         Self {
             buffer: BytesMut::new(),
             outputs: VecDeque::new(),
@@ -165,6 +187,9 @@ impl OllamaNdjsonTranslator {
                 .unwrap_or_default(),
             model,
             usage: TokenUsage::default(),
+            max_tool_calls,
+            tool_calls: BTreeMap::new(),
+            tool_call_ids: BTreeSet::new(),
             started: false,
             done: false,
         }
@@ -246,7 +271,7 @@ impl OllamaNdjsonTranslator {
             .and_then(Value::as_bool)
             .ok_or("Ollama stream record is missing a boolean done field")?;
         if done {
-            let finish_reason = crate::ollama::openai_finish_reason(value.get("done_reason"))?;
+            let mut finish_reason = crate::ollama::openai_finish_reason(value.get("done_reason"))?;
             let prompt_tokens = crate::ollama::ollama_reported_count(&value, "prompt_eval_count")?;
             let cached_prompt_tokens =
                 crate::ollama::ollama_reported_count(&value, "prompt_eval_cached_count")?;
@@ -257,6 +282,12 @@ impl OllamaNdjsonTranslator {
                     .as_object()
                     .ok_or("Ollama terminal stream message must be an object")?;
                 self.push_message(message)?;
+            }
+            if finish_reason == "tool_calls" && self.tool_calls.is_empty() {
+                return Err("Ollama reported tool_calls without returning any tool calls");
+            }
+            if !self.tool_calls.is_empty() {
+                finish_reason = "tool_calls";
             }
             self.usage = TokenUsage {
                 input_tokens: prompt_tokens.unwrap_or_default(),
@@ -288,12 +319,57 @@ impl OllamaNdjsonTranslator {
         message: &serde_json::Map<String, Value>,
     ) -> Result<(), &'static str> {
         let content = crate::ollama::ollama_assistant_text(message)?;
+        let tool_calls = crate::ollama_tools::assistant_tool_calls(message)?;
         if !self.started {
             self.push_chunk(json!({"role":"assistant"}));
             self.started = true;
         }
+        let mut delta = serde_json::Map::new();
         if !content.is_empty() {
-            self.push_chunk(json!({"content":content}));
+            delta.insert("content".to_owned(), json!(content));
+        }
+        let mut new_tool_calls = Vec::new();
+        for tool_call in tool_calls {
+            let index = tool_call
+                .get("index")
+                .and_then(Value::as_u64)
+                .ok_or("Ollama tool call index is invalid")?;
+            let id = tool_call
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("Ollama tool call ID is invalid")?;
+            let name = tool_call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .ok_or("Ollama tool call name is invalid")?;
+            let arguments = tool_call
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .ok_or("Ollama tool call arguments are invalid")?;
+            let signature = format!("{id}\u{1f}{name}\u{1f}{arguments}");
+            if let Some(existing) = self.tool_calls.get(&index) {
+                if existing != &signature {
+                    return Err("Ollama stream emitted conflicting calls for a tool index");
+                }
+                continue;
+            }
+            if self.tool_calls.len() >= self.max_tool_calls {
+                return Err("Ollama returned more tool calls than the request permits");
+            }
+            if index >= self.max_tool_calls as u64 {
+                return Err("Ollama tool call index is outside the request limit");
+            }
+            if !self.tool_call_ids.insert(id.to_owned()) {
+                return Err("Ollama returned a duplicate tool call ID");
+            }
+            self.tool_calls.insert(index, signature);
+            new_tool_calls.push(tool_call);
+        }
+        if !new_tool_calls.is_empty() {
+            delta.insert("tool_calls".to_owned(), Value::Array(new_tool_calls));
+        }
+        if !delta.is_empty() {
+            self.push_chunk(Value::Object(delta));
         }
         Ok(())
     }
@@ -3270,6 +3346,118 @@ mod ollama_relay_tests {
         );
     }
 
+    #[tokio::test]
+    async fn ollama_tool_calls_stream_once_and_terminal_reason_is_tool_calls() {
+        let input = concat!(
+            r#"{"message":{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"index":0,"name":"lookup","arguments":{"city":"Paris"}}}]},"done":false}"#,
+            "\n",
+            r#"{"done":true,"done_reason":"stop","prompt_eval_count":8,"eval_count":2,"message":{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"index":0,"name":"lookup","arguments":{"city":"Paris"}}}]}}"#
+        );
+        let chunks = input
+            .as_bytes()
+            .chunks(7)
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let mut relay = Box::pin(relay_ollama(
+            stream::iter(chunks),
+            "public-model".to_owned(),
+            |_| async {},
+        ));
+        let mut output = Vec::new();
+        while let Some(chunk) = relay.next().await {
+            output.extend_from_slice(&chunk.unwrap());
+        }
+
+        let events = openai_chunks(&output);
+        let tool_calls = events
+            .iter()
+            .filter_map(|event| event.pointer("/choices/0/delta/tool_calls"))
+            .flat_map(|calls| calls.as_array().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0]["id"], "call_0");
+        assert_eq!(tool_calls[0]["function"]["name"], "lookup");
+        assert_eq!(
+            tool_calls[0]["function"]["arguments"],
+            "{\"city\":\"Paris\"}"
+        );
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(terminal["usage"]["total_tokens"], 10);
+        assert_eq!(
+            String::from_utf8(output)
+                .unwrap()
+                .matches("data: [DONE]")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_tool_call_stream_rejects_conflicts_duplicate_ids_and_limit_overflow() {
+        let cases = [
+            (
+                concat!(
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-a","type":"function","function":{"index":0,"name":"first","arguments":{}}}]}}"#,
+                    "\n",
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-b","type":"function","function":{"index":0,"name":"second","arguments":{}}}]}}"#
+                ),
+                8,
+                "conflicting calls",
+            ),
+            (
+                concat!(
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-a","type":"function","function":{"index":0,"name":"same","arguments":{}}}]}}"#,
+                    "\n",
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-b","type":"function","function":{"index":0,"name":"same","arguments":{}}}]}}"#
+                ),
+                8,
+                "conflicting calls",
+            ),
+            (
+                concat!(
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-same","type":"function","function":{"index":0,"name":"first","arguments":{}}}]}}"#,
+                    "\n",
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-same","type":"function","function":{"index":1,"name":"second","arguments":{}}}]}}"#
+                ),
+                8,
+                "duplicate tool call ID",
+            ),
+            (
+                concat!(
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-a","type":"function","function":{"index":0,"name":"first","arguments":{}}}]}}"#,
+                    "\n",
+                    r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-b","type":"function","function":{"index":1,"name":"second","arguments":{}}}]}}"#
+                ),
+                1,
+                "more tool calls",
+            ),
+            (
+                r#"{"done":false,"message":{"role":"assistant","tool_calls":[{"id":"call-a","type":"function","function":{"index":1,"name":"first","arguments":{}}}]}}"#,
+                1,
+                "index is outside the request limit",
+            ),
+        ];
+        for (input, max_tool_calls, expected) in cases {
+            let chunks = vec![Ok::<_, reqwest::Error>(Bytes::copy_from_slice(
+                input.as_bytes(),
+            ))];
+            let mut relay = Box::pin(relay_ollama_with_tool_limit(
+                stream::iter(chunks),
+                "model".to_owned(),
+                max_tool_calls,
+                |_| async {},
+            ));
+            let mut error = None;
+            while let Some(item) = relay.next().await {
+                if let Err(problem) = item {
+                    error = Some(problem);
+                    break;
+                }
+            }
+            assert!(error.unwrap().to_string().contains(expected));
+        }
+    }
     #[tokio::test]
     async fn ollama_ndjson_rejects_malformed_usage_and_finish_reasons() {
         for input in [

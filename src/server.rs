@@ -3192,8 +3192,7 @@ fn provider_model_capability(
     match service {
         ServiceKind::Chat => {
             capability.modalities.insert(Modality::Text);
-            capability.tools = provider.format != ApiFormat::Ollama
-                && declared.contains(&crate::config::ModelCapability::Tools);
+            capability.tools = declared.contains(&crate::config::ModelCapability::Tools);
             if provider.format != ApiFormat::Ollama
                 && declared.contains(&crate::config::ModelCapability::Images)
             {
@@ -4956,11 +4955,27 @@ fn chat_request_capabilities(body: &Value) -> Vec<ModelCapability> {
     {
         capabilities.push(ModelCapability::Images);
     }
-    if ["tools", "functions"].iter().any(|field| {
-        body.get(field)
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty())
-    }) {
+    let tool_choice_none = body.get("tool_choice").and_then(Value::as_str) == Some("none");
+    let tool_history = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("role").and_then(Value::as_str) == Some("tool")
+                    || message
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| !calls.is_empty())
+            })
+        });
+    if tool_history
+        || (!tool_choice_none
+            && ["tools", "functions"].iter().any(|field| {
+                body.get(field)
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty())
+            }))
+    {
         capabilities.push(ModelCapability::Tools);
     }
     if matches!(
@@ -6152,8 +6167,11 @@ async fn execute_chat_inner(
                 ))
                 .await;
             if provider.format == ApiFormat::Ollama {
-                let openai_stream =
-                    crate::streaming::relay_ollama(upstream, requested_model.clone(), {
+                let openai_stream = crate::streaming::relay_ollama_with_tool_limit(
+                    upstream,
+                    requested_model.clone(),
+                    crate::ollama_tools::tool_call_limit(&body),
+                    {
                         let state = state.clone();
                         let request_id = request_id.clone();
                         let provider_name = provider.name.clone();
@@ -6180,7 +6198,8 @@ async fn execute_chat_inner(
                                 }
                             }
                         }
-                    });
+                    },
+                );
                 let stream: Pin<
                     Box<dyn Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>,
                 > = if caller_anthropic {
@@ -6411,30 +6430,34 @@ async fn execute_chat_inner(
             }
         };
         let usage = crate::native_usage::parse_reported_usage(&parsed);
-        let openai_response =
-            match normalize_chat_response(provider.format, parsed, &requested_model) {
-                Ok(response) => response,
-                Err(message) => {
-                    last_status = StatusCode::BAD_GATEWAY;
-                    last_retry_after_seconds = None;
-                    last_error = format!(
-                        "Provider '{}' returned an unsupported response: {message}",
-                        provider.name
-                    );
-                    state
-                        .record(event(
-                            &provider.name,
-                            "failure",
-                            Some(status.as_u16()),
-                            (None, None),
-                            attempt_started.elapsed().as_millis() as u64,
-                            &trace,
-                            Some("invalid_provider_response"),
-                        ))
-                        .await;
-                    continue;
-                }
-            };
+        let openai_response = match normalize_chat_response_with_tool_limit(
+            provider.format,
+            parsed,
+            &requested_model,
+            crate::ollama_tools::tool_call_limit(&body),
+        ) {
+            Ok(response) => response,
+            Err(message) => {
+                last_status = StatusCode::BAD_GATEWAY;
+                last_retry_after_seconds = None;
+                last_error = format!(
+                    "Provider '{}' returned an unsupported response: {message}",
+                    provider.name
+                );
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("invalid_provider_response"),
+                    ))
+                    .await;
+                continue;
+            }
+        };
         let response_body = if caller_anthropic {
             openai_to_anthropic_response(&openai_response, &requested_model)
         } else {
@@ -6792,12 +6815,30 @@ fn set_retry_after(response: &mut Response, seconds: u64) {
 
 fn normalize_chat_response(
     format: ApiFormat,
+    body: Value,
+    requested_model: &str,
+) -> Result<Value, String> {
+    normalize_chat_response_with_tool_limit(
+        format,
+        body,
+        requested_model,
+        crate::ollama_tools::MAX_TOOL_CALLS,
+    )
+}
+
+fn normalize_chat_response_with_tool_limit(
+    format: ApiFormat,
     mut body: Value,
     requested_model: &str,
+    max_tool_calls: usize,
 ) -> Result<Value, String> {
     match format {
         ApiFormat::Anthropic => Ok(anthropic_to_openai_response(&body, requested_model)),
-        ApiFormat::Ollama => crate::ollama::ollama_response_to_openai(&body, requested_model),
+        ApiFormat::Ollama => crate::ollama::ollama_response_to_openai_with_tool_limit(
+            &body,
+            requested_model,
+            max_tool_calls,
+        ),
         ApiFormat::OpenAi => {
             body["model"] = json!(requested_model);
             Ok(body)
@@ -9748,6 +9789,18 @@ mod tests {
             chat_request_capabilities(&json!({"functions":[{"name":"lookup"}]})),
             vec![ModelCapability::Tools]
         );
+        assert_eq!(
+            chat_request_capabilities(
+                &json!({"tool_choice":"none","tools":[{"type":"function","function":{"name":"lookup"}}]})
+            ),
+            Vec::<ModelCapability>::new()
+        );
+        assert_eq!(
+            chat_request_capabilities(
+                &json!({"messages":[{"role":"assistant","tool_calls":[{"id":"call-1"}]},{"role":"tool","tool_call_id":"call-1","content":"result"}]})
+            ),
+            vec![ModelCapability::Tools]
+        );
         let reasoning_request = json!({"messages":[{"role":"assistant","reasoning_content":"prior","encrypted_content":"opaque"}]});
         assert_eq!(
             chat_request_capabilities(&reasoning_request),
@@ -11543,6 +11596,147 @@ mod tests {
         assert_eq!(requests[0]["options"]["num_predict"], 24);
         assert_eq!(requests[0]["stream"], true);
         assert_eq!(requests[1]["stream"], false);
+        drop(requests);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn ollama_tool_calls_map_request_history_json_response_and_sse() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mock = OllamaMockState {
+            requests: requests.clone(),
+            tags_requests: Arc::new(Mutex::new(0)),
+            content_type: "application/x-ndjson",
+            stream_body: concat!(
+                r#"{"model":"qwen-local","done":false,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call-result","type":"function","function":{"index":0,"name":"get_weather","arguments":{"city":"Paris"}}}]}}"#,
+                "\n",
+                r#"{"model":"qwen-local","done":true,"done_reason":"stop","prompt_eval_count":9,"eval_count":2,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call-result","type":"function","function":{"index":0,"name":"get_weather","arguments":{"city":"Paris"}}}]}}"#
+            )
+            .as_bytes(),
+            nonstream_body: br#"{"model":"qwen-local","done":true,"done_reason":"stop","prompt_eval_count":9,"eval_count":2,"message":{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"index":0,"name":"get_weather","arguments":{"city":"Paris"}}}]}}"#,
+        };
+        let (base_url, upstream) = start_ollama_mock(mock).await;
+        let request_body = json!({
+            "model":"ollama-tools",
+            "messages":[
+                {"role":"user","content":"Weather in Paris?"},
+                {"role":"assistant","tool_calls":[{"id":"call-history","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+                {"role":"tool","tool_call_id":"call-history","content":"20 C"}
+            ],
+            "tools":[{"type":"function","function":{"name":"get_weather","description":"Look up weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],
+            "tool_choice":"auto",
+            "parallel_tool_calls":false
+        });
+
+        let mut unsupported_provider = combo_provider(
+            "p-ollama-no-tools",
+            "Ollama without declared tools",
+            &base_url,
+            ApiFormat::Ollama,
+            "ollama-tools",
+            "qwen-local",
+        );
+        unsupported_provider.models[0].capabilities = Some(Vec::new());
+        let unsupported = app(AppState::test_with_config(
+            AppConfig {
+                providers: vec![unsupported_provider],
+                max_attempts: 1,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        ))
+        .oneshot(json_request("POST", "/v1/chat/completions", &request_body))
+        .await
+        .unwrap();
+        assert_eq!(unsupported.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response_json(unsupported).await["error"]["type"],
+            "unsupported_model_capability"
+        );
+        assert!(requests.lock().unwrap().is_empty());
+
+        let mut supported_provider = combo_provider(
+            "p-ollama-tools",
+            "Ollama with declared tools",
+            &base_url,
+            ApiFormat::Ollama,
+            "ollama-tools",
+            "qwen-local",
+        );
+        supported_provider.models[0].capabilities =
+            Some(vec![ModelCapability::Tools, ModelCapability::Streaming]);
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![supported_provider],
+                max_attempts: 1,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let completed = app(state.clone())
+            .oneshot(json_request("POST", "/v1/chat/completions", &request_body))
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), StatusCode::OK);
+        let completed = response_json(completed).await;
+        assert_eq!(completed["choices"][0]["finish_reason"], "tool_calls");
+        let completed_call = &completed["choices"][0]["message"]["tool_calls"][0];
+        assert!(completed_call["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(completed_call["function"]["name"], "get_weather");
+        assert_eq!(
+            completed_call["function"]["arguments"],
+            "{\"city\":\"Paris\"}"
+        );
+
+        let mut stream_request = request_body.clone();
+        stream_request["stream"] = json!(true);
+        let streamed = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &stream_request,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(streamed.status(), StatusCode::OK);
+        let streamed = String::from_utf8(
+            axum::body::to_bytes(streamed.into_body(), 32_768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let stream_events = streamed
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .collect::<Vec<_>>();
+        let tool_call_deltas = stream_events
+            .iter()
+            .filter_map(|event| event.pointer("/choices/0/delta/tool_calls"))
+            .flat_map(|calls| calls.as_array().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(tool_call_deltas.len(), 1);
+        assert_eq!(tool_call_deltas[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            stream_events.last().unwrap()["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
+        assert_eq!(streamed.matches("data: [DONE]").count(), 1);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            requests[0]["messages"][1]["tool_calls"][0]["function"]["arguments"]["city"],
+            "Paris"
+        );
+        assert_eq!(requests[0]["messages"][2]["tool_name"], "get_weather");
+        assert_eq!(requests[0]["messages"][2]["content"], "20 C");
+        assert_eq!(requests[0]["stream"], false);
+        assert_eq!(requests[1]["stream"], true);
         drop(requests);
         upstream.abort();
     }

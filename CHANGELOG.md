@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.17
+
+- Added OpenAI-compatible function-tool mapping to native Ollama `/api/chat`: tool definitions, `tool_choice: auto/none`, assistant-call history and tool results, JSON responses, and streamed tool-call deltas. D-router forwards tool requests but does not execute functions; unsupported semantics are rejected.
+- Bounded tool inputs and histories (128 tools/calls, 1 MiB aggregate definition/history arguments, indexes 0–127, identifiers up to 256 bytes) and validated returned calls and stream deduplication; Ollama feature tests remain offline/mock.
+- Verified offline/mock: 102 library tests, 404 binary tests, 63 frontend tests, formatting, strict all-target Clippy, JavaScript syntax, diff checks, and inherited `dist/` checksums. The v0.1.17 binary also completed a separate live Gemini 3.5 Flash Lite request through D-router with HTTP 200 and assistant text `OK`; this confirms live provider routing only. Ollama itself remains mock-tested because no local Ollama server is available.
+
 ## v0.1.16
 
 - Added a bounded, text-only native Ollama `/api/chat` provider format with `/api/tags` connection preflight, explicit rejection of unsupported request/response semantics, NDJSON-to-OpenAI-SSE streaming, and preserved terminal-record text. Maps `max_completion_tokens` and Ollama prompt/completion/cached-token usage; absent counts stay unknown.

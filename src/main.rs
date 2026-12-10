@@ -8,6 +8,7 @@ mod native_prompt;
 mod network;
 mod oauth;
 mod ollama;
+mod ollama_tools;
 mod quota;
 mod server;
 mod store;

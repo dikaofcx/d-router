@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Convert the supported text-only subset of OpenAI Chat Completions into Ollama `/api/chat`.
+/// Convert the supported text and function-tool subset of OpenAI Chat Completions into Ollama `/api/chat`.
 pub fn openai_chat_request_to_ollama(body: &Value, model: &str) -> Result<Value, String> {
     if !body.is_object() {
         return Err("Chat request must be a JSON object".to_owned());
@@ -39,8 +39,6 @@ pub fn openai_chat_request_to_ollama(body: &Value, model: &str) -> Result<Value,
         return Err("Ollama model mapping cannot be empty".to_owned());
     }
     for field in [
-        "tools",
-        "tool_choice",
         "functions",
         "function_call",
         "response_format",
@@ -54,9 +52,9 @@ pub fn openai_chat_request_to_ollama(body: &Value, model: &str) -> Result<Value,
     }
     if body
         .get("parallel_tool_calls")
-        .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
+        .is_some_and(|value| !value.is_null() && value.as_bool().is_none())
     {
-        return Err("Ollama adapter supports only `parallel_tool_calls: false`".to_owned());
+        return Err("`parallel_tool_calls` must be a boolean".to_owned());
     }
     if body.get("n").is_some_and(|value| value.as_u64() != Some(1)) {
         return Err("Ollama adapter supports exactly one completion (`n: 1`)".to_owned());
@@ -88,57 +86,16 @@ pub fn openai_chat_request_to_ollama(body: &Value, model: &str) -> Result<Value,
         return Err("`messages` must contain at least one message".to_owned());
     }
 
-    let mut converted = Vec::with_capacity(messages.len());
-    for (index, message) in messages.iter().enumerate() {
-        if !message.is_object() {
-            return Err(format!("`messages[{index}]` must be an object"));
-        }
-        for (field, value) in message.as_object().unwrap() {
-            if !matches!(
-                field.as_str(),
-                "role" | "content" | "tool_calls" | "tool_call_id"
-            ) && !value.is_null()
-            {
-                return Err(format!(
-                    "Ollama adapter does not support `messages[{index}].{field}` yet"
-                ));
-            }
-        }
-        if message
-            .get("tool_calls")
-            .is_some_and(|value| !value.is_null())
-            || message
-                .get("tool_call_id")
-                .is_some_and(|value| !value.is_null())
-        {
-            return Err("Ollama adapter does not support tool-call history yet".to_owned());
-        }
-        let role = message
-            .get("role")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("`messages[{index}].role` must be a string"))?;
-        let role = match role {
-            "system" | "user" | "assistant" => role,
-            "developer" => "system",
-            _ => {
-                return Err(format!(
-                    "Ollama adapter does not support the `{role}` message role yet"
-                ));
-            }
-        };
-        let content = text_content(
-            message
-                .get("content")
-                .ok_or_else(|| format!("`messages[{index}].content` is required"))?,
-            index,
-        )?;
-        converted.push(json!({"role": role, "content": content}));
-    }
+    let converted = crate::ollama_tools::normalize_messages(messages)?;
+    let tools = crate::ollama_tools::normalize_tools(body)?;
 
     let mut request = Map::new();
     request.insert("model".to_owned(), json!(model));
     request.insert("messages".to_owned(), Value::Array(converted));
     request.insert("stream".to_owned(), json!(stream));
+    if let Some(tools) = tools {
+        request.insert("tools".to_owned(), tools);
+    }
 
     let mut options = Map::new();
     for (source, target) in [("temperature", "temperature"), ("top_p", "top_p")] {
@@ -195,39 +152,21 @@ pub fn openai_chat_request_to_ollama(body: &Value, model: &str) -> Result<Value,
     Ok(Value::Object(request))
 }
 
-fn text_content(value: &Value, index: usize) -> Result<String, String> {
-    if let Some(text) = value.as_str() {
-        return Ok(text.to_owned());
-    }
-    if value.is_null() {
-        return Ok(String::new());
-    }
-    let Some(blocks) = value.as_array() else {
-        return Err(format!("`messages[{index}].content` must be text"));
-    };
-    let mut text = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) != Some("text") {
-            return Err("Ollama adapter supports text content blocks only; images and other modalities are not translated".to_owned());
-        }
-        if let Some(object) = block.as_object()
-            && object
-                .keys()
-                .any(|key| !matches!(key.as_str(), "type" | "text"))
-        {
-            return Err("Ollama adapter does not support extra text-block fields yet".to_owned());
-        }
-        let part = block
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Text content blocks require a string `text` value".to_owned())?;
-        text.push(part);
-    }
-    Ok(text.join("\n"))
+/// Convert Ollama's non-streaming `/api/chat` response to OpenAI Chat Completions.
+#[cfg(test)]
+pub fn ollama_response_to_openai(body: &Value, public_model: &str) -> Result<Value, String> {
+    ollama_response_to_openai_with_tool_limit(
+        body,
+        public_model,
+        crate::ollama_tools::MAX_TOOL_CALLS,
+    )
 }
 
-/// Convert Ollama's non-streaming `/api/chat` response to OpenAI Chat Completions.
-pub fn ollama_response_to_openai(body: &Value, public_model: &str) -> Result<Value, String> {
+pub fn ollama_response_to_openai_with_tool_limit(
+    body: &Value,
+    public_model: &str,
+    max_tool_calls: usize,
+) -> Result<Value, String> {
     if !body.is_object() {
         return Err("Ollama response must be a JSON object".to_owned());
     }
@@ -265,12 +204,39 @@ pub fn ollama_response_to_openai(body: &Value, public_model: &str) -> Result<Val
         .and_then(Value::as_object)
         .ok_or_else(|| "Ollama response is missing its assistant message".to_owned())?;
     let content = ollama_assistant_text(message).map_err(str::to_owned)?;
+    let mut tool_calls =
+        crate::ollama_tools::assistant_tool_calls(message).map_err(str::to_owned)?;
+    if tool_calls.len() > max_tool_calls {
+        return Err("Ollama returned more tool calls than the request permits".to_owned());
+    }
+    for (position, tool_call) in tool_calls.iter_mut().enumerate() {
+        let index = tool_call
+            .get("index")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                format!("Ollama tool call at position {position} has an invalid index")
+            })?;
+        if index >= max_tool_calls as u64 {
+            return Err("Ollama returned a tool call index outside the request limit".to_owned());
+        }
+        if let Some(object) = tool_call.as_object_mut() {
+            object.remove("index");
+        }
+    }
     let prompt_tokens = ollama_reported_count(body, "prompt_eval_count").map_err(str::to_owned)?;
     let cached_prompt_tokens =
         ollama_reported_count(body, "prompt_eval_cached_count").map_err(str::to_owned)?;
     let completion_tokens = ollama_reported_count(body, "eval_count").map_err(str::to_owned)?;
     validate_cached_prompt_tokens(prompt_tokens, cached_prompt_tokens).map_err(str::to_owned)?;
     let finish_reason = openai_finish_reason(body.get("done_reason")).map_err(str::to_owned)?;
+    if finish_reason == "tool_calls" && tool_calls.is_empty() {
+        return Err("Ollama reported tool_calls without returning any tool calls".to_owned());
+    }
+    let finish_reason = if tool_calls.is_empty() {
+        finish_reason
+    } else {
+        "tool_calls"
+    };
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -283,6 +249,13 @@ pub fn ollama_response_to_openai(body: &Value, public_model: &str) -> Result<Val
     } else {
         public_model
     };
+    let mut assistant_message = json!({
+        "role":"assistant",
+        "content":if tool_calls.is_empty() || !content.is_empty() { json!(content) } else { Value::Null }
+    });
+    if !tool_calls.is_empty() {
+        assistant_message["tool_calls"] = Value::Array(tool_calls);
+    }
     let mut response = json!({
         "id": id,
         "object": "chat.completion",
@@ -290,7 +263,7 @@ pub fn ollama_response_to_openai(body: &Value, public_model: &str) -> Result<Val
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": content},
+            "message": assistant_message,
             "finish_reason": finish_reason
         }]
     });
@@ -310,19 +283,26 @@ pub fn ollama_assistant_text(message: &Map<String, Value>) -> Result<&str, &'sta
         let supported = match field.as_str() {
             "role" | "content" => true,
             "thinking" => value.is_null() || value.as_str() == Some(""),
-            "tool_calls" | "images" => {
-                value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+            "tool_calls" => {
+                value.is_null() || crate::ollama_tools::ollama_tool_calls_to_openai(value).is_ok()
             }
+            "images" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
             _ => value.is_null(),
         };
         if !supported {
             return Err("Ollama returned a non-text or unsupported assistant message field");
         }
     }
-    message
-        .get("content")
-        .and_then(Value::as_str)
-        .ok_or("Ollama assistant message content must be a string")
+    match message.get("content") {
+        Some(Value::String(content)) => Ok(content),
+        None | Some(Value::Null)
+            if crate::ollama_tools::assistant_tool_calls(message)
+                .is_ok_and(|calls| !calls.is_empty()) =>
+        {
+            Ok("")
+        }
+        _ => Err("Ollama assistant message content must be a string"),
+    }
 }
 
 pub fn ollama_reported_count(
@@ -376,6 +356,7 @@ pub fn openai_finish_reason(done_reason: Option<&Value>) -> Result<&'static str,
             "stop" => Ok("stop"),
             "length" => Ok("length"),
             "content_filter" => Ok("content_filter"),
+            "tool_calls" => Ok("tool_calls"),
             _ => Err("Ollama returned an unsupported completion finish reason"),
         },
         Some(_) => Err("Ollama done_reason must be a supported string"),
@@ -421,11 +402,66 @@ mod tests {
     #[test]
     fn request_rejects_features_that_would_be_silently_lost() {
         for request in [
-            json!({"messages":[{"role":"user","content":"x"}],"tools":[]}),
             json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}),
             json!({"messages":[{"role":"tool","content":"result"}]}),
             json!({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_object"}}),
             json!({"messages":[{"role":"user","content":"x"}],"n":2}),
+        ] {
+            assert!(openai_chat_request_to_ollama(&request, "model").is_err());
+        }
+    }
+
+    #[test]
+    fn request_maps_function_tools_and_tool_call_history() {
+        let request = openai_chat_request_to_ollama(
+            &json!({
+                "messages":[
+                    {"role":"user","content":"Weather in Paris?"},
+                    {"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+                    {"role":"tool","tool_call_id":"call-1","content":"20 C"}
+                ],
+                "tools":[{"type":"function","function":{"name":"get_weather","description":"Look up weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],
+                "tool_choice":"auto",
+                "parallel_tool_calls":false
+            }),
+            "qwen-local",
+        )
+        .unwrap();
+
+        assert_eq!(request["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            request["messages"][1]["tool_calls"][0]["function"]["index"],
+            0
+        );
+        assert_eq!(
+            request["messages"][1]["tool_calls"][0]["function"]["arguments"]["city"],
+            "Paris"
+        );
+        assert_eq!(request["messages"][2]["role"], "tool");
+        assert_eq!(request["messages"][2]["tool_name"], "get_weather");
+        assert_eq!(request["messages"][2]["content"], "20 C");
+        assert!(request.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn request_tool_choice_none_omits_tools_and_unsupported_choices_fail_closed() {
+        let request = openai_chat_request_to_ollama(
+            &json!({
+                "messages":[{"role":"user","content":"x"}],
+                "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+                "tool_choice":"none"
+            }),
+            "model",
+        )
+        .unwrap();
+        assert!(request.get("tools").is_none());
+
+        for request in [
+            json!({"messages":[{"role":"user","content":"x"}],"tool_choice":"required"}),
+            json!({"messages":[{"role":"user","content":"x"}],"tool_choice":{"type":"function","function":{"name":"lookup"}}}),
+            json!({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"lookup","strict":true}}]}),
+            json!({"messages":[{"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"not-json"}}]}]}),
+            json!({"messages":[{"role":"tool","tool_call_id":"missing-call","content":"x"}]}),
         ] {
             assert!(openai_chat_request_to_ollama(&request, "model").is_err());
         }
@@ -488,6 +524,45 @@ mod tests {
         assert_eq!(response["usage"]["prompt_tokens"], 12);
         assert_eq!(response["usage"]["completion_tokens"], 5);
         assert_eq!(response["usage"]["total_tokens"], 17);
+    }
+
+    #[test]
+    fn response_maps_tool_calls_and_enforces_parallel_tool_limit() {
+        let body = json!({
+            "done":true,
+            "done_reason":"stop",
+            "prompt_eval_count":12,
+            "eval_count":3,
+            "message":{"role":"assistant","content":"","tool_calls":[
+                {"type":"function","function":{"index":0,"name":"lookup","arguments":{"city":"Paris"}}}
+            ]}
+        });
+        let response = ollama_response_to_openai(&body, "public-alias").unwrap();
+        let call = &response["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(response["choices"][0]["message"]["content"], Value::Null);
+        assert_eq!(response["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["id"], "call_0");
+        assert_eq!(call["function"]["name"], "lookup");
+        assert_eq!(call["function"]["arguments"], "{\"city\":\"Paris\"}");
+
+        let two_calls = json!({
+            "done":true,
+            "message":{"role":"assistant","content":"","tool_calls":[
+                {"type":"function","function":{"index":0,"name":"one","arguments":{}}},
+                {"type":"function","function":{"index":1,"name":"two","arguments":{}}}
+            ]}
+        });
+        assert!(ollama_response_to_openai_with_tool_limit(&two_calls, "m", 1).is_err());
+        assert!(ollama_response_to_openai(&two_calls, "m").is_ok());
+
+        let wrong_index = json!({
+            "done":true,
+            "message":{"role":"assistant","content":"","tool_calls":[
+                {"type":"function","function":{"index":1,"name":"one","arguments":{}}}
+            ]}
+        });
+        assert!(ollama_response_to_openai_with_tool_limit(&wrong_index, "m", 1).is_err());
     }
 
     #[test]
