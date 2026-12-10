@@ -435,6 +435,8 @@ pub struct RuntimeTransportOverlay {
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub url_parameters: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
     pub endpoint_candidates: Vec<RuntimeEndpointCandidate>,
 }

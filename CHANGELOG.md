@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.11
+
+- Added bounded native Rust URL path placeholders to per-account runtime transport overlays. Placeholder values are percent-encoded as single path segments; malformed/missing/unused parameters and credential-like names are rejected before network access. Host and query selection remain unavailable.
+- Applied template resolution to account-scoped chat, embeddings, preflight, and model-discovery URLs; verified through offline/unit/mock tests. No provider-live request was made.
+
 ## v0.1.10
 
 - Added up to four per-account inference endpoint candidates, tagged by `api_key` or `oauth` mode, tried in declared order before the account/provider base URL.

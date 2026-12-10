@@ -1240,14 +1240,24 @@ fn validate_runtime_transport(transport: Option<&RuntimeTransportOverlay>) -> Re
             || normalized.split('/').skip(1).any(|segment| {
                 segment.is_empty()
                     || matches!(segment, "." | "..")
-                    || !segment.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
-                    })
+                    || if let Some(name) =
+                        segment.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                    {
+                        !is_runtime_url_parameter_name(name)
+                    } else {
+                        segment.contains('{')
+                            || segment.contains('}')
+                            || !segment.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric()
+                                    || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                            })
+                    }
             })
         {
-            return Err("Transport URL suffix must be a short, relative path prefix".to_owned());
+            return Err("Transport URL suffix must be a short relative path with whole-segment placeholders".to_owned());
         }
     }
+    validate_runtime_url_parameters(transport)?;
     if transport.headers.len() > 32 {
         return Err("Transport overlay may define at most 32 headers".to_owned());
     }
@@ -1298,6 +1308,82 @@ fn validate_runtime_transport(transport: Option<&RuntimeTransportOverlay>) -> Re
         if total_bytes > 8_192 {
             return Err("Transport overlay headers exceed the 8 KiB limit".to_owned());
         }
+    }
+    Ok(())
+}
+
+const MAX_RUNTIME_URL_PARAMETERS: usize = 8;
+const MAX_RUNTIME_URL_PARAMETER_BYTES: usize = 512;
+
+fn is_runtime_url_parameter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().enumerate().all(|(index, byte)| {
+            if index == 0 {
+                byte.is_ascii_lowercase()
+            } else {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+            }
+        })
+        && ![
+            "auth",
+            "api_key",
+            "key",
+            "token",
+            "secret",
+            "credential",
+            "password",
+            "cookie",
+            "bearer",
+            "signature",
+        ]
+        .iter()
+        .any(|reserved| name.contains(reserved))
+}
+
+fn validate_runtime_url_parameters(transport: &RuntimeTransportOverlay) -> Result<(), String> {
+    if transport.url_parameters.len() > MAX_RUNTIME_URL_PARAMETERS {
+        return Err(format!(
+            "Transport URL templates may define at most {MAX_RUNTIME_URL_PARAMETERS} path parameters"
+        ));
+    }
+    let mut referenced = HashSet::new();
+    if let Some(suffix) = transport.url_suffix.as_deref() {
+        for segment in suffix.trim_end_matches('/').split('/').skip(1) {
+            if let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                if !is_runtime_url_parameter_name(name) {
+                    return Err(
+                        "Transport URL template contains an invalid parameter name".to_owned()
+                    );
+                }
+                referenced.insert(name);
+            }
+        }
+    }
+    for (name, value) in &transport.url_parameters {
+        if !is_runtime_url_parameter_name(name) {
+            return Err(
+                "Transport URL parameter names must be lowercase path identifiers".to_owned(),
+            );
+        }
+        if value.is_empty()
+            || value.len() > MAX_RUNTIME_URL_PARAMETER_BYTES
+            || value.chars().any(char::is_control)
+            || matches!(value.as_str(), "." | "..")
+        {
+            return Err(
+                "Transport URL parameter values must be non-empty, bounded path values".to_owned(),
+            );
+        }
+        if !referenced.contains(name.as_str()) {
+            return Err("Transport URL parameters must be referenced by url_suffix".to_owned());
+        }
+    }
+    if referenced
+        .iter()
+        .any(|name| !transport.url_parameters.contains_key(*name))
+    {
+        return Err("Every transport URL placeholder needs a configured path parameter".to_owned());
     }
     Ok(())
 }
@@ -6558,14 +6644,53 @@ fn account_transport_base_url_for_base(
     }
     validate_base_url(base)?;
     let mut resolved = base.trim_end_matches('/').to_owned();
-    if let Some(suffix) = overlay.and_then(|transport| transport.url_suffix.as_deref()) {
-        resolved.push_str(suffix.trim_end_matches('/'));
+    if let Some(transport) = overlay
+        && let Some(suffix) = transport.url_suffix.as_deref()
+    {
+        resolved.push_str(&resolve_runtime_url_suffix(
+            suffix,
+            &transport.url_parameters,
+        )?);
     }
     if resolved.len() > 2_048 {
         return Err("Resolved account transport URL is too long".to_owned());
     }
     validate_base_url(&resolved)?;
     Ok(resolved)
+}
+
+fn resolve_runtime_url_suffix(
+    suffix: &str,
+    parameters: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut resolved = String::new();
+    for segment in suffix.trim_end_matches('/').split('/').skip(1) {
+        resolved.push('/');
+        if let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let value = parameters.get(name).ok_or_else(|| {
+                "Transport URL placeholder has no configured path parameter".to_owned()
+            })?;
+            resolved.push_str(&encode_url_path_segment(value));
+        } else {
+            resolved.push_str(segment);
+        }
+    }
+    Ok(resolved)
+}
+
+fn encode_url_path_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[(byte >> 4) as usize]));
+            encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
+        }
+    }
+    encoded
 }
 
 fn account_endpoint(
@@ -11974,6 +12099,7 @@ mod tests {
         let valid = RuntimeTransportOverlay {
             base_url: Some("https://api.example.test/v1".to_owned()),
             url_suffix: Some("/tenant_1".to_owned()),
+            url_parameters: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::from([(
                 "x-account-route".to_owned(),
                 "tenant-1".to_owned(),
@@ -12012,6 +12138,123 @@ mod tests {
             assert!(
                 validate_runtime_transport(Some(&invalid)).is_err(),
                 "{suffix}"
+            );
+        }
+        let templated = RuntimeTransportOverlay {
+            url_suffix: Some("/tenants/{tenant}/projects/{project}".to_owned()),
+            url_parameters: std::collections::BTreeMap::from([
+                ("tenant".to_owned(), "tenant/one".to_owned()),
+                ("project".to_owned(), "project one".to_owned()),
+            ]),
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&templated)).is_ok());
+        let legacy: RuntimeTransportOverlay =
+            serde_json::from_str(r#"{"url_suffix":"/tenant"}"#).unwrap();
+        assert!(legacy.url_parameters.is_empty());
+
+        for (suffix, parameters) in [
+            (
+                "/tenants/{tenant-id}".to_owned(),
+                std::collections::BTreeMap::from([("tenant-id".to_owned(), "one".to_owned())]),
+            ),
+            (
+                "/tenants/{tenant}".to_owned(),
+                std::collections::BTreeMap::new(),
+            ),
+            (
+                "/tenants/{tenant}".to_owned(),
+                std::collections::BTreeMap::from([
+                    ("tenant".to_owned(), "one".to_owned()),
+                    ("unused".to_owned(), "two".to_owned()),
+                ]),
+            ),
+            (
+                "/tenants/{api_key}".to_owned(),
+                std::collections::BTreeMap::from([("api_key".to_owned(), "secret".to_owned())]),
+            ),
+            (
+                "/tenants/{apikey}".to_owned(),
+                std::collections::BTreeMap::from([("apikey".to_owned(), "secret".to_owned())]),
+            ),
+            (
+                "/tenants/{access_token}".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "access_token".to_owned(),
+                    "secret".to_owned(),
+                )]),
+            ),
+            (
+                "/tenants/{bearer}".to_owned(),
+                std::collections::BTreeMap::from([("bearer".to_owned(), "secret".to_owned())]),
+            ),
+            (
+                "/tenants/{tenant}-suffix".to_owned(),
+                std::collections::BTreeMap::from([("tenant".to_owned(), "one".to_owned())]),
+            ),
+        ] {
+            let invalid = RuntimeTransportOverlay {
+                url_suffix: Some(suffix.clone()),
+                url_parameters: parameters,
+                ..RuntimeTransportOverlay::default()
+            };
+            assert!(
+                validate_runtime_transport(Some(&invalid)).is_err(),
+                "{suffix}"
+            );
+        }
+        let parameter_count = MAX_RUNTIME_URL_PARAMETERS;
+        let parameters: std::collections::BTreeMap<_, _> = (0..parameter_count)
+            .map(|index| (format!("p{index}"), "value".to_owned()))
+            .collect();
+        let suffix = format!(
+            "/{}",
+            (0..parameter_count)
+                .map(|index| format!("{{p{index}}}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let at_parameter_limit = RuntimeTransportOverlay {
+            url_suffix: Some(suffix),
+            url_parameters: parameters,
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&at_parameter_limit)).is_ok());
+
+        let over_limit_parameters: std::collections::BTreeMap<_, _> = (0
+            ..=MAX_RUNTIME_URL_PARAMETERS)
+            .map(|index| (format!("p{index}"), "value".to_owned()))
+            .collect();
+        let over_limit_suffix = format!(
+            "/{}",
+            (0..=MAX_RUNTIME_URL_PARAMETERS)
+                .map(|index| format!("{{p{index}}}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let over_parameter_limit = RuntimeTransportOverlay {
+            url_suffix: Some(over_limit_suffix),
+            url_parameters: over_limit_parameters,
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&over_parameter_limit)).is_err());
+
+        for (value, expected_valid) in [
+            ("x".repeat(MAX_RUNTIME_URL_PARAMETER_BYTES), true),
+            ("x".repeat(MAX_RUNTIME_URL_PARAMETER_BYTES + 1), false),
+            (String::new(), false),
+            (".".to_owned(), false),
+            ("..".to_owned(), false),
+            ("line\nbreak".to_owned(), false),
+        ] {
+            let value_case = RuntimeTransportOverlay {
+                url_suffix: Some("/tenants/{tenant}".to_owned()),
+                url_parameters: std::collections::BTreeMap::from([("tenant".to_owned(), value)]),
+                ..RuntimeTransportOverlay::default()
+            };
+            assert_eq!(
+                validate_runtime_transport(Some(&value_case)).is_ok(),
+                expected_valid
             );
         }
         for forbidden_name in [
@@ -12060,7 +12303,11 @@ mod tests {
             id: "account-a".to_owned(),
             runtime_transport: Some(RuntimeTransportOverlay {
                 base_url: Some("https://account.example.test/v1".to_owned()),
-                url_suffix: Some("/account-a".to_owned()),
+                url_suffix: Some("/accounts/{tenant}/projects/{project}".to_owned()),
+                url_parameters: std::collections::BTreeMap::from([
+                    ("tenant".to_owned(), "tenant west/1".to_owned()),
+                    ("project".to_owned(), "model api/東京?x=1".to_owned()),
+                ]),
                 headers: std::collections::BTreeMap::from([(
                     "x-account-route".to_owned(),
                     "a".to_owned(),
@@ -12076,11 +12323,11 @@ mod tests {
         assert!(!summary.to_string().contains("x-account-route"));
         assert_eq!(
             account_endpoint(&provider, &account, false).unwrap(),
-            "https://account.example.test/v1/account-a/chat/completions"
+            "https://account.example.test/v1/accounts/tenant%20west%2F1/projects/model%20api%2F%E6%9D%B1%E4%BA%AC%3Fx%3D1/chat/completions"
         );
         assert_eq!(
             account_embeddings_endpoint(&provider, &account).unwrap(),
-            "https://account.example.test/v1/account-a/embeddings"
+            "https://account.example.test/v1/accounts/tenant%20west%2F1/projects/model%20api%2F%E6%9D%B1%E4%BA%AC%3Fx%3D1/embeddings"
         );
         let first_key = model_discovery_cache_key(&provider, &account, "token");
         account
@@ -13857,6 +14104,7 @@ mod tests {
         let overlay = |base_url: String, suffix: &str, route: &str| RuntimeTransportOverlay {
             base_url: Some(base_url),
             url_suffix: Some(suffix.to_owned()),
+            url_parameters: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::from([(
                 "x-account-route".to_owned(),
                 route.to_owned(),
@@ -13969,10 +14217,13 @@ mod tests {
                     listener,
                     Router::new()
                         .route(
-                            "/v1/tenant/embeddings",
+                            "/v1/tenant/us-west-2/embeddings",
                             post(mock_runtime_transport_embeddings),
                         )
-                        .route("/v1/tenant/models", get(mock_runtime_transport_models))
+                        .route(
+                            "/v1/tenant/us-west-2/models",
+                            get(mock_runtime_transport_models),
+                        )
                         .with_state(mock),
                 )
                 .await
@@ -13998,7 +14249,11 @@ mod tests {
             api_key: Some("tenant-provider-secret".to_owned()),
             runtime_transport: Some(RuntimeTransportOverlay {
                 base_url: Some(format!("http://{address}/v1")),
-                url_suffix: Some("/tenant".to_owned()),
+                url_suffix: Some("/tenant/{region}".to_owned()),
+                url_parameters: std::collections::BTreeMap::from([(
+                    "region".to_owned(),
+                    "us-west-2".to_owned(),
+                )]),
                 headers: std::collections::BTreeMap::from([(
                     "x-account-route".to_owned(),
                     "tenant".to_owned(),
