@@ -2833,6 +2833,7 @@ mod tests {
             oauth: None,
             accounts: Vec::new(),
             account_selection: AccountSelection::RoundRobin,
+            auth: None,
             monthly_budget_usd: None,
         }
     }

@@ -1,8 +1,8 @@
-# Roadmap backlog dan ledger implementasi: 112 fitur D-router
+# Roadmap backlog dan ledger implementasi: 113 fitur D-router
 
 **Status dokumen:** backlog sintesis riset dan catatan implementasi. Entri **implemented in D-router** hanya ditandai setelah implementasi native Rust, tes, dan dokumentasi diverifikasi. Entri berstatus **implemented (upstream 9Router)** adalah perilaku/kontrak yang teramati atau terdokumentasi di upstream dan belum boleh dianggap tersedia di D-router. Entri **documented contract (upstream unwired)** hanya didefinisikan dalam skema upstream, belum terhubung ke runtime. Entri **proposal** adalah usulan/derived untuk D-router dan belum terverifikasi sebagai fitur upstream.
 
-**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 112 ID unik (`f001`–`f112`), P1 10, P2 53, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
+**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 113 ID unik (`f001`–`f113`), P1 11, P2 53, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
 
 | ID | Fitur / inti | Fase | Status | Sumber primer |
 |---|---|---:|---|---|
@@ -128,6 +128,9 @@
 ## Implementasi native di D-router
 
 Status `implemented in D-router` menandai implementasi lokal yang sudah diverifikasi dan dijelaskan kembali pada ledger ini. Status `implemented (upstream 9Router)`, `documented contract (upstream unwired)`, dan `proposal` menjelaskan bukti upstream atau asal usul rancangan; label upstream bukan status implementasi D-router.
+
+
+- **f113 — partial in D-router (subset of pa001):** Provider dapat menyimpan descriptor auth serde opsional dengan mode berurutan dan unik (`api_key`, `oauth`), explicit no-auth, serta placement typed terbatas (format default, Bearer, raw Authorization, `api-key`, `x-api-key`). Descriptor explicit divalidasi saat provider/account CRUD, diagnostics, dan tepat sebelum refresh/request; resolver memilih sumber tersedia pertama sesuai urutan, dan OAuth hanya di-refresh jika menjadi sumber terpilih. Descriptor absent mempertahankan legacy behavior. UI menyediakan source/order dan placement; PUT lama tanpa `auth` mempertahankan descriptor, sedangkan `null` mereset ke legacy. **Belum termasuk:** provider registry, device/OIDC/SSO, custom auth schemes, provider-live test, dan upstream runtime parity. Verifikasi offline/mock; ini bukan klaim 100+ fitur native selesai.
 
 - **f112 — partial in D-router (Rust, declared output-limit subset of rp006):** mapping model dapat menyimpan `max_output_tokens` positif `u32` opsional, dan dashboard dapat mengaturnya dengan suffix `| max_output_tokens=N` (dapat digabung dengan daftar capability). Request Chat/Responses/Anthropic Messages/legacy dengan output budget positif yang tidak ambigu melewati mapping yang batasnya diketahui lebih kecil; budget `u64::MAX` dibandingkan tanpa aritmetika overflow. Unknown capacity fail-open, dan urutan kandidat yang tersisa tidak berubah, termasuk kandidat panel/judge Fusion. Jika seluruh kandidat route biasa atau pool panel Fusion dieliminasi oleh batas yang diketahui, request mendapat HTTP 422 `model_capacity_exceeded` sebelum dispatch; judge Fusion yang tak muat mengikuti fallback panel yang sudah ada. Tes offline/mock mencakup fit, non-fit, unknown, overflow, parser, dan penolakan pre-dispatch. **Belum termasuk:** tokenisasi/estimasi prompt, batas total context, estimasi gambar/PDF/multimodal, atau kapasitas yang ditemukan otomatis dari provider. Tidak ada provider-live test; ini bukan implementasi penuh rp006.
 

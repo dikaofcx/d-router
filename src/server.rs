@@ -1,10 +1,10 @@
 use crate::{
     config::{
-        AccountInput, AccountSelectionInput, AccountSummary, ApiFormat, AppConfig, BudgetInput,
-        ClientApiAccountRef, ClientApiEndpoint, ClientApiKey, ComboInput, ComboStrategy,
-        ComboTarget, CredentialAccount, ModelCapability, ModelCombo, ModelMapping, OAuthConfig,
-        OAuthRefreshStatus, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary,
-        SettingsInput, Tier, TokenRequestEncoding,
+        AccountInput, AccountSelection, AccountSelectionInput, AccountSummary, ApiFormat,
+        AppConfig, AuthCapability, AuthMode, BudgetInput, ClientApiAccountRef, ClientApiEndpoint,
+        ClientApiKey, ComboInput, ComboStrategy, ComboTarget, CredentialAccount, ModelCapability,
+        ModelCombo, ModelMapping, OAuthConfig, OAuthRefreshStatus, Provider, ProviderBudgetInput,
+        ProviderInput, ProviderSummary, SettingsInput, Tier, TokenRequestEncoding,
     },
     images, json_schema, network,
     oauth::{
@@ -1037,6 +1037,43 @@ async fn list_providers(State(state): State<AppState>, headers: HeaderMap) -> Re
     Json(summaries).into_response()
 }
 
+fn validate_auth_descriptor(provider: &Provider) -> Result<(), String> {
+    provider.validate_auth_capability()
+}
+
+fn validate_auth_input(
+    auth: Option<&AuthCapability>,
+    accounts: &[CredentialAccount],
+    api_key: Option<&str>,
+    oauth: Option<&OAuthConfig>,
+) -> Result<(), String> {
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    auth.validate()?;
+    let mut probe = Provider {
+        id: String::new(),
+        name: String::new(),
+        base_url: String::new(),
+        format: ApiFormat::default(),
+        tier: Tier::default(),
+        priority: 0,
+        enabled: true,
+        models: Vec::new(),
+        api_key: api_key.map(str::to_owned),
+        oauth: oauth.cloned(),
+        accounts: accounts.to_vec(),
+        account_selection: AccountSelection::default(),
+        auth: Some(auth.clone()),
+        monthly_budget_usd: None,
+    };
+    if !accounts.is_empty() {
+        probe.api_key = None;
+        probe.oauth = None;
+    }
+    validate_auth_descriptor(&probe)
+}
+
 fn validate_account_input(input: &AccountInput) -> Result<(), String> {
     let name = input.name.trim();
     if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
@@ -1140,6 +1177,21 @@ async fn create_account(
     if let Err(message) = validate_account_input(&input) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
+    let Some(provider) = state.find_provider(&provider_id).await else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    if let Err(message) = validate_auth_input(
+        provider.auth.as_ref(),
+        &[],
+        input.api_key.as_deref(),
+        input.oauth.as_ref(),
+    ) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     let mut account = CredentialAccount {
         id: Uuid::new_v4().to_string(),
         name: input.name.trim().to_owned(),
@@ -1206,6 +1258,17 @@ async fn update_account(
             "not_found_error",
         );
     };
+    let proposed_key = input
+        .api_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+        .or(account.api_key.as_deref());
+    let proposed_oauth = input.oauth.as_ref().or(account.oauth.as_ref());
+    if let Err(message) =
+        validate_auth_input(provider.auth.as_ref(), &[], proposed_key, proposed_oauth)
+    {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     account.name = input.name.trim().to_owned();
     account.enabled = input.enabled;
     account.priority = input.priority;
@@ -1223,6 +1286,26 @@ async fn update_account(
             "An account needs an API key or OAuth credential",
             "invalid_request_error",
         );
+    }
+    let proposed_provider = {
+        let mut candidate = provider.clone();
+        candidate.accounts = candidate
+            .credential_accounts()
+            .into_iter()
+            .map(|saved| {
+                if saved.id == account.id {
+                    account.clone()
+                } else {
+                    saved
+                }
+            })
+            .collect();
+        candidate.api_key = None;
+        candidate.oauth = None;
+        candidate
+    };
+    if let Err(message) = validate_auth_descriptor(&proposed_provider) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     match state.replace_account(&provider_id, account).await {
         Ok(true) => Json(json!({"ok":true})).into_response(),
@@ -1391,7 +1474,15 @@ async fn create_provider(
     if let Err(message) = validate_embedded_accounts(&input.accounts) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
+    if let Some(auth) = input.auth.as_ref()
+        && let Err(message) = auth.validate()
+    {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     let provider = input.into_provider();
+    if let Err(message) = validate_auth_descriptor(&provider) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     let config = state.config_snapshot().await;
     if provider
         .models
@@ -1424,6 +1515,17 @@ struct ProviderMetadataInput {
     priority: i32,
     enabled: bool,
     models: Vec<ModelMapping>,
+    #[serde(default, deserialize_with = "deserialize_optional_auth")]
+    auth: Option<Option<AuthCapability>>,
+}
+
+fn deserialize_optional_auth<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<AuthCapability>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<AuthCapability>::deserialize(deserializer).map(Some)
 }
 
 async fn update_provider(
@@ -1528,6 +1630,12 @@ async fn update_provider(
     provider.tier = input.tier;
     provider.priority = input.priority;
     provider.enabled = input.enabled;
+    if let Some(auth) = input.auth {
+        provider.auth = auth;
+    }
+    if let Err(message) = validate_auth_descriptor(&provider) {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
+    }
     provider.models = input
         .models
         .into_iter()
@@ -4717,16 +4825,35 @@ fn endpoint_for_path(base: &str, path: &str) -> String {
 fn auth_headers(
     request: reqwest::RequestBuilder,
     format: ApiFormat,
+    capability: Option<&AuthCapability>,
     token: &str,
 ) -> reqwest::RequestBuilder {
     if token.is_empty() {
-        return request;
+        return if format == ApiFormat::Anthropic
+            && capability.is_some_and(|auth| auth.modes.is_empty())
+        {
+            request.header("anthropic-version", "2023-06-01")
+        } else {
+            request
+        };
     }
-    match format {
-        ApiFormat::OpenAi => request.bearer_auth(token),
-        ApiFormat::Anthropic => request
-            .header("x-api-key", token)
-            .header("anthropic-version", "2023-06-01"),
+    let placement = capability.map(|c| c.placement);
+    let request = match placement {
+        Some(crate::config::AuthPlacement::Bearer) => request.bearer_auth(token),
+        Some(crate::config::AuthPlacement::RawAuthorization) => {
+            request.header("authorization", token)
+        }
+        Some(crate::config::AuthPlacement::ApiKey) => request.header("api-key", token),
+        Some(crate::config::AuthPlacement::XApiKey) => request.header("x-api-key", token),
+        Some(crate::config::AuthPlacement::Default) | None => match format {
+            ApiFormat::OpenAi => request.bearer_auth(token),
+            ApiFormat::Anthropic => request.header("x-api-key", token),
+        },
+    };
+    if format == ApiFormat::Anthropic {
+        request.header("anthropic-version", "2023-06-01")
+    } else {
+        request
     }
 }
 
@@ -4746,14 +4873,18 @@ async fn credential_for_account(
     provider: Provider,
     mut account: CredentialAccount,
 ) -> Result<(Provider, CredentialAccount, String), String> {
+    validate_auth_descriptor(&provider)?;
     let mut credential_provider = provider.clone();
     credential_provider.api_key = account.api_key.clone();
     credential_provider.oauth = account.oauth.clone();
-    let refresh_lock = if oauth_needs_refresh(credential_provider.oauth.as_ref()) {
-        Some(state.oauth_refresh_lock(&provider.id, &account.id).await)
-    } else {
-        None
-    };
+    let should_refresh_oauth = provider.auth.is_none()
+        || selected_auth_mode(&credential_provider) == Some(AuthMode::OAuth);
+    let refresh_lock =
+        if should_refresh_oauth && oauth_needs_refresh(credential_provider.oauth.as_ref()) {
+            Some(state.oauth_refresh_lock(&provider.id, &account.id).await)
+        } else {
+            None
+        };
     let _refresh_guard = if let Some(lock) = refresh_lock.as_ref() {
         Some(lock.lock().await)
     } else {
@@ -4848,6 +4979,38 @@ fn oauth_needs_refresh(oauth: Option<&OAuthConfig>) -> bool {
                     .expires_at
                     .is_some_and(|expiry| expiry <= Utc::now() + ChronoDuration::seconds(60)))
     })
+}
+
+fn selected_auth_mode(provider: &Provider) -> Option<AuthMode> {
+    let auth = provider.auth.as_ref()?;
+    auth.modes.iter().copied().find(|mode| match mode {
+        AuthMode::ApiKey => provider
+            .api_key
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()),
+        AuthMode::OAuth => provider.oauth.as_ref().is_some_and(|oauth| {
+            oauth
+                .refresh_token
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+                || oauth.access_token.as_deref().is_some_and(|value| {
+                    !value.is_empty()
+                        && oauth
+                            .expires_at
+                            .is_none_or(|expiry| expiry > Utc::now() + ChronoDuration::seconds(60))
+                })
+        }),
+    })
+}
+
+fn selected_auth_mode_for_account(
+    provider: &Provider,
+    account: &CredentialAccount,
+) -> Option<AuthMode> {
+    let mut account_provider = provider.clone();
+    account_provider.api_key = account.api_key.clone();
+    account_provider.oauth = account.oauth.clone();
+    selected_auth_mode(&account_provider)
 }
 
 async fn latest_credential_account(
@@ -5151,25 +5314,50 @@ async fn refresh_account_after_rejection(
 async fn credential_for_single(
     mut provider: Provider,
 ) -> Result<(Provider, String), OAuthRefreshError> {
-    if oauth_needs_refresh(provider.oauth.as_ref()) {
+    validate_auth_descriptor(&provider).map_err(OAuthRefreshError::other)?;
+    let selected_mode = selected_auth_mode(&provider);
+    let should_refresh_oauth = provider.auth.is_none() || selected_mode == Some(AuthMode::OAuth);
+    if should_refresh_oauth && oauth_needs_refresh(provider.oauth.as_ref()) {
         let oauth = provider
             .oauth
             .clone()
             .ok_or_else(|| OAuthRefreshError::other("OAuth credentials are missing"))?;
         provider.oauth = Some(refresh_oauth(oauth).await?);
     }
-    let token = provider
-        .oauth
-        .as_ref()
-        .filter(|oauth| {
-            oauth
-                .expires_at
-                .is_none_or(|expiry| expiry > Utc::now() + ChronoDuration::seconds(60))
-        })
-        .and_then(|oauth| oauth.access_token.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| provider.api_key.clone())
-        .unwrap_or_default();
+    let token = if provider.auth.is_some() {
+        match selected_auth_mode(&provider) {
+            Some(AuthMode::OAuth) => provider
+                .oauth
+                .as_ref()
+                .filter(|oauth| {
+                    oauth
+                        .expires_at
+                        .is_none_or(|expiry| expiry > Utc::now() + ChronoDuration::seconds(60))
+                })
+                .and_then(|oauth| oauth.access_token.clone())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_default(),
+            Some(AuthMode::ApiKey) => provider
+                .api_key
+                .clone()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    } else {
+        provider
+            .oauth
+            .as_ref()
+            .filter(|oauth| {
+                oauth
+                    .expires_at
+                    .is_none_or(|expiry| expiry > Utc::now() + ChronoDuration::seconds(60))
+            })
+            .and_then(|oauth| oauth.access_token.clone())
+            .filter(|value| !value.is_empty())
+            .or_else(|| provider.api_key.clone())
+            .unwrap_or_default()
+    };
     if token.is_empty()
         && let Some(status) = provider
             .oauth
@@ -5216,6 +5404,16 @@ async fn credential_for_single(
             "OAuth authorization has not been completed or the access token expired",
         ));
     }
+    if token.is_empty()
+        && provider
+            .auth
+            .as_ref()
+            .is_some_and(|auth| !auth.modes.is_empty())
+    {
+        return Err(OAuthRefreshError::other(
+            "No configured credential matches the declared auth modes",
+        ));
+    }
     Ok((provider, token))
 }
 
@@ -5228,20 +5426,29 @@ async fn send_with_oauth_refresh(
     account: CredentialAccount,
     token: String,
 ) -> Result<(reqwest::Response, CredentialAccount, String), reqwest::Error> {
-    let send =
-        |token: &str| auth_headers(client.post(url.clone()).json(body), provider.format, token);
+    let send = |token: &str| {
+        auth_headers(
+            client.post(url.clone()).json(body),
+            provider.format,
+            provider.auth.as_ref(),
+            token,
+        )
+    };
     let response = send(&token).send().await?;
     let auth_rejection = matches!(
         response.status(),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     );
-    let refreshable_token = account.oauth.as_ref().is_some_and(|oauth| {
-        oauth.access_token.as_deref() == Some(token.as_str())
-            && oauth
-                .refresh_token
-                .as_deref()
-                .is_some_and(|refresh_token| !refresh_token.is_empty())
-    });
+    let refresh_source_selected = provider.auth.is_none()
+        || selected_auth_mode_for_account(provider, &account) == Some(AuthMode::OAuth);
+    let refreshable_token = refresh_source_selected
+        && account.oauth.as_ref().is_some_and(|oauth| {
+            oauth.access_token.as_deref() == Some(token.as_str())
+                && oauth
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|refresh_token| !refresh_token.is_empty())
+        });
     if !auth_rejection || !refreshable_token {
         return Ok((response, account, token));
     }
@@ -5305,7 +5512,12 @@ async fn test_provider(
             );
         }
     };
-    let request = auth_headers(client.get(url), provider.format, &token);
+    let request = auth_headers(
+        client.get(url),
+        provider.format,
+        provider.auth.as_ref(),
+        &token,
+    );
     match request.send().await {
         Ok(response) => {
             state
@@ -5421,10 +5633,15 @@ async fn fetch_model_pages(
             };
             page_url.query_pairs_mut().append_pair(parameter, value);
         }
-        let response = auth_headers(client.get(page_url), ApiFormat::OpenAi, token)
-            .send()
-            .await
-            .map_err(|_| "Could not reach the provider models endpoint".to_owned())?;
+        let response = auth_headers(
+            client.get(page_url),
+            ApiFormat::OpenAi,
+            provider.auth.as_ref(),
+            token,
+        )
+        .send()
+        .await
+        .map_err(|_| "Could not reach the provider models endpoint".to_owned())?;
         let status = response.status();
         state
             .observe_provider_quota(&provider.id, response.headers())
@@ -6068,8 +6285,8 @@ fn safe_upstream_text(text: &str, limit: usize, provider: &Provider) -> String {
 mod tests {
     use super::*;
     use crate::config::{
-        ApiFormat, AppConfig, ComboStrategy, ComboTarget, ModelCombo, ModelMapping, OAuthConfig,
-        Provider, Tier, TokenRequestEncoding,
+        ApiFormat, AppConfig, AuthCapability, AuthMode, AuthPlacement, ComboStrategy, ComboTarget,
+        ModelCombo, ModelMapping, OAuthConfig, Provider, Tier, TokenRequestEncoding,
     };
     use axum::extract::Form;
     use std::time::Duration;
@@ -6079,6 +6296,248 @@ mod tests {
     };
     use tower::ServiceExt;
     use url::Url;
+
+    #[test]
+    fn auth_placement_is_independent_of_credential_mode_and_legacy_headers_remain_defaulted() {
+        let cases = [
+            (
+                AuthMode::ApiKey,
+                AuthPlacement::Default,
+                "authorization",
+                "Bearer probe-token",
+            ),
+            (
+                AuthMode::ApiKey,
+                AuthPlacement::Bearer,
+                "authorization",
+                "Bearer probe-token",
+            ),
+            (
+                AuthMode::ApiKey,
+                AuthPlacement::RawAuthorization,
+                "authorization",
+                "probe-token",
+            ),
+            (
+                AuthMode::OAuth,
+                AuthPlacement::ApiKey,
+                "api-key",
+                "probe-token",
+            ),
+            (
+                AuthMode::OAuth,
+                AuthPlacement::XApiKey,
+                "x-api-key",
+                "probe-token",
+            ),
+        ];
+        for (mode, placement, header_name, expected_value) in cases {
+            let auth = AuthCapability {
+                modes: vec![mode],
+                placement,
+            };
+            let request = auth_headers(
+                reqwest::Client::new().post("https://provider.test/v1/chat/completions"),
+                ApiFormat::OpenAi,
+                Some(&auth),
+                "probe-token",
+            )
+            .build()
+            .unwrap();
+            assert_eq!(request.headers().get(header_name).unwrap(), expected_value);
+        }
+
+        let no_auth = AuthCapability {
+            modes: Vec::new(),
+            placement: AuthPlacement::Default,
+        };
+        let anthropic = auth_headers(
+            reqwest::Client::new().post("https://provider.test/v1/messages"),
+            ApiFormat::Anthropic,
+            Some(&no_auth),
+            "",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            anthropic.headers().get("anthropic-version").unwrap(),
+            "2023-06-01"
+        );
+        assert!(anthropic.headers().get(header::AUTHORIZATION).is_none());
+        assert!(anthropic.headers().get("x-api-key").is_none());
+
+        let legacy_empty = auth_headers(
+            reqwest::Client::new().post("https://provider.test/v1/messages"),
+            ApiFormat::Anthropic,
+            None,
+            "",
+        )
+        .build()
+        .unwrap();
+        assert!(legacy_empty.headers().get("anthropic-version").is_none());
+    }
+
+    #[tokio::test]
+    async fn declared_source_order_skips_unselected_oauth_refresh_and_preserves_legacy_keys() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, server) = serve_oauth_refresh_mock(mock.clone()).await;
+        let mut api_key_first = combo_provider(
+            "auth-order",
+            "Auth order",
+            "https://provider.test/v1",
+            ApiFormat::OpenAi,
+            "chat",
+            "upstream-chat",
+        );
+        api_key_first.auth = Some(AuthCapability {
+            modes: vec![AuthMode::ApiKey, AuthMode::OAuth],
+            placement: AuthPlacement::Default,
+        });
+        api_key_first.api_key = Some("preferred-api-key".to_owned());
+        api_key_first.oauth = Some(OAuthConfig {
+            access_token: Some("expired-access-token".to_owned()),
+            refresh_token: Some("refresh-token".to_owned()),
+            token_url: Some(format!("{base_url}/token")),
+            client_id: Some("client-id".to_owned()),
+            expires_at: Some(Utc::now() - ChronoDuration::seconds(1)),
+            ..OAuthConfig::default()
+        });
+        let (_, token) = credential_for_single(api_key_first).await.unwrap();
+        assert_eq!(token, "preferred-api-key");
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let mut oauth_first = combo_provider(
+            "auth-order-oauth",
+            "Auth order OAuth",
+            "https://provider.test/v1",
+            ApiFormat::OpenAi,
+            "chat",
+            "upstream-chat",
+        );
+        oauth_first.auth = Some(AuthCapability {
+            modes: vec![AuthMode::OAuth, AuthMode::ApiKey],
+            placement: AuthPlacement::Default,
+        });
+        oauth_first.api_key = Some("fallback-api-key".to_owned());
+        oauth_first.oauth = Some(OAuthConfig {
+            access_token: Some("preferred-oauth-token".to_owned()),
+            expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+            ..OAuthConfig::default()
+        });
+        let (_, token) = credential_for_single(oauth_first).await.unwrap();
+        assert_eq!(token, "preferred-oauth-token");
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let mut legacy = combo_provider(
+            "legacy-auth",
+            "Legacy auth",
+            "https://provider.test/v1",
+            ApiFormat::OpenAi,
+            "chat",
+            "upstream-chat",
+        );
+        legacy.api_key = Some("legacy-api-key".to_owned());
+        let (_, token) = credential_for_single(legacy).await.unwrap();
+        assert_eq!(token, "legacy-api-key");
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_shape_mismatch_and_no_auth_reject_before_oauth_network_access() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::OK)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, server) = serve_oauth_refresh_mock(mock.clone()).await;
+        let partial_oauth = OAuthConfig {
+            access_token: Some("expired-access-token".to_owned()),
+            refresh_token: Some("refresh-token".to_owned()),
+            token_url: Some(format!("{base_url}/token")),
+            client_id: Some("client-id".to_owned()),
+            expires_at: Some(Utc::now() - ChronoDuration::seconds(1)),
+            ..OAuthConfig::default()
+        };
+        let mut mismatch = combo_provider(
+            "auth-mismatch",
+            "Auth mismatch",
+            "https://provider.test/v1",
+            ApiFormat::OpenAi,
+            "chat",
+            "upstream-chat",
+        );
+        mismatch.auth = Some(AuthCapability {
+            modes: vec![AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        });
+        mismatch.oauth = Some(partial_oauth.clone());
+        let error = credential_for_single(mismatch).await.err().unwrap();
+        assert!(error.message.contains("disallows oauth"));
+
+        let mut no_auth = combo_provider(
+            "auth-none",
+            "Auth none",
+            "https://provider.test/v1",
+            ApiFormat::OpenAi,
+            "chat",
+            "upstream-chat",
+        );
+        no_auth.auth = Some(AuthCapability {
+            modes: Vec::new(),
+            placement: AuthPlacement::Default,
+        });
+        no_auth.oauth = Some(partial_oauth);
+        let error = credential_for_single(no_auth).await.err().unwrap();
+        assert!(error.message.contains("no-auth provider"));
+
+        let mut route_config =
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token"));
+        route_config.providers[0].auth = Some(AuthCapability {
+            modes: vec![AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        });
+        route_config.providers[0].accounts[0]
+            .oauth
+            .as_mut()
+            .unwrap()
+            .expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        let route_state = AppState::test_with_config(route_config, std::path::PathBuf::new());
+        let route_response = app(route_state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"oauth-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(route_response.status(), StatusCode::OK);
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(mock.access_tokens.lock().unwrap().is_empty());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn request_header_can_bypass_tool_cleanup_without_enabling_it_globally() {
@@ -7140,6 +7599,7 @@ mod tests {
             oauth: None,
             accounts: Vec::new(),
             account_selection: crate::config::AccountSelection::RoundRobin,
+            auth: None,
             monthly_budget_usd: None,
         }
     }
@@ -9314,6 +9774,10 @@ mod tests {
             std::env::temp_dir().join(format!("d-router-oauth-{}.json", Uuid::new_v4()));
         let mut config =
             oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token"));
+        config.providers[0].auth = Some(AuthCapability {
+            modes: vec![AuthMode::OAuth],
+            placement: AuthPlacement::Default,
+        });
         config.providers[0].accounts[0]
             .oauth
             .as_mut()
@@ -13582,6 +14046,7 @@ mod tests {
             }),
             accounts: Vec::new(),
             account_selection: crate::config::AccountSelection::RoundRobin,
+            auth: None,
             monthly_budget_usd: None,
         };
         let config_path =
@@ -13749,6 +14214,7 @@ mod tests {
                 }),
                 accounts: Vec::new(),
                 account_selection: crate::config::AccountSelection::RoundRobin,
+                auth: None,
                 monthly_budget_usd: None,
             };
             let config_path = std::env::temp_dir().join(format!(

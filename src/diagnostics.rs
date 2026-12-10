@@ -31,6 +31,18 @@ pub fn diagnose_config(config: &AppConfig) -> Vec<ConfigDiagnostic> {
             );
         }
         providers_by_id.entry(id).or_default().push(provider);
+        if let Err(message) = provider.validate_auth_capability() {
+            let code = if message.contains("credential") {
+                "auth.credential.mismatch"
+            } else {
+                "auth.descriptor.invalid"
+            };
+            report(
+                &mut diagnostics,
+                code,
+                format!("Provider '{id}' has invalid auth configuration: {message}"),
+            );
+        }
 
         let mut aliases = HashSet::new();
         for (model_index, model) in provider.models.iter().enumerate() {
@@ -285,6 +297,7 @@ mod tests {
             oauth: None,
             accounts: Vec::new(),
             account_selection: AccountSelection::default(),
+            auth: None,
             monthly_budget_usd: None,
         }
     }
@@ -382,6 +395,30 @@ mod tests {
                 .message
                 .contains("must-not-appear-in-diagnostics")
         }));
+    }
+
+    #[test]
+    fn auth_mismatch_diagnostic_is_secret_free() {
+        let mut provider = provider("auth", true, vec![model("m", "upstream")]);
+        provider.auth = Some(crate::config::AuthCapability {
+            modes: vec![],
+            placement: crate::config::AuthPlacement::Default,
+        });
+        provider.api_key = Some("sentinel-secret".to_owned());
+        let diagnostics = diagnose_config(&AppConfig {
+            providers: vec![provider],
+            ..AppConfig::default()
+        });
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.code == "auth.credential.mismatch")
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|item| !item.message.contains("sentinel-secret"))
+        );
     }
 
     #[test]

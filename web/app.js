@@ -1550,6 +1550,9 @@
     form.elements.format.value = provider?.format || 'open_ai';
     form.elements.tier.value = provider?.tier || 'subscription';
     form.elements.models.value = (provider?.models || []).map(formatModelMapping).join('\n');
+    const authModes = provider?.auth?.modes;
+    form.elements.auth_modes.value = !provider?.auth ? 'legacy' : (authModes.length === 0 ? 'none' : authModes.join(','));
+    form.elements.auth_placement.value = provider?.auth?.placement || 'default';
     $('#provider-dialog-title').textContent = provider ? `Edit · ${provider.name}` : 'Add a provider lane';
     $('#provider-form-submit').textContent = provider ? 'Save changes' : 'Save provider';
     $('#provider-edit-note').hidden = !provider;
@@ -1572,6 +1575,12 @@
       tier: data.get('tier'), priority: Number(data.get('priority') || 0),
       enabled: form.elements.enabled.checked, models,
     };
+    const authModeValue = String(data.get('auth_modes') || 'legacy');
+    if (authModeValue !== 'legacy') {
+      payload.auth = { modes: authModeValue === 'none' ? [] : authModeValue.split(','), placement: String(data.get('auth_placement') || 'default') };
+    } else if (isEditing) {
+      payload.auth = null;
+    }
     if (!isEditing) {
       const expiresValue = String(data.get('expires_at') || '').trim();
       const oauthValues = ['authorization_url','access_token','refresh_token','token_url','client_id','client_secret','redirect_uri','scope'].map((key) => optional(data.get(key)));

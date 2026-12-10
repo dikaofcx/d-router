@@ -11,6 +11,74 @@ pub enum ApiFormat {
     Anthropic,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    ApiKey,
+    #[serde(rename = "oauth")]
+    OAuth,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthPlacement {
+    #[default]
+    Default,
+    Bearer,
+    RawAuthorization,
+    ApiKey,
+    XApiKey,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AuthCapability {
+    #[serde(default)]
+    pub modes: Vec<AuthMode>,
+    #[serde(default)]
+    pub placement: AuthPlacement,
+}
+
+impl AuthCapability {
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        if self.modes.iter().any(|mode| !seen.insert(*mode)) {
+            return Err("Auth modes must be unique and ordered".to_owned());
+        }
+        if self.modes.is_empty() && self.placement != AuthPlacement::Default {
+            return Err("A no-auth descriptor must use the default placement".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn validate_account(&self, account: &CredentialAccount) -> Result<(), String> {
+        self.validate()?;
+        let has_key = account
+            .api_key
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let has_oauth = account
+            .oauth
+            .as_ref()
+            .is_some_and(OAuthConfig::has_configuration);
+        if self.modes.is_empty() && (has_key || has_oauth) {
+            return Err("A no-auth provider cannot store credentials".to_owned());
+        }
+        if has_key && !self.modes.contains(&AuthMode::ApiKey) {
+            return Err(
+                "An account has an api_key credential but the auth descriptor disallows api_key"
+                    .to_owned(),
+            );
+        }
+        if has_oauth && !self.modes.contains(&AuthMode::OAuth) {
+            return Err(
+                "An account has an OAuth credential but the auth descriptor disallows oauth"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
@@ -124,6 +192,42 @@ pub struct OAuthConfig {
     pub refresh_status: Option<OAuthRefreshStatus>,
 }
 
+impl OAuthConfig {
+    pub fn has_configuration(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || self
+                .refresh_token
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            || self
+                .authorization_url
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .token_url
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .client_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .client_secret
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .redirect_uri
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .scope
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CredentialAccount {
@@ -208,6 +312,8 @@ pub struct Provider {
     pub accounts: Vec<CredentialAccount>,
     #[serde(default)]
     pub account_selection: AccountSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthCapability>,
     #[serde(default)]
     pub monthly_budget_usd: Option<f64>,
 }
@@ -231,6 +337,17 @@ impl Provider {
                 self.oauth.take(),
             ));
         }
+    }
+
+    pub fn validate_auth_capability(&self) -> Result<(), String> {
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(());
+        };
+        auth.validate()?;
+        for account in self.credential_accounts() {
+            auth.validate_account(&account)?;
+        }
+        Ok(())
     }
 }
 
@@ -260,6 +377,8 @@ pub struct ProviderInput {
     pub accounts: Vec<CredentialAccount>,
     #[serde(default)]
     pub account_selection: AccountSelection,
+    #[serde(default)]
+    pub auth: Option<AuthCapability>,
 }
 
 impl ProviderInput {
@@ -286,26 +405,14 @@ impl ProviderInput {
             oauth,
             accounts,
             account_selection: self.account_selection,
+            auth: self.auth,
             monthly_budget_usd: None,
         }
     }
 }
 
 fn oauth_has_configuration(v: &OAuthConfig) -> bool {
-    v.access_token.as_deref().is_some_and(|s| !s.is_empty())
-        || v.refresh_token.as_deref().is_some_and(|s| !s.is_empty())
-        || v.authorization_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        || v.token_url.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || v.client_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || v.client_secret
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        || v.redirect_uri
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        || v.scope.as_deref().is_some_and(|s| !s.trim().is_empty())
+    v.has_configuration()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -424,6 +531,8 @@ pub struct ProviderSummary {
     pub oauth_configured: bool,
     pub accounts: Vec<AccountSummary>,
     pub account_selection: AccountSelection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthCapability>,
     pub cooldown_remaining_seconds: Option<u64>,
     pub consecutive_failures: u32,
     pub quota_status: Option<QuotaStatusView>,
@@ -467,6 +576,7 @@ impl From<&Provider> for ProviderSummary {
                 .map(AccountSummary::from)
                 .collect(),
             account_selection: p.account_selection,
+            auth: p.auth.clone(),
             cooldown_remaining_seconds: None,
             consecutive_failures: 0,
             quota_status: None,
@@ -581,6 +691,75 @@ mod tests {
             config.providers[0].account_selection,
             AccountSelection::RoundRobin
         );
+    }
+
+    #[test]
+    fn auth_descriptor_preserves_order_rejects_duplicates_and_supports_no_auth() {
+        let descriptor: AuthCapability =
+            serde_json::from_str(r#"{"modes":["oauth","api_key"],"placement":"bearer"}"#).unwrap();
+        assert_eq!(descriptor.modes, vec![AuthMode::OAuth, AuthMode::ApiKey]);
+        assert!(descriptor.validate().is_ok());
+        let api_key_bearer = AuthCapability {
+            modes: vec![AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        };
+        assert!(api_key_bearer.validate().is_ok());
+        let oauth_api_key_header = AuthCapability {
+            modes: vec![AuthMode::OAuth],
+            placement: AuthPlacement::XApiKey,
+        };
+        assert!(oauth_api_key_header.validate().is_ok());
+        let duplicate: AuthCapability =
+            serde_json::from_str(r#"{"modes":["api_key","api_key"]}"#).unwrap();
+        assert!(duplicate.validate().is_err());
+        let no_auth: AuthCapability = serde_json::from_str(r#"{"modes":[]}"#).unwrap();
+        assert!(no_auth.validate().is_ok());
+        assert_eq!(
+            serde_json::to_string(&no_auth).unwrap(),
+            r#"{"modes":[],"placement":"default"}"#
+        );
+        let invalid_no_auth = AuthCapability {
+            modes: Vec::new(),
+            placement: AuthPlacement::Bearer,
+        };
+        assert!(invalid_no_auth.validate().is_err());
+    }
+
+    #[test]
+    fn partial_oauth_fields_count_as_oauth_configuration_for_mismatch_checks() {
+        let partial_configs = [
+            OAuthConfig {
+                token_url: Some("https://example.test/token".to_owned()),
+                ..OAuthConfig::default()
+            },
+            OAuthConfig {
+                client_id: Some("client-id".to_owned()),
+                ..OAuthConfig::default()
+            },
+            OAuthConfig {
+                client_secret: Some("client-secret".to_owned()),
+                ..OAuthConfig::default()
+            },
+            OAuthConfig {
+                redirect_uri: Some("http://127.0.0.1/callback".to_owned()),
+                ..OAuthConfig::default()
+            },
+            OAuthConfig {
+                scope: Some("chat".to_owned()),
+                ..OAuthConfig::default()
+            },
+        ];
+        assert!(partial_configs.iter().all(OAuthConfig::has_configuration));
+
+        let account = CredentialAccount {
+            oauth: Some(partial_configs[0].clone()),
+            ..CredentialAccount::default()
+        };
+        let api_key_only = AuthCapability {
+            modes: vec![AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        };
+        assert!(api_key_only.validate_account(&account).is_err());
     }
 
     #[test]
