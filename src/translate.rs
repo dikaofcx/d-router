@@ -309,6 +309,46 @@ pub fn chat_completion_to_legacy(input: &Value) -> Result<Value, String> {
     Ok(output)
 }
 
+fn openai_tool_choice_to_anthropic(choice: &Value) -> Result<Value, String> {
+    match choice {
+        Value::String(choice) => match choice.as_str() {
+            "auto" | "none" => Ok(json!({"type":choice})),
+            "required" => Ok(json!({"type":"any"})),
+            _ => Err(
+                "tool_choice must be auto, none, required, or a supported tool choice".to_owned(),
+            ),
+        },
+        Value::Object(_) => {
+            if choice.get("type").and_then(Value::as_str) == Some("function") {
+                let name = choice
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .ok_or_else(|| {
+                        "Function tool_choice requires a non-empty function name".to_owned()
+                    })?;
+                return Ok(json!({"type":"tool","name":name}));
+            }
+            match choice.get("type").and_then(Value::as_str) {
+                Some("auto" | "any" | "none") => Ok(choice.clone()),
+                Some("tool")
+                    if choice
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.trim().is_empty()) =>
+                {
+                    Ok(choice.clone())
+                }
+                _ => Err(
+                    "tool_choice must use a supported OpenAI function or Anthropic tool form"
+                        .to_owned(),
+                ),
+            }
+        }
+        _ => Err("tool_choice must be a string or object".to_owned()),
+    }
+}
+
 pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, String> {
     let mut system = Vec::<String>::new();
     let mut messages = Vec::<Value>::new();
@@ -393,6 +433,9 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, 
     }
     if let Some(stop) = input.get("stop") {
         output["stop_sequences"] = stop.clone();
+    }
+    if let Some(tool_choice) = input.get("tool_choice").filter(|choice| !choice.is_null()) {
+        output["tool_choice"] = openai_tool_choice_to_anthropic(tool_choice)?;
     }
     if let Some(tools) = tools {
         output["tools"] = json!(tools);
@@ -1195,6 +1238,55 @@ mod tests {
     }
 
     #[test]
+    fn openai_tool_choice_maps_to_supported_anthropic_forms() {
+        for (choice, expected) in [
+            (json!("auto"), json!({"type":"auto"})),
+            (json!("none"), json!({"type":"none"})),
+            (json!("required"), json!({"type":"any"})),
+            (
+                json!({"type":"function","function":{"name":"lookup"}}),
+                json!({"type":"tool","name":"lookup"}),
+            ),
+            (
+                json!({"type":"tool","name":"web_search"}),
+                json!({"type":"tool","name":"web_search"}),
+            ),
+        ] {
+            let source = json!({
+                "messages":[{"role":"user","content":"find it"}],
+                "tool_choice":choice
+            });
+            let converted = openai_to_anthropic_request(&source, "claude-model").unwrap();
+            assert_eq!(converted["tool_choice"], expected);
+        }
+    }
+
+    #[test]
+    fn openai_tool_choice_rejects_unknown_or_malformed_semantics() {
+        for choice in [
+            json!("sometimes"),
+            json!(true),
+            json!({"type":"function","function":{"name":" "}}),
+            json!({"type":"function","function":{}}),
+            json!({"type":"tool","name":""}),
+            json!({"type":"vendor_magic"}),
+        ] {
+            let source = json!({
+                "messages":[{"role":"user","content":"find it"}],
+                "tool_choice":choice
+            });
+            assert!(
+                openai_to_anthropic_request(&source, "claude-model").is_err(),
+                "accepted invalid tool_choice: {source}"
+            );
+        }
+        let null_choice =
+            openai_to_anthropic_request(&json!({"messages":[],"tool_choice":null}), "claude-model")
+                .unwrap();
+        assert!(null_choice.get("tool_choice").is_none());
+    }
+
+    #[test]
     fn converts_inline_images_in_both_chat_directions_without_losing_order() {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let openai = json!({
@@ -1386,6 +1478,11 @@ mod tests {
         assert_eq!(converted["messages"][3]["content"], "{\"ok\":true}");
         assert_eq!(converted["tools"][0]["function"]["name"], "lookup");
         assert_eq!(converted["tool_choice"]["function"]["name"], "lookup");
+        let anthropic = openai_to_anthropic_request(&converted, "claude-model").unwrap();
+        assert_eq!(
+            anthropic["tool_choice"],
+            json!({"type":"tool","name":"lookup"})
+        );
         assert_eq!(converted["max_tokens"], 64);
         assert_eq!(converted["response_format"]["type"], "json_object");
         assert!(converted["stream"].as_bool().unwrap());

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.12
+
+- Added strict OpenAI Chat/Responses `tool_choice` translation to Anthropic Messages: `auto`, `none`, `required`, and named function choices map to Anthropic equivalents; allowlisted Anthropic-native choices pass through.
+- Unknown or malformed choices are rejected before upstream dispatch rather than being silently dropped or weakened. Verified with offline translator tests; no provider-live request was made.
+
 ## v0.1.11
 
 - Added bounded native Rust URL path placeholders to per-account runtime transport overlays. Placeholder values are percent-encoded as single path segments; malformed/missing/unused parameters and credential-like names are rejected before network access. Host and query selection remain unavailable.
