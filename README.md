@@ -7,7 +7,7 @@
 
 ## Mulai
 
-Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Perintah instalasi di bawah menggunakan versi v0.1.21 dan mengambil paket prebuilt untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK; CI tidak menjalankan binary itu di perangkat Termux sungguhan.
+Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Perintah instalasi di bawah menggunakan versi v0.1.22 dan mengambil paket prebuilt untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK; CI tidak menjalankan binary itu di perangkat Termux sungguhan.
 
 Saat startup, konfigurasi yang dimuat diperiksa untuk konflik ID, alias model, capability duplikat, dan target combo yang bermasalah. Temuan dicatat sebagai warning berurutan; D-router tidak mengubah file config atau menghentikan startup, dan pemeriksaan ini tidak menghubungi provider.
 
@@ -24,43 +24,43 @@ Di Windows, jalankan `d-router.exe update`. Perintah ini tidak mengubah konfigur
 ### Termux ARM64 (aarch64)
 
 ```bash
-pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.21 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
+pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.22 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
 ```
 
 ### Linux x86_64
 
 ```bash
-v=0.1.21; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
+v=0.1.22; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
 ```
 
 ### Linux ARM64 (aarch64)
 
 ```bash
-v=0.1.21; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
+v=0.1.22; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
 ```
 
 ### Windows x86_64
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.21'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.22'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
 ```
 
 ### Windows ARM64 (aarch64)
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.21'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.22'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
 ```
 
 ### macOS Intel (x86_64)
 
 ```bash
-v=0.1.21; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
+v=0.1.22; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
 ```
 
 ### macOS Apple Silicon (aarch64)
 
 ```bash
-v=0.1.21; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
+v=0.1.22; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
 ```
 
 Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.

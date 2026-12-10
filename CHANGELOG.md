@@ -6,6 +6,7 @@
 - Strict continues to use only the first configured target and never promotes a later target. Fusion uses the last enabled target as judge and requires at least two enabled, routable panels plus an enabled, routable judge. Model discovery, access-scoped catalogs, overview counts, diagnostics, and the dashboard editor reflect that routeability.
 - Verified offline/mock: 102 library tests, 425 binary tests, and 65 frontend tests; Rust formatting, strict all-target Clippy, JavaScript syntax, HTML parsing, and `git diff --check` passed. The pause behavior itself has not been provider-live tested.
 - Separate live-routing smoke through the local v0.1.22 release binary sent one minimal OpenAI-compatible request to Gemini and received HTTP 200 with assistant text `OK`; this confirms general provider routing only, not per-target pause behavior.
+- Published [GitHub Release v0.1.22](https://github.com/dikaofcx/d-router/releases/tag/v0.1.22) from commit `4a26e727dc4c5be47a228b0957043c3bde387189`; [tag workflow 48667364248](https://github.com/dikaofcx/d-router/actions/runs/48667364248) succeeded. Six native targets passed CI format/tests and executable smoke; Linux x86_64 also passed strict Clippy and all 65 frontend tests. Termux ARM64 was cross-built and packaged, not run on-device. All seven archives and seven `.sha256` sidecars matched, and all 14 GitHub asset SHA-256 digests were verified.
 
 ## v0.1.21
 
