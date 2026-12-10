@@ -7114,6 +7114,7 @@ async fn test_provider(
             "not_found_error",
         );
     };
+    let probe_started = Instant::now();
     let (provider, account, token) = match credential_for(&state, provider).await {
         Ok(credentials) => credentials,
         Err(_) => {
@@ -7197,6 +7198,7 @@ async fn test_provider(
                     response,
                     oauth_refresh_attempted,
                     retry_attempted,
+                    probe_started,
                 )
                 .await;
             }
@@ -7217,6 +7219,7 @@ async fn test_provider(
         response,
         oauth_refresh_attempted,
         retry_attempted,
+        probe_started,
     )
     .await
 }
@@ -7228,6 +7231,7 @@ async fn provider_preflight_result_from_response(
     response: Result<reqwest::Response, reqwest::Error>,
     oauth_refresh_attempted: bool,
     retry_attempted: bool,
+    probe_started: Instant,
 ) -> Response {
     match response {
         Ok(response) => {
@@ -7253,6 +7257,12 @@ async fn provider_preflight_result_from_response(
                 },
                 oauth_refresh_attempted,
                 retry_attempted,
+                receipt: Some(provider_test_receipt(
+                    provider,
+                    account,
+                    Some(status.as_u16()),
+                    probe_started,
+                )),
                 error: None,
             })
             .into_response()
@@ -7264,6 +7274,12 @@ async fn provider_preflight_result_from_response(
             category: ProviderPreflightCategory::Unreachable,
             oauth_refresh_attempted,
             retry_attempted,
+            receipt: Some(provider_test_receipt(
+                provider,
+                account,
+                None,
+                probe_started,
+            )),
             error: None,
         })
         .into_response(),
@@ -7297,7 +7313,35 @@ struct ProviderPreflightResult {
     oauth_refresh_attempted: bool,
     retry_attempted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<ProviderTestReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<ProviderPreflightError>,
+}
+
+#[derive(Serialize)]
+struct ProviderTestReceipt {
+    provider_id: String,
+    account_id: String,
+    probe_kind: &'static str,
+    status: Option<u16>,
+    latency_ms: u64,
+    tested_at: String,
+}
+
+fn provider_test_receipt(
+    provider: &Provider,
+    account: &CredentialAccount,
+    status: Option<u16>,
+    probe_started: Instant,
+) -> ProviderTestReceipt {
+    ProviderTestReceipt {
+        provider_id: provider.id.clone(),
+        account_id: account.id.clone(),
+        probe_kind: "models_endpoint",
+        status,
+        latency_ms: u64::try_from(probe_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        tested_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    }
 }
 
 fn provider_preflight_failure(
@@ -7315,6 +7359,7 @@ fn provider_preflight_failure(
             category,
             oauth_refresh_attempted: false,
             retry_attempted: false,
+            receipt: None,
             error: Some(ProviderPreflightError {
                 message,
                 error_type,
@@ -10725,6 +10770,14 @@ mod tests {
         assert_eq!(body["category"], "provider_error");
         assert_eq!(body["oauth_refresh_attempted"], false);
         assert_eq!(body["retry_attempted"], false);
+        assert_eq!(body["receipt"]["provider_id"], "preflight-provider");
+        assert_eq!(body["receipt"]["account_id"], "default");
+        assert_eq!(body["receipt"]["probe_kind"], "models_endpoint");
+        assert_eq!(body["receipt"]["status"], 401);
+        assert!(body["receipt"]["latency_ms"].as_u64().is_some());
+        assert!(
+            DateTime::parse_from_rfc3339(body["receipt"]["tested_at"].as_str().unwrap()).is_ok()
+        );
         assert!(!body.to_string().contains("preflight-api-key-sentinel"));
         assert!(!body.to_string().contains("body-must-not-be-exposed"));
         assert_eq!(mock.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -10733,6 +10786,46 @@ mod tests {
             ["preflight-api-key-sentinel"]
         );
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_preflight_receipt_marks_transport_failure_without_http_status() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let mut provider = combo_provider(
+            "unreachable-provider",
+            "Unreachable provider",
+            &format!("http://{address}/v1"),
+            ApiFormat::OpenAi,
+            "model",
+            "upstream-model",
+        );
+        provider.api_key = Some("local-only-test-key".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/unreachable-provider/test",
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["category"], "unreachable");
+        assert_eq!(body["receipt"]["provider_id"], "unreachable-provider");
+        assert_eq!(body["receipt"]["status"], Value::Null);
+        assert!(body["receipt"]["latency_ms"].as_u64().is_some());
+        assert!(!body.to_string().contains("local-only-test-key"));
     }
 
     #[tokio::test]
@@ -10774,6 +10867,9 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["status"], 200);
         assert_eq!(body["category"], "reachable");
+        assert_eq!(body["receipt"]["provider_id"], "oauth-provider");
+        assert_eq!(body["receipt"]["probe_kind"], "models_endpoint");
+        assert_eq!(body["receipt"]["status"], 200);
         assert_eq!(body["oauth_refresh_attempted"], true);
         assert_eq!(body["retry_attempted"], true);
         assert_eq!(

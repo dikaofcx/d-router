@@ -6,7 +6,7 @@
 
 ## Mulai
 
-Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.5 sebelumnya tetap tersedia; perintah instalasi di bawah mengambil paket v0.1.6 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK, tetapi CI belum menjalankan binary itu di perangkat Termux sungguhan.
+Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.5 sebelumnya tetap tersedia; perintah instalasi di bawah mengambil paket v0.1.7 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK, tetapi CI belum menjalankan binary itu di perangkat Termux sungguhan.
 
 Saat startup, konfigurasi yang dimuat diperiksa untuk konflik ID, alias model, capability duplikat, dan target combo yang bermasalah. Temuan dicatat sebagai warning berurutan; D-router tidak mengubah file config atau menghentikan startup, dan pemeriksaan ini tidak menghubungi provider.
 
@@ -23,43 +23,43 @@ Di Windows, jalankan `d-router.exe update`. Perintah ini tidak mengubah konfigur
 ### Termux ARM64 (aarch64)
 
 ```bash
-pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.6 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
+pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.7 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
 ```
 
 ### Linux x86_64
 
 ```bash
-v=0.1.6; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
+v=0.1.7; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
 ```
 
 ### Linux ARM64 (aarch64)
 
 ```bash
-v=0.1.6; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
+v=0.1.7; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
 ```
 
 ### Windows x86_64
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.6'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.7'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
 ```
 
 ### Windows ARM64 (aarch64)
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.6'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.7'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
 ```
 
 ### macOS Intel (x86_64)
 
 ```bash
-v=0.1.6; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
+v=0.1.7; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
 ```
 
 ### macOS Apple Silicon (aarch64)
 
 ```bash
-v=0.1.6; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
+v=0.1.7; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
 ```
 
 Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.
@@ -240,6 +240,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `POST /api/alerts/webhook/test` | Mengirim event tes sintetis ke tujuan tersimpan; admin token diperlukan |
 | `POST /api/alerts/webhook/send` | Mengirim batch maksimal 25 alert aktif berisi metadata terbatas; admin token diperlukan |
 | `PUT /api/providers/{id}/budget` | Menyimpan cap USD bulanan positif per provider, atau `null` untuk menghapusnya; admin token diperlukan |
+| `POST /api/providers/{id}/test` | Menjalankan GET `/models` tanpa inference; hasil menyertakan receipt sementara berisi provider/account ID, jenis probe, status HTTP, latency, dan waktu UTC. Body provider maupun credential tidak dikembalikan; admin token diperlukan |
 | `GET /api/model-prices` | Daftar tarif model yang disimpan lokal; admin token diperlukan |
 | `PUT /api/model-prices/{model}` | Membuat atau memperbarui tarif USD input/output per sejuta token; admin token diperlukan |
 | `DELETE /api/model-prices/{model}` | Menghapus tarif model; admin token diperlukan |
@@ -341,7 +342,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 
 ## Roadmap pengembangan
 
-[Roadmap 100+ fitur](docs/roadmap-100-features.md) mencatat 114 ID backlog (`f001`–`f114`) pada fase P1–P3 (11/54/49). Jumlah itu adalah item roadmap, bukan jumlah fitur native yang sudah selesai. Label `implemented (upstream 9Router)` hanya menjelaskan bukti di proyek sumber; status implementasi D-router ditandai terpisah per entri.
+[Roadmap 100+ fitur](docs/roadmap-100-features.md) mencatat 117 ID backlog (`f001`–`f117`) pada fase P1–P3 (13/54/50); 23 ID telah memiliki implementasi native D-router terverifikasi, termasuk subset terbatas. Jumlah itu bukan klaim bahwa 100+ fitur native sudah selesai. Label `implemented (upstream 9Router)` hanya menjelaskan bukti di proyek sumber; status implementasi D-router ditandai terpisah per entri.
 
 ### Deteksi output tanpa metadata perintah
 

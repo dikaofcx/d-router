@@ -1695,7 +1695,8 @@
     const old = button.textContent; button.textContent = 'Testing…'; button.disabled = true;
     try {
       const result = await api(`/api/providers/${encodeURIComponent(id)}/test`, { method: 'POST' });
-      toast(result.ok ? `Provider check passed · HTTP ${result.status}` : `Provider returned HTTP ${result.status || 'error'}`);
+      const timing = Number.isSafeInteger(result.receipt?.latency_ms) && result.receipt.latency_ms >= 0 ? ` · ${result.receipt.latency_ms} ms` : '';
+      toast(`${result.ok ? `Provider check passed · HTTP ${result.status}` : `Provider returned HTTP ${result.status || 'error'}`}${timing}`);
     } catch (error) { toast(error.message); }
     finally { button.textContent = old; button.disabled = false; }
   }
