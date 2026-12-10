@@ -4,6 +4,8 @@
 
 **Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 117 ID unik (`f001`–`f117`), P1 13, P2 54, P3 50. Saat ini 25 ID memiliki implementasi native D-router yang terverifikasi, termasuk bounded subsets; angka itu bukan klaim 100+ fitur native yang selesai.
 
+**Rilis v0.1.10:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.10) berhasil diterbitkan setelah tag workflow lulus. Ketujuh arsip platform dan tujuh file `.sha256` tersedia; checksum tiap arsip dicocokkan dengan file checksum dan digest aset GitHub. Termux ARM64 hanya dibangun silang, bukan dijalankan di perangkat; tidak ada provider-live test.
+
 | ID | Fitur / inti | Fase | Status | Sumber primer |
 |---|---|---:|---|---|
 | f001 | **Static provider registry and O(1) lookup** — Tambahkan registry provider statis dengan validasi ID unik dan lookup terindeks; ini melengkapi routing yang sudah ada dengan sumber metadata tunggal. | P1 | implemented (upstream 9Router) | [https://raw.githubusercontent.com/decolua/9router/master/open-sse/providers/registry/index.js](https://raw.githubusercontent.com/decolua/9router/master/open-sse/providers/registry/index.js) |

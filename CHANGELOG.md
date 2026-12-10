@@ -5,6 +5,7 @@
 - Added up to four per-account inference endpoint candidates, tagged by `api_key` or `oauth` mode, tried in declared order before the account/provider base URL.
 - Applied candidate fallback to Chat Completions, embeddings, and Fusion only for HTTP 401/403/404/429; HTTP 400 and network-policy failures do not advance the endpoint list. Every candidate keeps the existing DNS/SSRF checks and request deadline.
 - Verified with offline/unit/mock tests and strict Clippy; no provider-live request was made.
+- Published as [GitHub Release v0.1.10](https://github.com/dikaofcx/d-router/releases/tag/v0.1.10). The tag workflow passed, and all seven platform archives plus their seven `.sha256` files were verified; Termux ARM64 was cross-built, not run on a target device.
 
 ## v0.1.9
 

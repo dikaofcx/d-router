@@ -4,6 +4,8 @@
 Terdapat **105 ID unik** di **7 domain** (masing-masing 15): provider-auth, routing-pools, quota-cost, protocol-streaming, rtk-context, dashboard-client, dan operations-security. `pa002` kini selesai sebagai subset bounded; `pa003`, `pa004`, `pa005`, `pa011`, `pa006`, `pa007`, dan `dc010` juga sudah memiliki implementasi bounded; `pa001` dan `rp006` parsial; `pa009` dan `dc002` memiliki implementasi native Rust terbatas dan tes offline. Sisa Wave 1 mencakup pendalaman `pa001` di luar auth generik, `pa008` template endpoint, penyelesaian `rp006`, serta `rp012` guard graph routing. Estimasi kapasitas penuh dan seluruh endpoint/remediation contract Doctor belum tersedia. Setelah itu kerjakan ledger usage, reducer protocol, safety RTK, control-plane concurrency, serta storage/security hardening. Tally cross-inventory terakhir **25/117 ID terverifikasi**; ini bukan klaim bahwa 100+ fitur native telah selesai. Semua desain clean-room Rust dan perlu contract/property/fuzz tests sebelum diaktifkan.
 **Legenda:** P1 fondasi/risiko tinggi; P2 penguatan inti; P3 perluasan operasional. Kolom “Desain + tes” menggabungkan bentuk native Rust dan assertion utama.
 
+**Rilis v0.1.10:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.10) dan tag workflow berhasil. Enam build native dan Termux ARM64 cross-build lulus; tujuh arsip paket dan checksum SHA-256 masing-masing telah diverifikasi. Tidak ada provider-live test atau eksekusi binary Termux pada perangkat target.
+
 ## 1. Provider registry, adapters, credentials, OAuth
 
 | ID | Judul | Perilaku | Desain + tes | Pri | Bukti upstream |
