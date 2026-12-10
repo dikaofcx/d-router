@@ -125,6 +125,7 @@ pub enum ModelCapability {
     Embeddings,
     Images,
     ReasoningContinuity,
+    TextToSpeech,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -898,18 +899,20 @@ pub enum ClientApiEndpoint {
     Responses,
     AnthropicMessages,
     Embeddings,
+    AudioSpeech,
     WebSearch,
     WebFetch,
 }
 
 impl ClientApiEndpoint {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ModelsRead,
         Self::ChatCompletions,
         Self::LegacyCompletions,
         Self::Responses,
         Self::AnthropicMessages,
         Self::Embeddings,
+        Self::AudioSpeech,
         Self::WebSearch,
         Self::WebFetch,
     ];

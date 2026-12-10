@@ -13,7 +13,12 @@ use crate::{
         build_device_authorization_request, classify_device_poll_error,
         parse_device_authorization_response,
     },
-    images, json_schema, native_prompt, native_token_count, network,
+    images, json_schema,
+    native_media::{
+        MAX_AUDIO_BODY_BYTES, MAX_TTS_CHARACTERS, SpeechRequest, TtsOutputFormat,
+        output_content_type, validate_speech_request,
+    },
+    native_prompt, native_token_count, network,
     oauth::{
         CALLBACK_PATH, FLOW_TTL, PendingOAuth, RefreshDisposition, RefreshFailureClassification,
         build_authorization_url, classify_refresh_failure, parse_callback_query, pkce_challenge,
@@ -42,6 +47,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -201,6 +207,10 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/search", get(search_get).post(search_post))
         .route("/v1/web/fetch", post(web_fetch))
         .route("/v1/embeddings", post(embeddings))
+        .route(
+            "/v1/audio/speech",
+            post(audio_speech).options(audio_speech_options),
+        )
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses))
@@ -4379,6 +4389,526 @@ fn with_count_tokens_cors(mut response: Response) -> Response {
     response
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeechHttpRequest {
+    model: String,
+    input: String,
+    voice: String,
+    #[serde(default)]
+    response_format: Option<String>,
+    #[serde(default)]
+    speed: Option<f64>,
+    #[serde(default)]
+    instructions: Option<String>,
+}
+
+struct ValidatedSpeechRequest {
+    model: String,
+    input: String,
+    voice: String,
+    format: TtsOutputFormat,
+    json_response: bool,
+    speed: Option<f64>,
+    instructions: Option<String>,
+}
+
+fn parse_speech_format(raw: Option<&str>) -> Option<(TtsOutputFormat, bool)> {
+    match raw.unwrap_or("mp3") {
+        "mp3" => Some((TtsOutputFormat::Mp3, false)),
+        "wav" => Some((TtsOutputFormat::Wav, false)),
+        "opus" => Some((TtsOutputFormat::Opus, false)),
+        "aac" => Some((TtsOutputFormat::Aac, false)),
+        "flac" => Some((TtsOutputFormat::Flac, false)),
+        "ogg" => Some((TtsOutputFormat::Ogg, false)),
+        "json" => Some((TtsOutputFormat::Mp3, true)),
+        _ => None,
+    }
+}
+
+async fn audio_speech(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::AudioSpeech) {
+        return response;
+    }
+    let input: SpeechHttpRequest = match serde_json::from_value(body) {
+        Ok(input) => input,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Request must include model, input, and voice; unsupported fields are rejected",
+                "invalid_request_error",
+            );
+        }
+    };
+    let model = input.model.trim().to_owned();
+    let Some((format, json_response)) = parse_speech_format(input.response_format.as_deref())
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "response_format must be mp3, wav, opus, aac, flac, ogg, or json",
+            "invalid_request_error",
+        );
+    };
+    let request = SpeechRequest {
+        text: input.input,
+        voice: input.voice,
+        model: model.clone(),
+        output_format: format,
+    };
+    if validate_speech_request(&request).is_err() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "input must contain 1–{MAX_TTS_CHARACTERS} characters; model and voice must be valid tokens"
+            ),
+            "invalid_request_error",
+        );
+    }
+    if input
+        .speed
+        .is_some_and(|speed| !speed.is_finite() || !(0.25..=4.0).contains(&speed))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "speed must be between 0.25 and 4.0",
+            "invalid_request_error",
+        );
+    }
+    if input.instructions.as_ref().is_some_and(|instructions| {
+        instructions.chars().count() > 1_000
+            || instructions
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    }) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "instructions must be at most 1000 characters and contain no control characters",
+            "invalid_request_error",
+        );
+    }
+    if !access.allows_model(&model) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        );
+    }
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
+    execute_audio_speech(
+        state,
+        ValidatedSpeechRequest {
+            model,
+            input: request.text,
+            voice: request.voice,
+            format,
+            json_response,
+            speed: input.speed,
+            instructions: input.instructions,
+        },
+        access,
+    )
+    .await
+}
+
+async fn audio_speech_options() -> Response {
+    with_count_tokens_cors(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn execute_audio_speech(
+    state: AppState,
+    request: ValidatedSpeechRequest,
+    access: ApiRequestAccess,
+) -> Response {
+    let deadline = request_deadline(&state.config_snapshot().await);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(
+        remaining,
+        execute_audio_speech_inner(state, request, access),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => request_timeout_response(),
+    }
+}
+
+async fn execute_audio_speech_inner(
+    state: AppState,
+    request: ValidatedSpeechRequest,
+    access: ApiRequestAccess,
+) -> Response {
+    const MAX_SPEECH_ERROR_BYTES: usize = 64 * 1024;
+    let config = state.config_snapshot().await;
+    if config
+        .combos
+        .iter()
+        .any(|combo| combo.name == request.model && combo.strategy == ComboStrategy::Fusion)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Fusion supports text chat only; speech synthesis is not supported",
+            "invalid_request_error",
+        );
+    }
+    let route = state
+        .candidates_for_request(&request.model, &[ModelCapability::TextToSpeech])
+        .await;
+    let route_configured = route.configured;
+    let route_had_candidates = !route.candidates.is_empty();
+    let explicit_tts_mapping = route.candidates.iter().any(|(_, mapping)| {
+        mapping
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.contains(&ModelCapability::TextToSpeech))
+    });
+    let quota_retry_after_seconds = route.quota_retry_after_seconds;
+    let mut retry_after_seconds = route.retry_after_seconds;
+    let budget_limited = route.budget_limited;
+    let budget_unknown = route.budget_unknown;
+    let mut candidates = Vec::new();
+    for (provider, mapping) in route.candidates {
+        if provider.format != ApiFormat::OpenAi
+            || !mapping
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| capabilities.contains(&ModelCapability::TextToSpeech))
+        {
+            continue;
+        }
+        let (accounts, account_retry) = state
+            .account_candidates_for_model_and_access(&provider, &mapping.alias, &access)
+            .await;
+        if accounts.is_empty() {
+            if let Some(seconds) = account_retry {
+                retry_after_seconds =
+                    Some(retry_after_seconds.map_or(seconds, |old| old.min(seconds)));
+            }
+            continue;
+        }
+        candidates.extend(
+            accounts
+                .into_iter()
+                .map(|account| (provider.clone(), mapping.clone(), account)),
+        );
+    }
+    if candidates.is_empty() {
+        if !explicit_tts_mapping && (route_had_candidates || route.capability_excluded > 0) {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "No model mapping for '{}' explicitly declares text_to_speech support",
+                    request.model
+                ),
+                "unsupported_model_capability",
+            );
+        }
+        if explicit_tts_mapping {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Text-to-speech is currently supported only by OpenAI-compatible provider mappings",
+                "unsupported_model_capability",
+            );
+        }
+        if budget_unknown > 0 && retry_after_seconds.is_none() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "A configured provider cap cannot be checked because this month's estimated spend is unavailable",
+                "provider_budget_unavailable",
+            );
+        }
+        if budget_limited > 0 && retry_after_seconds.is_none() {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "All enabled providers for this model have reached their monthly spending caps",
+                "provider_budget_exceeded",
+            );
+        }
+        if let Some(seconds) = quota_retry_after_seconds {
+            return quota_exhausted_error(seconds);
+        }
+        if let Some(seconds) = retry_after_seconds {
+            return cooldown_error(seconds);
+        }
+        if route_configured && route_had_candidates && access.has_account_restriction() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "No allowed account can serve speech model '{}'",
+                    request.model
+                ),
+                "provider_unavailable",
+            );
+        }
+        return error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "No enabled OpenAI-compatible speech provider is configured for model '{}'",
+                request.model
+            ),
+            "model_not_found",
+        );
+    }
+
+    let request_id = Uuid::new_v4().to_string();
+    let max_attempts = config.max_attempts.clamp(1, 12);
+    let mut tried = 0usize;
+    let mut local_admission_retry_after = None;
+    let mut last_error = String::from("All configured speech providers failed");
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    for (provider, mapping, account) in candidates {
+        if tried >= max_attempts {
+            break;
+        }
+        if let Some(seconds) = state
+            .local_admission_delay(&provider.id, &account, &mapping.alias)
+            .await
+        {
+            local_admission_retry_after =
+                Some(local_admission_retry_after.map_or(seconds, |old: u64| old.min(seconds)));
+            continue;
+        }
+        tried += 1;
+        let attempt_started = Instant::now();
+        let provider_name = provider.name.clone();
+        let account_id = account.id.clone();
+        let trace = AttemptTrace {
+            request_id: request_id.clone(),
+            model: request.model.clone(),
+            attempt_index: tried as u32,
+            provider_id: provider.id.clone(),
+            account_name: account.name.clone(),
+            upstream_model: mapping.upstream.clone(),
+        };
+        let (provider, account, token) =
+            match credential_for_account(&state, provider, account).await {
+                Ok(credentials) => credentials,
+                Err(_) => {
+                    state
+                        .mark_account_failure(&trace.provider_id, &account_id, None)
+                        .await;
+                    state
+                        .record(event(
+                            &provider_name,
+                            "failure",
+                            None,
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("credential_error"),
+                        ))
+                        .await;
+                    last_error = format!("Provider '{provider_name}' credentials are unavailable");
+                    continue;
+                }
+            };
+        let mut upstream_body = json!({
+            "model": mapping.upstream,
+            "input": request.input.as_str(),
+            "voice": request.voice.as_str(),
+            "response_format": request.format.as_str(),
+        });
+        if let Some(speed) = request.speed {
+            upstream_body["speed"] = json!(speed);
+        }
+        if let Some(instructions) = request.instructions.as_ref() {
+            upstream_body["instructions"] = json!(instructions);
+        }
+        let (upstream, account, _) = match send_with_endpoint_fallback(
+            &state,
+            &provider,
+            account,
+            token,
+            &upstream_body,
+            InferenceEndpointKind::Speech,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(EndpointRequestFailure::InvalidConfiguration) => {
+                last_error = format!(
+                    "Provider '{}' speech endpoint configuration is invalid",
+                    provider.name
+                );
+                last_status = StatusCode::BAD_GATEWAY;
+                continue;
+            }
+            Err(EndpointRequestFailure::Network(failure)) if failure.is_policy_rejection() => {
+                last_error = format!(
+                    "Provider '{}' speech endpoint is blocked by network policy",
+                    provider.name
+                );
+                last_status = StatusCode::BAD_GATEWAY;
+                continue;
+            }
+            Err(EndpointRequestFailure::Network(_)) | Err(EndpointRequestFailure::Transport) => {
+                state.mark_provider_failure(&provider.id, None).await;
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        None,
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("transport_error"),
+                    ))
+                    .await;
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Provider '{}' speech request failed; it was not retried to avoid duplicate synthesis",
+                        provider.name
+                    ),
+                    "upstream_error",
+                );
+            }
+        };
+        let status = upstream.status();
+        state
+            .observe_provider_quota(&provider.id, upstream.headers())
+            .await;
+        state
+            .observe_account_quota(&provider.id, &account.id, upstream.headers())
+            .await;
+        if !status.is_success() {
+            let retry_after = retry_after_delay(upstream.headers());
+            let message = match read_bounded_response(upstream, MAX_SPEECH_ERROR_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(BoundedReadError::TooLarge) => {
+                    "Upstream error response exceeded 64 KiB".to_owned()
+                }
+                Err(BoundedReadError::ReadFailed) => {
+                    "Could not read upstream error response".to_owned()
+                }
+            };
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::TOO_MANY_REQUESTS {
+                state
+                    .mark_account_failure(&provider.id, &account.id, retry_after)
+                    .await;
+                retry_after_seconds = state
+                    .account_runtime_status(&provider.id, &account.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            }
+            last_status = status;
+            last_error = format!(
+                "Provider '{}' returned HTTP {}: {}",
+                provider.name,
+                status.as_u16(),
+                safe_upstream_text(&message, 450, &provider)
+            );
+            state
+                .record(event(
+                    &provider.name,
+                    "failure",
+                    Some(status.as_u16()),
+                    (None, None),
+                    attempt_started.elapsed().as_millis() as u64,
+                    &trace,
+                    Some("http_error"),
+                ))
+                .await;
+            if !matches!(
+                status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::TOO_MANY_REQUESTS
+            ) {
+                return error(status, last_error, "upstream_error");
+            }
+            continue;
+        }
+        let audio = match read_bounded_response(upstream, MAX_AUDIO_BODY_BYTES).await {
+            Ok(audio) if !audio.is_empty() => audio,
+            Ok(_) => {
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        Some(status.as_u16()),
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("invalid_audio_response"),
+                    ))
+                    .await;
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Provider returned an empty audio response",
+                    "upstream_error",
+                );
+            }
+            Err(BoundedReadError::TooLarge) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Provider audio response exceeded the 50 MiB limit",
+                    "response_too_large",
+                );
+            }
+            Err(BoundedReadError::ReadFailed) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not read provider audio response",
+                    "upstream_error",
+                );
+            }
+        };
+        state.mark_provider_success(&provider.id).await;
+        state.mark_account_success(&provider.id, &account.id).await;
+        state
+            .record(event(
+                &provider.name,
+                "success",
+                Some(status.as_u16()),
+                (None, None),
+                attempt_started.elapsed().as_millis() as u64,
+                &trace,
+                None,
+            ))
+            .await;
+        if request.json_response {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(audio);
+            let mut response =
+                Json(json!({"audio":encoded,"format":request.format.as_str()})).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return response;
+        }
+        let mut response = Response::new(Body::from(audio));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(output_content_type(request.format)),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    if let Some(seconds) = local_admission_retry_after {
+        if tried == 0 {
+            return cooldown_error(seconds);
+        }
+        retry_after_seconds = Some(retry_after_seconds.map_or(seconds, |old| old.min(seconds)));
+    }
+    let mut response = error(last_status, last_error, "upstream_error");
+    if let Some(seconds) = retry_after_seconds {
+        set_retry_after(&mut response, seconds);
+    }
+    response
+}
+
 async fn embeddings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -7207,6 +7737,7 @@ fn endpoint_for_path(base: &str, path: &str) -> String {
     let trimmed = base.trim_end_matches('/');
     let trimmed = trimmed
         .strip_suffix("/chat/completions")
+        .or_else(|| trimmed.strip_suffix("/audio/speech"))
         .or_else(|| trimmed.strip_suffix("/messages"))
         .or_else(|| trimmed.strip_suffix("/models"))
         .or_else(|| trimmed.strip_suffix("/embeddings"))
@@ -7316,6 +7847,7 @@ fn account_embeddings_endpoint(
 enum InferenceEndpointKind {
     Chat,
     Embeddings,
+    Speech,
 }
 
 #[derive(Debug)]
@@ -7378,6 +7910,7 @@ fn account_endpoint_candidates(
         let url = match kind {
             InferenceEndpointKind::Chat => endpoint(&resolved, provider.format, false),
             InferenceEndpointKind::Embeddings => embeddings_endpoint(&resolved),
+            InferenceEndpointKind::Speech => endpoint_for_path(&resolved, "audio/speech"),
         };
         if seen.insert(url.clone()) {
             urls.push(url);
@@ -12703,6 +13236,314 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct SpeechMockState {
+        statuses: Arc<Mutex<Vec<StatusCode>>>,
+        requests: Arc<Mutex<Vec<Value>>>,
+        audio: Vec<u8>,
+        oversized: bool,
+    }
+
+    async fn mock_speech(State(mock): State<SpeechMockState>, Json(body): Json<Value>) -> Response {
+        mock.requests.lock().unwrap().push(body);
+        let status = {
+            let mut statuses = mock.statuses.lock().unwrap();
+            if statuses.len() > 1 {
+                statuses.remove(0)
+            } else {
+                statuses[0]
+            }
+        };
+        if !status.is_success() {
+            return (
+                status,
+                Json(json!({"error":{"message":"mock speech provider error"}})),
+            )
+                .into_response();
+        }
+        let audio = if mock.oversized {
+            vec![0_u8; MAX_AUDIO_BODY_BYTES + 1]
+        } else {
+            mock.audio
+        };
+        let mut response = Response::new(Body::from(audio));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/mpeg"));
+        response
+    }
+
+    async fn start_speech_mock(
+        statuses: Vec<StatusCode>,
+        oversized: bool,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = SpeechMockState {
+            statuses: Arc::new(Mutex::new(statuses)),
+            requests: requests.clone(),
+            audio: b"speech-bytes".to_vec(),
+            oversized,
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/audio/speech", post(mock_speech))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}/v1"), server, requests)
+    }
+
+    fn speech_provider(id: &str, name: &str, base_url: &str, upstream: &str) -> Provider {
+        let mut provider =
+            combo_provider(id, name, base_url, ApiFormat::OpenAi, "narrator", upstream);
+        provider.api_key = Some(format!("{id}-secret"));
+        provider.models[0].capabilities = Some(vec![ModelCapability::TextToSpeech]);
+        provider
+    }
+
+    #[tokio::test]
+    async fn audio_speech_maps_model_and_returns_bounded_raw_or_json_audio() {
+        let (base_url, upstream, calls) = start_speech_mock(vec![StatusCode::OK], false).await;
+        let mut provider = speech_provider(
+            "speech-provider",
+            "Speech provider",
+            &base_url,
+            "provider-tts-v2",
+        );
+        provider.priority = 0;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                max_attempts: 2,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let raw = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/audio/speech",
+                &json!({
+                    "model":"narrator",
+                    "input":"Hello\nworld",
+                    "voice":"alloy",
+                    "response_format":"wav",
+                    "speed":1.25,
+                    "instructions":"Read clearly"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(raw.status(), StatusCode::OK);
+        assert_eq!(raw.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(raw.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            axum::body::to_bytes(raw.into_body(), 64).await.unwrap(),
+            &b"speech-bytes"[..]
+        );
+
+        let json_response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/audio/speech",
+                &json!({
+                    "model":"narrator",
+                    "input":"hello",
+                    "voice":"alloy",
+                    "response_format":"json"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(json_response.status(), StatusCode::OK);
+        assert_eq!(json_response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response_json(json_response).await,
+            json!({"audio":"c3BlZWNoLWJ5dGVz","format":"mp3"})
+        );
+        let sent = calls.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["model"], "provider-tts-v2");
+        assert_eq!(sent[0]["input"], "Hello\nworld");
+        assert_eq!(sent[0]["voice"], "alloy");
+        assert_eq!(sent[0]["response_format"], "wav");
+        assert_eq!(sent[0]["speed"], 1.25);
+        assert_eq!(sent[0]["instructions"], "Read clearly");
+        assert_eq!(sent[1]["response_format"], "mp3");
+        let events = state.recent_events().await;
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.outcome == "success"));
+        assert!(events.iter().all(|event| !event.input_tokens_reported));
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_speech_falls_back_on_429_but_never_retries_ambiguous_5xx() {
+        let (base_url, upstream, calls) =
+            start_speech_mock(vec![StatusCode::TOO_MANY_REQUESTS, StatusCode::OK], false).await;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![
+                    speech_provider("speech-first", "First", &base_url, "tts-first"),
+                    speech_provider("speech-second", "Second", &base_url, "tts-second"),
+                ],
+                max_attempts: 2,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/audio/speech",
+                &json!({"model":"narrator","input":"hello","voice":"alloy"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        upstream.abort();
+
+        let (base_url, upstream, calls) = start_speech_mock(
+            vec![StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK],
+            false,
+        )
+        .await;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![
+                    speech_provider("speech-first-5xx", "First", &base_url, "tts-first"),
+                    speech_provider("speech-second-5xx", "Second", &base_url, "tts-second"),
+                ],
+                max_attempts: 2,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/audio/speech",
+                &json!({"model":"narrator","input":"hello","voice":"alloy"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_speech_rejects_invalid_requests_unmarked_models_and_unlisted_key_scopes() {
+        let provider = combo_provider(
+            "speech-unknown",
+            "Speech capability unknown",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::OpenAi,
+            "narrator",
+            "tts-upstream",
+        );
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider.clone()],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        for (body, expected) in [
+            (
+                json!({"model":"narrator","input":"hello","voice":"alloy","speed":0.1}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"model":"narrator","input":"x".repeat(MAX_TTS_CHARACTERS + 1),"voice":"alloy"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"model":"narrator","input":"hello","voice":"alloy"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let response = app(state.clone())
+                .oneshot(json_request("POST", "/v1/audio/speech", &body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+
+        let secret = "audio-speech-scope-secret";
+        let mut scoped_provider = provider;
+        scoped_provider.models[0].capabilities = Some(vec![ModelCapability::TextToSpeech]);
+        let scoped_state = AppState::test_with_config(
+            AppConfig {
+                require_api_key: true,
+                providers: vec![scoped_provider],
+                client_api_keys: vec![ClientApiKey {
+                    id: "speech-scope-key".to_owned(),
+                    name: "Speech scope test".to_owned(),
+                    prefix: secret.chars().take(12).collect(),
+                    key_hash: hash_client_api_key(secret),
+                    enabled: true,
+                    created_at: now_iso(),
+                    allowed_models: vec!["narrator".to_owned()],
+                    requests_per_minute: None,
+                    allowed_accounts: None,
+                    allowed_endpoints: Some(vec![ClientApiEndpoint::ChatCompletions]),
+                    expires_at: None,
+                }],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(scoped_state)
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/audio/speech",
+                &json!({"model":"narrator","input":"hello","voice":"alloy"}),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn audio_speech_rejects_upstream_audio_over_50_mib() {
+        let (base_url, upstream, _) = start_speech_mock(vec![StatusCode::OK], true).await;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![speech_provider(
+                    "speech-large",
+                    "Speech large",
+                    &base_url,
+                    "tts",
+                )],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/audio/speech",
+                &json!({"model":"narrator","input":"hello","voice":"alloy"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response_json(response).await["error"]["type"],
+            "response_too_large"
+        );
+        upstream.abort();
+    }
+
+    #[derive(Clone)]
     struct EmbeddingsMockState {
         status: StatusCode,
         requests: Arc<Mutex<Vec<Value>>>,
@@ -14515,7 +15356,7 @@ mod tests {
     #[test]
     fn endpoint_scope_validation_accepts_all_supported_routes_and_bounds_extra_entries() {
         let all = ClientApiEndpoint::ALL.to_vec();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 9);
         assert_eq!(
             validate_allowed_endpoints(Some(all.clone())).unwrap(),
             Some(all.clone())
@@ -14526,7 +15367,7 @@ mod tests {
         assert!(
             validate_allowed_endpoints(Some(too_many))
                 .unwrap_err()
-                .contains("At most 8")
+                .contains("At most 9")
         );
     }
 

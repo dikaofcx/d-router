@@ -68,6 +68,7 @@ pub fn normalize_mime(kind: MediaKind, raw: &str) -> Result<&'static str, MediaE
         (MediaKind::Audio, "audio/mpeg" | "audio/mp3") => "audio/mpeg",
         (MediaKind::Audio, "audio/wav" | "audio/x-wav" | "audio/wave") => "audio/wav",
         (MediaKind::Audio, "audio/mp4" | "audio/x-m4a") => "audio/mp4",
+        (MediaKind::Audio, "audio/flac" | "audio/x-flac") => "audio/flac",
         (MediaKind::Audio, "audio/ogg" | "application/ogg") => "audio/ogg",
         (MediaKind::Audio, "audio/webm") => "audio/webm",
         (MediaKind::Video, "video/mp4") => "video/mp4",
@@ -83,6 +84,7 @@ pub fn extension_for_mime(mime: &str) -> Result<&'static str, MediaError> {
         "audio/mpeg" => Ok("mp3"),
         "audio/wav" => Ok("wav"),
         "audio/mp4" => Ok("m4a"),
+        "audio/flac" => Ok("flac"),
         "audio/ogg" => Ok("ogg"),
         "audio/webm" => Ok("weba"),
         "video/mp4" => Ok("mp4"),
@@ -207,7 +209,7 @@ pub fn validate_transcription_response(response: &TranscriptionResponse) -> Resu
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TtsOutputFormat {
     Mp3,
@@ -215,6 +217,20 @@ pub enum TtsOutputFormat {
     Ogg,
     Opus,
     Aac,
+    Flac,
+}
+
+impl TtsOutputFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Wav => "wav",
+            Self::Ogg => "ogg",
+            Self::Opus => "opus",
+            Self::Aac => "aac",
+            Self::Flac => "flac",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,7 +244,12 @@ pub struct SpeechRequest {
 
 pub fn validate_speech_request(request: &SpeechRequest) -> Result<(), MediaError> {
     let text_len = request.text.chars().count();
-    if text_len == 0 || text_len > MAX_TTS_CHARACTERS || request.text.chars().any(char::is_control)
+    if text_len == 0
+        || text_len > MAX_TTS_CHARACTERS
+        || request
+            .text
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
     {
         return Err(MediaError::InvalidText);
     }
@@ -254,6 +275,7 @@ pub fn output_content_type(format: TtsOutputFormat) -> &'static str {
         TtsOutputFormat::Ogg => "audio/ogg",
         TtsOutputFormat::Opus => "audio/opus",
         TtsOutputFormat::Aac => "audio/aac",
+        TtsOutputFormat::Flac => "audio/flac",
     }
 }
 pub fn safe_filename(stem: &str, extension: &str) -> Result<String, MediaError> {
@@ -521,12 +543,14 @@ mod tests {
     #[test]
     fn speech_rejects_control_oversize_and_bad_tokens() {
         let mut r = SpeechRequest {
-            text: "a\n".into(),
+            text: "a\0".into(),
             voice: "ok".into(),
             model: "m".into(),
             output_format: TtsOutputFormat::Wav,
         };
         assert!(validate_speech_request(&r).is_err());
+        r.text = "line one\nline two".into();
+        assert!(validate_speech_request(&r).is_ok());
         r.text = "x".repeat(MAX_TTS_CHARACTERS + 1);
         r.voice = "bad voice".into();
         assert!(validate_speech_request(&r).is_err());
@@ -534,6 +558,8 @@ mod tests {
     #[test]
     fn filename_is_content_type_aware_and_safe() {
         assert_eq!(output_content_type(TtsOutputFormat::Wav), "audio/wav");
+        assert_eq!(output_content_type(TtsOutputFormat::Flac), "audio/flac");
+        assert_eq!(TtsOutputFormat::Flac.as_str(), "flac");
         assert_eq!(safe_filename("voice_01", "mp3").unwrap(), "voice_01.mp3");
         assert!(safe_filename("../x", "mp3").is_err());
     }

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.23
+
+- Added native OpenAI-compatible `POST /v1/audio/speech`, gated by explicit `text_to_speech` mapping capability and managed-key `audio_speech` scope. Supports bounded raw audio or JSON/base64 output, request validation, model/account routing, endpoint fallback only on 401/403/404/429, a 50 MiB response cap, and no-store responses.
+- Verified offline/mock: 102 library tests, 429 binary tests, and 65 frontend tests; Rust formatting, strict all-target Clippy, JavaScript syntax, HTML parsing, and `git diff --check` passed. Route mocks cover request mapping, raw/JSON responses, capability and managed-key gating, safe fallback, non-retry of ambiguous 5xx, and oversized upstream output. No live TTS provider request has been verified.
+
 ## v0.1.22
 
 - Added native per-target enabled/paused controls for named combo models. Legacy configuration and API payloads that omit `enabled` default to `true`; paused entries remain visible in their configured order but are omitted from routing.

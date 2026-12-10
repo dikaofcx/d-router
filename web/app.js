@@ -52,6 +52,7 @@
     { value: 'responses', label: 'Responses · POST /v1/responses' },
     { value: 'anthropic_messages', label: 'Anthropic Messages · POST /v1/messages' },
     { value: 'embeddings', label: 'Embeddings · POST /v1/embeddings' },
+    { value: 'audio_speech', label: 'Text-to-speech · POST /v1/audio/speech' },
     { value: 'web_search', label: 'Web Search · POST /v1/search' },
     { value: 'web_fetch', label: 'Web Fetch · POST /v1/web/fetch' },
   ];
@@ -1562,7 +1563,7 @@
     const failed = results.find((result) => result.status === 'rejected');
     if (failed) console.warn('D-router dashboard refresh failed:', failed.reason);
   }
-  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings', 'images', 'reasoning_continuity']);
+  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings', 'images', 'reasoning_continuity', 'text_to_speech']);
   function parseModelMappings(value) {
     return String(value || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
       const separator = line.indexOf('|');
@@ -1591,7 +1592,7 @@
           throw new Error('Use "-" alone for no declared capabilities, or combine it only with max_output_tokens.');
         }
         if (capabilities.some((name) => !modelCapabilityNames.has(name)) || new Set(capabilities).size !== capabilities.length) {
-          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings, images, reasoning_continuity.');
+          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings, images, reasoning_continuity, text_to_speech.');
         }
         if (capabilityNames.length) mapping.capabilities = capabilities;
       }
