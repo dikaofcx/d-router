@@ -2,10 +2,10 @@ use crate::{
     config::{
         AccountInput, AccountSelection, AccountSelectionInput, AccountSummary, ApiFormat,
         AppConfig, AuthCapability, AuthMode, BudgetInput, ClientApiAccountRef, ClientApiEndpoint,
-        ClientApiKey, ComboInput, ComboStrategy, ComboTarget, CredentialAccount, ModelCapability,
-        ModelCombo, ModelMapping, OAuthConfig, OAuthGrantType, OAuthRefreshStatus, Provider,
-        ProviderBudgetInput, ProviderInput, ProviderSummary, RuntimeTransportOverlay,
-        SettingsInput, Tier, TokenRequestEncoding,
+        ClientApiKey, ComboInput, ComboStrategy, ComboTarget, CredentialAccount,
+        MAX_RUNTIME_ENDPOINT_CANDIDATES, ModelCapability, ModelCombo, ModelMapping, OAuthConfig,
+        OAuthGrantType, OAuthRefreshStatus, Provider, ProviderBudgetInput, ProviderInput,
+        ProviderSummary, RuntimeTransportOverlay, SettingsInput, Tier, TokenRequestEncoding,
     },
     device_oauth::{
         DevicePollError, MAX_DEVICE_FLOW_POLLS, PendingDeviceOAuth,
@@ -1209,6 +1209,24 @@ fn validate_runtime_transport(transport: Option<&RuntimeTransportOverlay>) -> Re
     };
     if let Some(base_url) = transport.base_url.as_deref() {
         validate_base_url(base_url.trim())?;
+    }
+    if transport.endpoint_candidates.len() > MAX_RUNTIME_ENDPOINT_CANDIDATES {
+        return Err(format!(
+            "Transport overlay may define at most {MAX_RUNTIME_ENDPOINT_CANDIDATES} endpoint candidates"
+        ));
+    }
+    let mut candidate_urls = HashSet::new();
+    for candidate in &transport.endpoint_candidates {
+        let base_url = candidate.base_url.trim();
+        validate_base_url(base_url)?;
+        let normalized = url::Url::parse(base_url)
+            .map_err(|_| "Enter a valid provider base URL".to_owned())?
+            .to_string()
+            .trim_end_matches('/')
+            .to_owned();
+        if !candidate_urls.insert((candidate.auth_mode, normalized)) {
+            return Err("Endpoint candidate URLs must be unique within each auth mode".to_owned());
+        }
     }
     if let Some(suffix) = transport.url_suffix.as_deref() {
         let normalized = suffix.trim_end_matches('/');
@@ -4479,9 +4497,18 @@ async fn execute_embeddings_inner(
             };
         let mut upstream_body = body.clone();
         upstream_body["model"] = json!(mapping.upstream);
-        let url = match account_embeddings_endpoint(&provider, &account) {
-            Ok(url) => url,
-            Err(_) => {
+        let (upstream, account, _) = match send_with_endpoint_fallback(
+            &state,
+            &provider,
+            account,
+            token,
+            &upstream_body,
+            InferenceEndpointKind::Embeddings,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(EndpointRequestFailure::InvalidConfiguration) => {
                 last_status = StatusCode::BAD_GATEWAY;
                 last_error = format!(
                     "Provider '{}' account transport configuration is invalid",
@@ -4489,10 +4516,7 @@ async fn execute_embeddings_inner(
                 );
                 continue;
             }
-        };
-        let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
-            Ok(prepared) => prepared,
-            Err(failure) => {
+            Err(EndpointRequestFailure::Network(failure)) => {
                 let policy_rejection = failure.is_policy_rejection();
                 last_status = StatusCode::BAD_GATEWAY;
                 last_error = if policy_rejection {
@@ -4529,20 +4553,7 @@ async fn execute_embeddings_inner(
                     .await;
                 continue;
             }
-        };
-        let (upstream, account, _) = match send_with_oauth_refresh(
-            &state,
-            &client,
-            &url,
-            &upstream_body,
-            &provider,
-            account,
-            token,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
+            Err(EndpointRequestFailure::Transport) => {
                 state.mark_provider_failure(&provider.id, None).await;
                 blocked_providers.insert(provider.id.clone());
                 last_retry_after_seconds = state
@@ -5260,9 +5271,18 @@ async fn fusion_provider_call(
         request["model"] = json!(mapping.upstream);
         request
     };
-    let url = match account_endpoint(&provider, &account, false) {
-        Ok(url) => url,
-        Err(_) => {
+    let (upstream, account, _) = match send_with_endpoint_fallback(
+        &state,
+        &provider,
+        account,
+        token,
+        &upstream_body,
+        InferenceEndpointKind::Chat,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(EndpointRequestFailure::InvalidConfiguration) => {
             return Err(FusionCallError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!(
@@ -5272,10 +5292,7 @@ async fn fusion_provider_call(
                 retry_after_seconds: None,
             });
         }
-    };
-    let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
-        Ok(prepared) => prepared,
-        Err(failure) => {
+        Err(EndpointRequestFailure::Network(failure)) => {
             let policy_rejection = failure.is_policy_rejection();
             let retry_after_seconds = if policy_rejection {
                 None
@@ -5314,20 +5331,7 @@ async fn fusion_provider_call(
                 retry_after_seconds,
             });
         }
-    };
-    let (upstream, account, _) = match send_with_oauth_refresh(
-        &state,
-        &client,
-        &url,
-        &upstream_body,
-        &provider,
-        account,
-        token,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
+        Err(EndpointRequestFailure::Transport) => {
             state.mark_provider_failure(&provider.id, None).await;
             let retry_after_seconds = state
                 .provider_runtime_status(&provider.id)
@@ -5781,9 +5785,18 @@ async fn execute_chat_inner(
             cloned["model"] = json!(mapping.upstream);
             cloned
         };
-        let url = match account_endpoint(&provider, &account, false) {
-            Ok(url) => url,
-            Err(_) => {
+        let (upstream, account, _) = match send_with_endpoint_fallback(
+            &state,
+            &provider,
+            account,
+            token,
+            &upstream_body,
+            InferenceEndpointKind::Chat,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(EndpointRequestFailure::InvalidConfiguration) => {
                 last_status = StatusCode::BAD_GATEWAY;
                 last_error = format!(
                     "Provider '{}' account transport configuration is invalid",
@@ -5791,10 +5804,7 @@ async fn execute_chat_inner(
                 );
                 continue;
             }
-        };
-        let (client, url) = match network::prepare_client(&url, Duration::from_secs(120)).await {
-            Ok(prepared) => prepared,
-            Err(failure) => {
+            Err(EndpointRequestFailure::Network(failure)) => {
                 let policy_rejection = failure.is_policy_rejection();
                 last_status = StatusCode::BAD_GATEWAY;
                 last_error = if policy_rejection {
@@ -5836,20 +5846,7 @@ async fn execute_chat_inner(
                     .await;
                 continue;
             }
-        };
-        let (upstream, account, _) = match send_with_oauth_refresh(
-            &state,
-            &client,
-            &url,
-            &upstream_body,
-            &provider,
-            account,
-            token,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
+            Err(EndpointRequestFailure::Transport) => {
                 state.mark_provider_failure(&provider.id, None).await;
                 blocked_providers.insert(provider.id.clone());
                 last_retry_after_seconds = state
@@ -6541,12 +6538,21 @@ fn account_transport_base_url(
     provider: &Provider,
     account: &CredentialAccount,
 ) -> Result<String, String> {
+    let base = account
+        .runtime_transport
+        .as_ref()
+        .and_then(|transport| transport.base_url.as_deref())
+        .unwrap_or(&provider.base_url);
+    account_transport_base_url_for_base(account, base)
+}
+
+fn account_transport_base_url_for_base(
+    account: &CredentialAccount,
+    base: &str,
+) -> Result<String, String> {
     validate_runtime_transport(account.runtime_transport.as_ref())?;
     let overlay = account.runtime_transport.as_ref();
-    let base = overlay
-        .and_then(|transport| transport.base_url.as_deref())
-        .unwrap_or(&provider.base_url)
-        .trim();
+    let base = base.trim();
     if base.len() > 2_048 {
         return Err("Account transport base URL is too long".to_owned());
     }
@@ -6571,12 +6577,147 @@ fn account_endpoint(
     Ok(endpoint(&base, provider.format, models))
 }
 
+#[cfg(test)]
 fn account_embeddings_endpoint(
     provider: &Provider,
     account: &CredentialAccount,
 ) -> Result<String, String> {
     let base = account_transport_base_url(provider, account)?;
     Ok(embeddings_endpoint(&base))
+}
+
+#[derive(Clone, Copy)]
+enum InferenceEndpointKind {
+    Chat,
+    Embeddings,
+}
+
+#[derive(Debug)]
+enum EndpointRequestFailure {
+    InvalidConfiguration,
+    Network(network::EndpointError),
+    Transport,
+}
+
+fn selected_runtime_auth_mode(
+    provider: &Provider,
+    account: &CredentialAccount,
+    token: &str,
+) -> Option<AuthMode> {
+    if provider.auth.is_some() {
+        return selected_auth_mode_for_account(provider, account);
+    }
+    if account
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.access_token.as_deref())
+        == Some(token)
+    {
+        Some(AuthMode::OAuth)
+    } else if account.api_key.as_deref() == Some(token) {
+        Some(AuthMode::ApiKey)
+    } else {
+        None
+    }
+}
+
+fn account_endpoint_candidates(
+    provider: &Provider,
+    account: &CredentialAccount,
+    auth_mode: Option<AuthMode>,
+    kind: InferenceEndpointKind,
+) -> Result<Vec<String>, String> {
+    validate_runtime_transport(account.runtime_transport.as_ref())?;
+    let overlay = account.runtime_transport.as_ref();
+    let mut bases = Vec::new();
+    if let Some(auth_mode) = auth_mode {
+        bases.extend(
+            overlay
+                .into_iter()
+                .flat_map(|transport| &transport.endpoint_candidates)
+                .filter(|candidate| candidate.auth_mode == auth_mode)
+                .map(|candidate| candidate.base_url.as_str()),
+        );
+    }
+    bases.push(
+        overlay
+            .and_then(|transport| transport.base_url.as_deref())
+            .unwrap_or(&provider.base_url),
+    );
+
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for base in bases {
+        let resolved = account_transport_base_url_for_base(account, base)?;
+        let url = match kind {
+            InferenceEndpointKind::Chat => endpoint(&resolved, provider.format, false),
+            InferenceEndpointKind::Embeddings => embeddings_endpoint(&resolved),
+        };
+        if seen.insert(url.clone()) {
+            urls.push(url);
+        }
+    }
+    Ok(urls)
+}
+
+fn endpoint_fallback_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::TOO_MANY_REQUESTS
+    )
+}
+
+async fn send_with_endpoint_fallback(
+    state: &AppState,
+    provider: &Provider,
+    account: CredentialAccount,
+    token: String,
+    body: &Value,
+    kind: InferenceEndpointKind,
+) -> Result<(reqwest::Response, CredentialAccount, String), EndpointRequestFailure> {
+    let auth_mode = selected_runtime_auth_mode(provider, &account, &token);
+    let urls = account_endpoint_candidates(provider, &account, auth_mode, kind)
+        .map_err(|_| EndpointRequestFailure::InvalidConfiguration)?;
+    let mut current_account = account;
+    let mut current_token = token;
+    for (index, raw_url) in urls.iter().enumerate() {
+        let (client, url) = network::prepare_client(raw_url, Duration::from_secs(120))
+            .await
+            .map_err(EndpointRequestFailure::Network)?;
+        let (upstream, refreshed_account, refreshed_token) = send_with_oauth_refresh(
+            state,
+            &client,
+            &url,
+            body,
+            provider,
+            current_account.clone(),
+            current_token.clone(),
+        )
+        .await
+        .map_err(|_| EndpointRequestFailure::Transport)?;
+        if endpoint_fallback_status(upstream.status()) && index + 1 < urls.len() {
+            state
+                .observe_provider_quota(&provider.id, upstream.headers())
+                .await;
+            state
+                .observe_account_quota(&provider.id, &refreshed_account.id, upstream.headers())
+                .await;
+            tracing::debug!(
+                provider_id = %provider.id,
+                status = upstream.status().as_u16(),
+                candidate_index = index + 1,
+                "configured endpoint rejected request; trying next candidate"
+            );
+            current_account = refreshed_account;
+            current_token = refreshed_token;
+            continue;
+        }
+        return Ok((upstream, refreshed_account, refreshed_token));
+    }
+    unreachable!("the account's base URL is always appended as a fallback")
 }
 
 fn apply_runtime_transport_headers(
@@ -8843,7 +8984,8 @@ mod tests {
     use super::*;
     use crate::config::{
         ApiFormat, AppConfig, AuthCapability, AuthMode, AuthPlacement, ComboStrategy, ComboTarget,
-        ModelCombo, ModelMapping, OAuthConfig, Provider, Tier, TokenRequestEncoding,
+        ModelCombo, ModelMapping, OAuthConfig, Provider, RuntimeEndpointCandidate, Tier,
+        TokenRequestEncoding,
     };
     use axum::extract::Form;
     use std::time::Duration;
@@ -10256,6 +10398,62 @@ mod tests {
         Json(json!({"data":[{"id":"upstream-embedding"}]})).into_response()
     }
 
+    #[derive(Clone)]
+    struct EndpointCandidateMockState {
+        calls: Arc<Mutex<Vec<String>>>,
+        statuses: Arc<Mutex<HashMap<String, StatusCode>>>,
+    }
+
+    async fn mock_endpoint_candidate(
+        State(mock): State<EndpointCandidateMockState>,
+        OriginalUri(uri): OriginalUri,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let path = uri.path().to_owned();
+        mock.calls.lock().unwrap().push(path.clone());
+        let status = mock
+            .statuses
+            .lock()
+            .unwrap()
+            .get(&path)
+            .copied()
+            .unwrap_or(StatusCode::OK);
+        if !status.is_success() {
+            return (
+                status,
+                Json(json!({"error":{"message":"mock candidate rejection"}})),
+            )
+                .into_response();
+        }
+        if path.ends_with("/embeddings") {
+            Json(json!({
+                "object":"list",
+                "data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],
+                "model":body["model"],
+                "usage":{"prompt_tokens":1,"total_tokens":1}
+            }))
+            .into_response()
+        } else {
+            Json(json!({
+                "id":"chatcmpl-endpoint-candidate",
+                "object":"chat.completion",
+                "created":1,
+                "model":body["model"],
+                "choices":[{"index":0,"message":{"role":"assistant","content":"candidate fallback ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+            }))
+            .into_response()
+        }
+    }
+
+    async fn mock_endpoint_forbidden() -> Response {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":{"message":"mock endpoint rejection"}})),
+        )
+            .into_response()
+    }
+
     async fn mock_quota_route_chat(
         State(mock): State<QuotaRouteMockState>,
         Json(body): Json<Value>,
@@ -11662,6 +11860,116 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_candidates_follow_selected_auth_mode_and_keep_declared_order() {
+        let mut provider = combo_provider(
+            "candidate-order",
+            "Candidate order",
+            "https://provider.example.test/v1",
+            ApiFormat::OpenAi,
+            "model",
+            "upstream-model",
+        );
+        provider.auth = Some(AuthCapability {
+            modes: vec![AuthMode::OAuth, AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        });
+        let account = CredentialAccount {
+            api_key: Some("api-key".to_owned()),
+            oauth: Some(OAuthConfig {
+                access_token: Some("oauth-token".to_owned()),
+                ..OAuthConfig::default()
+            }),
+            runtime_transport: Some(RuntimeTransportOverlay {
+                base_url: Some("https://default.example.test/v1".to_owned()),
+                url_suffix: Some("/tenant".to_owned()),
+                endpoint_candidates: vec![
+                    RuntimeEndpointCandidate {
+                        auth_mode: AuthMode::ApiKey,
+                        base_url: "https://api-key.example.test/v1".to_owned(),
+                    },
+                    RuntimeEndpointCandidate {
+                        auth_mode: AuthMode::OAuth,
+                        base_url: "https://oauth-one.example.test/v1".to_owned(),
+                    },
+                    RuntimeEndpointCandidate {
+                        auth_mode: AuthMode::OAuth,
+                        base_url: "https://oauth-two.example.test/v1".to_owned(),
+                    },
+                ],
+                ..RuntimeTransportOverlay::default()
+            }),
+            ..CredentialAccount::default()
+        };
+        let mode = selected_runtime_auth_mode(&provider, &account, "oauth-token");
+        assert_eq!(mode, Some(AuthMode::OAuth));
+        assert_eq!(
+            account_endpoint_candidates(&provider, &account, mode, InferenceEndpointKind::Chat,)
+                .unwrap(),
+            [
+                "https://oauth-one.example.test/v1/tenant/chat/completions",
+                "https://oauth-two.example.test/v1/tenant/chat/completions",
+                "https://default.example.test/v1/tenant/chat/completions",
+            ]
+        );
+    }
+
+    #[test]
+    fn endpoint_fallback_status_allowlist_is_exact_and_http_400_is_terminal() {
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(endpoint_fallback_status(status), "{status}");
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::PAYMENT_REQUIRED,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(!endpoint_fallback_status(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn runtime_endpoint_candidate_validation_is_bounded_and_mode_scoped() {
+        let candidate = |index: usize, auth_mode| RuntimeEndpointCandidate {
+            auth_mode,
+            base_url: format!("https://endpoint-{index}.example.test/v1"),
+        };
+        let four = RuntimeTransportOverlay {
+            endpoint_candidates: (0..4)
+                .map(|index| candidate(index, AuthMode::ApiKey))
+                .collect(),
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&four)).is_ok());
+        let five = RuntimeTransportOverlay {
+            endpoint_candidates: (0..5)
+                .map(|index| candidate(index, AuthMode::ApiKey))
+                .collect(),
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&five)).is_err());
+        let duplicate_mode_url = RuntimeTransportOverlay {
+            endpoint_candidates: vec![candidate(1, AuthMode::OAuth), candidate(1, AuthMode::OAuth)],
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&duplicate_mode_url)).is_err());
+        let same_url_different_modes = RuntimeTransportOverlay {
+            endpoint_candidates: vec![
+                candidate(1, AuthMode::OAuth),
+                candidate(1, AuthMode::ApiKey),
+            ],
+            ..RuntimeTransportOverlay::default()
+        };
+        assert!(validate_runtime_transport(Some(&same_url_different_modes)).is_ok());
+    }
+
+    #[test]
     fn runtime_transport_overlay_validation_blocks_unsafe_urls_and_headers() {
         let valid = RuntimeTransportOverlay {
             base_url: Some("https://api.example.test/v1".to_owned()),
@@ -11670,6 +11978,7 @@ mod tests {
                 "x-account-route".to_owned(),
                 "tenant-1".to_owned(),
             )]),
+            endpoint_candidates: Vec::new(),
         };
         assert!(validate_runtime_transport(Some(&valid)).is_ok());
 
@@ -11756,6 +12065,7 @@ mod tests {
                     "x-account-route".to_owned(),
                     "a".to_owned(),
                 )]),
+                endpoint_candidates: Vec::new(),
             }),
             ..CredentialAccount::default()
         };
@@ -13340,6 +13650,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn endpoint_candidates_fallback_for_chat_and_embeddings_but_not_http_400() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first_chat = "/v1/first/chat/completions".to_owned();
+        let default_chat = "/v1/default/chat/completions".to_owned();
+        let first_embeddings = "/v1/first/embeddings".to_owned();
+        let default_embeddings = "/v1/default/embeddings".to_owned();
+        let statuses = Arc::new(Mutex::new(HashMap::from([
+            (first_chat.clone(), StatusCode::FORBIDDEN),
+            (default_chat.clone(), StatusCode::OK),
+            (first_embeddings.clone(), StatusCode::FORBIDDEN),
+            (default_embeddings.clone(), StatusCode::OK),
+        ])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let calls = calls.clone();
+            let statuses = statuses.clone();
+            let first_chat_route = first_chat.clone();
+            let default_chat_route = default_chat.clone();
+            let first_embeddings_route = first_embeddings.clone();
+            let default_embeddings_route = default_embeddings.clone();
+            async move {
+                axum::serve(
+                    listener,
+                    Router::new()
+                        .route(&first_chat_route, post(mock_endpoint_candidate))
+                        .route(&default_chat_route, post(mock_endpoint_candidate))
+                        .route(&first_embeddings_route, post(mock_endpoint_candidate))
+                        .route(&default_embeddings_route, post(mock_endpoint_candidate))
+                        .with_state(EndpointCandidateMockState { calls, statuses }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut provider = combo_provider(
+            "endpoint-candidates",
+            "Endpoint candidates",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::OpenAi,
+            "candidate-model",
+            "upstream-model",
+        );
+        provider.models[0].capabilities = Some(vec![ModelCapability::Embeddings]);
+        provider.auth = Some(AuthCapability {
+            modes: vec![AuthMode::ApiKey],
+            placement: AuthPlacement::Bearer,
+        });
+        provider.accounts = vec![CredentialAccount {
+            id: "candidate-account".to_owned(),
+            name: "Candidate account".to_owned(),
+            api_key: Some("provider-secret".to_owned()),
+            runtime_transport: Some(RuntimeTransportOverlay {
+                base_url: Some(format!("http://{address}/v1/default")),
+                endpoint_candidates: vec![RuntimeEndpointCandidate {
+                    auth_mode: AuthMode::ApiKey,
+                    base_url: format!("http://{address}/v1/first"),
+                }],
+                ..RuntimeTransportOverlay::default()
+            }),
+            ..CredentialAccount::default()
+        }];
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider.clone()],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let chat = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"candidate-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), StatusCode::OK);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [first_chat.clone(), default_chat.clone()]
+        );
+
+        calls.lock().unwrap().clear();
+        let embeddings = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/embeddings",
+                &json!({"model":"candidate-model","input":"hello"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(embeddings.status(), StatusCode::OK);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [first_embeddings.clone(), default_embeddings.clone()]
+        );
+
+        statuses
+            .lock()
+            .unwrap()
+            .insert(first_chat.clone(), StatusCode::BAD_REQUEST);
+        calls.lock().unwrap().clear();
+        let bad_request = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"candidate-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_request.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(*calls.lock().unwrap(), [first_chat]);
+
+        let mut unsafe_provider = provider;
+        unsafe_provider.accounts[0]
+            .runtime_transport
+            .as_mut()
+            .unwrap()
+            .endpoint_candidates[0]
+            .base_url = "https://10.0.0.1/v1/private".to_owned();
+        calls.lock().unwrap().clear();
+        let unsafe_state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![unsafe_provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let blocked = app(unsafe_state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"candidate-model","messages":[{"role":"user","content":"hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::BAD_GATEWAY);
+        assert!(calls.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn runtime_transport_overlay_isolated_per_account_and_typed_auth_wins() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let alpha_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -13406,6 +13861,7 @@ mod tests {
                 "x-account-route".to_owned(),
                 route.to_owned(),
             )]),
+            endpoint_candidates: Vec::new(),
         };
         provider.accounts = vec![
             CredentialAccount {
@@ -13547,6 +14003,7 @@ mod tests {
                     "x-account-route".to_owned(),
                     "tenant".to_owned(),
                 )]),
+                endpoint_candidates: Vec::new(),
             }),
             ..CredentialAccount::default()
         }];
@@ -14056,6 +14513,14 @@ mod tests {
                     listener,
                     Router::new()
                         .route("/v1/chat/completions", post(mock_fusion_openai))
+                        .route(
+                            "/v1/judge-primary/chat/completions",
+                            post(mock_endpoint_forbidden),
+                        )
+                        .route(
+                            "/v1/judge-fallback/chat/completions",
+                            post(mock_fusion_openai),
+                        )
                         .with_state(mock),
                 )
                 .await
@@ -14063,8 +14528,26 @@ mod tests {
             }
         });
         let base_url = format!("http://{address}/v1");
-        let state =
-            AppState::test_with_config(fusion_test_config(&base_url), std::path::PathBuf::new());
+        let mut config = fusion_test_config(&base_url);
+        let judge = config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "p-fusion-judge")
+            .unwrap();
+        judge.accounts = vec![CredentialAccount {
+            id: "judge-account".to_owned(),
+            api_key: Some("fusion-judge-key".to_owned()),
+            runtime_transport: Some(RuntimeTransportOverlay {
+                base_url: Some(format!("{base_url}/judge-primary")),
+                endpoint_candidates: vec![RuntimeEndpointCandidate {
+                    auth_mode: AuthMode::ApiKey,
+                    base_url: format!("{base_url}/judge-fallback"),
+                }],
+                ..RuntimeTransportOverlay::default()
+            }),
+            ..CredentialAccount::default()
+        }];
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
         let request = || {
             json_request(
                 "POST",

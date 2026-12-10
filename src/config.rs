@@ -420,6 +420,14 @@ impl OAuthConfig {
     }
 }
 
+pub const MAX_RUNTIME_ENDPOINT_CANDIDATES: usize = 4;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RuntimeEndpointCandidate {
+    pub auth_mode: AuthMode,
+    pub base_url: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RuntimeTransportOverlay {
@@ -428,6 +436,7 @@ pub struct RuntimeTransportOverlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url_suffix: Option<String>,
     pub headers: BTreeMap<String, String>,
+    pub endpoint_candidates: Vec<RuntimeEndpointCandidate>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
