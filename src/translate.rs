@@ -1,5 +1,6 @@
 use crate::images;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_RESPONSES_REASONING_BYTES: usize = 64 * 1024;
 
@@ -412,8 +413,176 @@ fn merge_consecutive_anthropic_messages(messages: Vec<Value>) -> Vec<Value> {
 pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, String> {
     let mut system = Vec::<String>::new();
     let mut messages = Vec::<Value>::new();
+    let mut used_tool_ids = HashSet::<String>::new();
+    let mut call_ids = HashMap::<(usize, usize), String>::new();
+    let mut tool_result_ids = HashMap::<usize, String>::new();
+    let mut tool_result_batches = HashMap::<usize, Vec<(Option<usize>, String)>>::new();
     if let Some(items) = input.get("messages").and_then(Value::as_array) {
-        for item in items {
+        for (message_index, item) in items.iter().enumerate() {
+            if item.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let Some(calls) = item.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut following_tool_indices = Vec::<usize>::new();
+            for (next_index, next) in items.iter().enumerate().skip(message_index + 1) {
+                if next.get("role").and_then(Value::as_str) != Some("tool") {
+                    break;
+                }
+                following_tool_indices.push(next_index);
+            }
+            let mut call_records = Vec::<(Option<String>, String)>::new();
+            for (call_index, call) in calls.iter().enumerate() {
+                let function = call.get("function").unwrap_or(&Value::Null);
+                let original_id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                let normalized_id = normalize_anthropic_tool_id(
+                    original_id.as_deref(),
+                    message_index,
+                    call_index,
+                    function.get("name").and_then(Value::as_str),
+                    &mut used_tool_ids,
+                );
+                call_ids.insert((message_index, call_index), normalized_id.clone());
+                call_records.push((original_id, normalized_id));
+            }
+
+            let mut unmatched_result_indices = following_tool_indices.clone();
+            let mut unmatched_call_ids = Vec::<String>::new();
+            for (original_id, normalized_id) in &call_records {
+                if let Some(original_id) = original_id {
+                    let match_position = unmatched_result_indices.iter().position(|result_index| {
+                        items[*result_index]
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            == Some(original_id.as_str())
+                    });
+                    if let Some(position) = match_position {
+                        let result_index = unmatched_result_indices.remove(position);
+                        tool_result_ids.insert(result_index, normalized_id.clone());
+                    } else {
+                        unmatched_call_ids.push(normalized_id.clone());
+                    }
+                }
+            }
+            for (original_id, normalized_id) in &call_records {
+                if original_id.is_none() {
+                    let match_position = unmatched_result_indices.iter().position(|result_index| {
+                        items[*result_index]
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                    });
+                    if let Some(position) = match_position {
+                        let result_index = unmatched_result_indices.remove(position);
+                        tool_result_ids.insert(result_index, normalized_id.clone());
+                    } else {
+                        unmatched_call_ids.push(normalized_id.clone());
+                    }
+                }
+            }
+
+            let unmatched_call_original_ids = unmatched_call_ids
+                .iter()
+                .filter_map(|normalized_id| {
+                    call_records.iter().find_map(|(original_id, candidate_id)| {
+                        (candidate_id == normalized_id)
+                            .then_some(original_id.as_ref())
+                            .flatten()
+                            .map(|original_id| (normalized_id.clone(), original_id.clone()))
+                    })
+                })
+                .collect::<HashMap<_, _>>();
+            let sanitized_call_candidates = unmatched_call_ids
+                .iter()
+                .filter_map(|normalized_id| {
+                    let original_id = unmatched_call_original_ids.get(normalized_id)?;
+                    let sanitized_id = sanitize_anthropic_tool_id(original_id);
+                    (sanitized_id == *normalized_id).then(|| (normalized_id.clone(), sanitized_id))
+                })
+                .collect::<Vec<_>>();
+            for (normalized_id, sanitized_id) in sanitized_call_candidates {
+                let unique_call = call_records
+                    .iter()
+                    .filter(|(original_id, _)| {
+                        original_id
+                            .as_deref()
+                            .is_some_and(|id| sanitize_anthropic_tool_id(id) == sanitized_id)
+                    })
+                    .count()
+                    == 1;
+                let matching_results = unmatched_result_indices
+                    .iter()
+                    .copied()
+                    .filter(|result_index| {
+                        items[*result_index]
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            == Some(sanitized_id.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                if unique_call && matching_results.len() == 1 {
+                    let result_index = matching_results[0];
+                    if let Some(position) = unmatched_result_indices
+                        .iter()
+                        .position(|candidate| *candidate == result_index)
+                    {
+                        unmatched_result_indices.remove(position);
+                        tool_result_ids.insert(result_index, normalized_id.clone());
+                        unmatched_call_ids.retain(|candidate| candidate != &normalized_id);
+                    }
+                }
+            }
+
+            let unkeyed_result_indices = unmatched_result_indices
+                .iter()
+                .copied()
+                .filter(|result_index| {
+                    items[*result_index]
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                })
+                .collect::<Vec<_>>();
+            if unmatched_call_ids.len() == 1 && unkeyed_result_indices.len() == 1 {
+                let result_index = unkeyed_result_indices[0];
+                if let Some(position) = unmatched_result_indices
+                    .iter()
+                    .position(|candidate| *candidate == result_index)
+                {
+                    unmatched_result_indices.remove(position);
+                    if let Some(matched_id) = unmatched_call_ids.pop() {
+                        tool_result_ids.insert(result_index, matched_id);
+                    }
+                }
+            }
+            if !unmatched_result_indices.is_empty() {
+                return Err(
+                    "Tool result has no matching assistant tool call in the conversation"
+                        .to_owned(),
+                );
+            }
+            let mut result_batch = following_tool_indices
+                .iter()
+                .filter_map(|result_index| {
+                    tool_result_ids
+                        .get(result_index)
+                        .map(|normalized_id| (Some(*result_index), normalized_id.clone()))
+                })
+                .collect::<Vec<_>>();
+            if items.get(message_index + 1).is_some() {
+                result_batch.extend(unmatched_call_ids.into_iter().map(|id| (None, id)));
+            }
+            if !result_batch.is_empty() {
+                tool_result_batches.insert(message_index, result_batch);
+            }
+        }
+
+        for (message_index, item) in items.iter().enumerate() {
             let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
             let content = match item.get("content") {
                 Some(content) => openai_content_to_anthropic(content)?,
@@ -430,11 +599,12 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, 
                     }
                 }
                 "tool" => {
-                    messages.push(json!({"role":"user","content":[{
-                        "type":"tool_result",
-                        "tool_use_id":item.get("tool_call_id").and_then(Value::as_str).unwrap_or("tool_call"),
-                        "content":content
-                    }]}));
+                    if !tool_result_ids.contains_key(&message_index) {
+                        return Err(
+                            "Tool result has no matching assistant tool call in the conversation"
+                                .to_owned(),
+                        );
+                    }
                 }
                 "assistant" => {
                     let mut blocks = Vec::<Value>::new();
@@ -446,22 +616,41 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, 
                         _ => {}
                     }
                     if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
-                        for call in calls {
+                        for (call_index, call) in calls.iter().enumerate() {
                             let function = call.get("function").unwrap_or(&Value::Null);
-                            let args = function
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                                .unwrap_or_else(|| json!({}));
+                            let normalized_id = call_ids
+                                .get(&(message_index, call_index))
+                                .ok_or_else(|| "Tool-call ID normalization failed".to_owned())?;
                             blocks.push(json!({
                                 "type":"tool_use",
-                                "id":call.get("id").and_then(Value::as_str).unwrap_or("tool_call"),
+                                "id":normalized_id,
                                 "name":function.get("name").and_then(Value::as_str).unwrap_or("tool"),
-                                "input":args
+                                "input":anthropic_tool_arguments(function.get("arguments"))
                             }));
                         }
                     }
                     messages.push(json!({"role":"assistant","content":blocks}));
+                    if let Some(results) = tool_result_batches.get(&message_index) {
+                        let mut result_blocks = Vec::with_capacity(results.len());
+                        for (result_index, normalized_id) in results {
+                            let result_content = if let Some(result_index) = result_index {
+                                match items[*result_index].get("content") {
+                                    Some(content) => openai_content_to_anthropic(content)?,
+                                    None => json!(""),
+                                }
+                            } else {
+                                json!("")
+                            };
+                            result_blocks.push(json!({
+                                "type":"tool_result",
+                                "tool_use_id":normalized_id,
+                                "content":result_content
+                            }));
+                        }
+                        if !result_blocks.is_empty() {
+                            messages.push(json!({"role":"user","content":result_blocks}));
+                        }
+                    }
                 }
                 _ => messages.push(json!({"role":"user","content":content})),
             }
@@ -502,6 +691,66 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, 
         output["tools"] = json!(tools);
     }
     Ok(output)
+}
+
+fn sanitize_anthropic_tool_id(id: &str) -> String {
+    id.chars()
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || *character == '_' || *character == '-'
+        })
+        .collect()
+}
+
+fn generate_anthropic_tool_id(
+    message_index: usize,
+    call_index: usize,
+    tool_name: Option<&str>,
+    used: &mut HashSet<String>,
+) -> String {
+    let safe_name = tool_name
+        .map(sanitize_anthropic_tool_id)
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("_{name}"))
+        .unwrap_or_default();
+    let base = format!("call_msg{message_index}_tc{call_index}{safe_name}");
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+fn normalize_anthropic_tool_id(
+    id: Option<&str>,
+    message_index: usize,
+    call_index: usize,
+    tool_name: Option<&str>,
+    used: &mut HashSet<String>,
+) -> String {
+    if let Some(id) = id.filter(|id| !id.is_empty()) {
+        let safe_id = sanitize_anthropic_tool_id(id);
+        if !safe_id.is_empty() && used.insert(safe_id.clone()) {
+            return safe_id;
+        }
+    }
+    generate_anthropic_tool_id(message_index, call_index, tool_name, used)
+}
+
+fn anthropic_tool_arguments(arguments: Option<&Value>) -> Value {
+    match arguments {
+        Some(Value::Object(_)) => arguments.cloned().unwrap_or_else(|| json!({})),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({})),
+        _ => json!({}),
+    }
 }
 
 fn openai_content_to_anthropic(content: &Value) -> Result<Value, String> {
@@ -1330,7 +1579,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_anthropic_request_does_not_merge_across_an_assistant_tool_use() {
+    fn openai_anthropic_request_repairs_tool_use_without_merging_across_its_boundary() {
         let converted = openai_to_anthropic_request(
             &json!({
                 "messages":[
@@ -1345,11 +1594,241 @@ mod tests {
         )
         .unwrap();
         let messages = converted["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 3);
         assert_eq!(messages[0]["content"][0]["text"], "Calling tool");
         assert_eq!(messages[0]["content"][1]["text"], "After tool");
         assert_eq!(messages[0]["content"][2]["type"], "tool_use");
-        assert_eq!(messages[1]["content"][0]["text"], "Next assistant turn");
+        assert_eq!(messages[1]["content"][0]["type"], "tool_result");
+        assert_eq!(messages[1]["content"][0]["tool_use_id"], "call-1");
+        assert_eq!(messages[1]["content"][0]["content"], "");
+        assert_eq!(messages[2]["content"][0]["text"], "Next assistant turn");
+    }
+
+    #[test]
+    fn openai_anthropic_tool_ids_are_safe_unique_and_results_stay_linked() {
+        let converted = openai_to_anthropic_request(
+            &json!({
+                "messages":[
+                    {"role":"assistant","tool_calls":[
+                        {"id":"call/one","function":{"name":"lookup","arguments":{"q":"first"}}},
+                        {"id":"callone","function":{"name":"lookup","arguments":"{\"q\":\"second\"}"}}
+                    ]},
+                    {"role":"tool","tool_call_id":"callone","content":"second result"},
+                    {"role":"tool","tool_call_id":"call/one","content":"first result"}
+                ]
+            }),
+            "claude-model",
+        )
+        .unwrap();
+
+        let messages = converted["messages"].as_array().unwrap();
+        let first_id = messages[0]["content"][0]["id"].as_str().unwrap();
+        let second_id = messages[0]["content"][1]["id"].as_str().unwrap();
+        let valid_id = |id: &str| {
+            !id.is_empty()
+                && id.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == '_' || character == '-'
+                })
+        };
+        assert!(valid_id(first_id));
+        assert!(valid_id(second_id));
+        assert_ne!(first_id, second_id);
+        assert_eq!(messages[0]["content"][0]["input"], json!({"q":"first"}));
+        assert_eq!(messages[0]["content"][1]["input"], json!({"q":"second"}));
+        assert_eq!(messages[1]["content"][0]["tool_use_id"], second_id);
+        assert_eq!(messages[1]["content"][0]["content"], "second result");
+        assert_eq!(messages[1]["content"][1]["tool_use_id"], first_id);
+        assert_eq!(messages[1]["content"][1]["content"], "first result");
+    }
+
+    #[test]
+    fn openai_anthropic_matches_a_unique_sanitized_result_id() {
+        let converted = openai_to_anthropic_request(
+            &json!({"messages":[
+                {"role":"assistant","tool_calls":[
+                    {"id":"call/one","function":{"name":"lookup","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"callone","content":"matched"}
+            ]}),
+            "claude-model",
+        )
+        .unwrap();
+        assert_eq!(converted["messages"][0]["content"][0]["id"], "callone");
+        assert_eq!(
+            converted["messages"][1]["content"][0]["tool_use_id"],
+            "callone"
+        );
+        assert_eq!(converted["messages"][1]["content"][0]["content"], "matched");
+    }
+
+    #[test]
+    fn openai_anthropic_rejects_ambiguous_sanitized_result_ids() {
+        let result = openai_to_anthropic_request(
+            &json!({"messages":[
+                {"role":"assistant","tool_calls":[
+                    {"id":"call/one","function":{"name":"first","arguments":"{}"}},
+                    {"id":"call!one","function":{"name":"second","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"callone","content":"ambiguous"}
+            ]}),
+            "claude-model",
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .contains("no matching assistant tool call")
+        );
+    }
+
+    #[test]
+    fn openai_anthropic_request_inserts_only_missing_tool_results() {
+        let converted = openai_to_anthropic_request(
+            &json!({
+                "messages":[
+                    {"role":"assistant","tool_calls":[
+                        {"id":"call-a","function":{"name":"lookup","arguments":"{}"}},
+                        {"id":"call-b","function":{"name":"lookup","arguments":"{}"}}
+                    ]},
+                    {"role":"tool","tool_call_id":"call-a","content":"found"},
+                    {"role":"user","content":"continue"}
+                ]
+            }),
+            "claude-model",
+        )
+        .unwrap();
+
+        let messages = converted["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["content"][0]["type"], "tool_result");
+        assert_eq!(messages[1]["content"][0]["tool_use_id"], "call-a");
+        assert_eq!(messages[1]["content"][0]["content"], "found");
+        assert_eq!(messages[1]["content"][1]["tool_use_id"], "call-b");
+        assert_eq!(messages[1]["content"][1]["content"], "");
+        assert_eq!(messages[2], json!({"role":"user","content":"continue"}));
+    }
+
+    #[test]
+    fn openai_anthropic_request_generates_deterministic_ids_and_object_arguments() {
+        let source = json!({
+            "messages":[{"role":"assistant","tool_calls":[
+                {"function":{"name":"run","arguments":{"enabled":true}}},
+                {"id":"!!!","function":{"name":"run","arguments":"not-json"}}
+            ]}]
+        });
+
+        let first = openai_to_anthropic_request(&source, "claude-model").unwrap();
+        let second = openai_to_anthropic_request(&source, "claude-model").unwrap();
+        let calls = first["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(calls[0]["id"], "call_msg0_tc0_run");
+        assert_eq!(calls[1]["id"], "call_msg0_tc1_run");
+        assert_eq!(calls[0]["input"], json!({"enabled":true}));
+        assert_eq!(calls[1]["input"], json!({}));
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn openai_anthropic_matches_missing_and_empty_call_ids_to_unkeyed_results() {
+        let converted = openai_to_anthropic_request(
+            &json!({
+                "messages":[
+                    {"role":"assistant","tool_calls":[
+                        {"function":{"name":"first","arguments":"{}"}},
+                        {"id":"","function":{"name":"second","arguments":"{}"}}
+                    ]},
+                    {"role":"tool","content":"first result"},
+                    {"role":"tool","tool_call_id":"","content":"second result"}
+                ]
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        let first_id = messages[0]["content"][0]["id"].clone();
+        let second_id = messages[0]["content"][1]["id"].clone();
+        assert_ne!(first_id, second_id);
+        assert_eq!(messages[1]["content"][0]["tool_use_id"], first_id);
+        assert_eq!(messages[1]["content"][1]["tool_use_id"], second_id);
+    }
+
+    #[test]
+    fn openai_anthropic_reused_call_id_does_not_reuse_a_repaired_mapping() {
+        let converted = openai_to_anthropic_request(
+            &json!({
+                "messages":[
+                    {"role":"assistant","tool_calls":[
+                        {"id":"reused","function":{"name":"lookup","arguments":"{}"}}
+                    ]},
+                    {"role":"user","content":"between calls"},
+                    {"role":"assistant","tool_calls":[
+                        {"id":"reused","function":{"name":"lookup","arguments":"{}"}}
+                    ]},
+                    {"role":"tool","tool_call_id":"reused","content":"second result"}
+                ]
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        let repaired_id = messages[1]["content"][0]["tool_use_id"].clone();
+        let second_call_id = messages[3]["content"][0]["id"].clone();
+        assert_eq!(repaired_id, "reused");
+        assert_ne!(second_call_id, repaired_id);
+        assert_eq!(messages[4]["content"][0]["tool_use_id"], second_call_id);
+        assert_eq!(messages[4]["content"][0]["content"], "second result");
+    }
+
+    #[test]
+    fn openai_anthropic_rejects_orphan_tool_results() {
+        let result = openai_to_anthropic_request(
+            &json!({"messages":[{"role":"tool","tool_call_id":"missing","content":"orphan"}]}),
+            "claude-model",
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .contains("no matching assistant tool call")
+        );
+    }
+
+    #[test]
+    fn openai_anthropic_duplicate_call_ids_remain_distinct_and_linked() {
+        let converted = openai_to_anthropic_request(
+            &json!({
+                "messages":[
+                    {"role":"assistant","tool_calls":[
+                        {"id":"duplicate","function":{"name":"first","arguments":"{}"}},
+                        {"id":"duplicate","function":{"name":"second","arguments":"{}"}}
+                    ]},
+                    {"role":"tool","tool_call_id":"duplicate","content":"first"},
+                    {"role":"tool","tool_call_id":"duplicate","content":"second"}
+                ]
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        let first_id = messages[0]["content"][0]["id"].clone();
+        let second_id = messages[0]["content"][1]["id"].clone();
+        assert_ne!(first_id, second_id);
+        assert_eq!(messages[1]["content"][0]["tool_use_id"], first_id);
+        assert_eq!(messages[1]["content"][1]["tool_use_id"], second_id);
+    }
+
+    #[test]
+    fn openai_anthropic_non_object_tool_arguments_become_empty_objects() {
+        let converted = openai_to_anthropic_request(
+            &json!({"messages":[{"role":"assistant","tool_calls":[
+                {"function":{"name":"array","arguments":[1,2]}},
+                {"function":{"name":"boolean","arguments":true}},
+                {"function":{"name":"json-array","arguments":"[1,2]"}}
+            ]}]}),
+            "claude-model",
+        )
+        .unwrap();
+        let calls = converted["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(calls[0]["input"], json!({}));
+        assert_eq!(calls[1]["input"], json!({}));
+        assert_eq!(calls[2]["input"], json!({}));
     }
 
     #[test]

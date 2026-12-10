@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.14
+
+- Hardened OpenAI→Anthropic tool-call translation: sanitize or deterministically generate collision-free Anthropic-compatible IDs, remap raw or uniquely sanitized result IDs, and reject orphan or ambiguous results.
+- Normalize function arguments to JSON objects (malformed or non-object input becomes `{}`); batch consecutive tool results into one Anthropic user turn in input order, then append empty results for unmatched calls only when later conversation context exists. The translator behavior is covered by offline tests. A separate live inference smoke through D-router's OpenAI-compatible route to Gemini 3.5 Flash Lite returned non-empty assistant text; this does not test OpenAI→Anthropic translation live, and no Anthropic live request was run.
+
 ## v0.1.13
 
 - Coalesce adjacent same-role user/assistant turns into ordered Anthropic content blocks during OpenAI→Anthropic request translation.
