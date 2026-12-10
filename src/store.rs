@@ -1,7 +1,7 @@
 use crate::config::{
     AccountSelection, AppConfig, ClientApiAccountRef, ClientApiEndpoint, ClientApiKey,
     ComboStrategy, CredentialAccount, MAX_COMBO_STICKY_LIMIT, ModelCapability, ModelCombo,
-    ModelMapping, OAuthConfig, Provider, SettingsInput,
+    ModelMapping, OAuthConfig, Provider, SettingsInput, combo_has_routable_targets,
 };
 use crate::device_oauth::PendingDeviceOAuth;
 use crate::oauth::PendingOAuth;
@@ -1289,24 +1289,30 @@ impl AppState {
             .unwrap_or_default();
         let combo_sticky_limit = combo.as_ref().map(|combo| combo.sticky_limit).unwrap_or(1);
         let mut all: Vec<(Provider, ModelMapping)> = if let Some(combo) = combo {
-            let target_limit = match combo.strategy {
-                ComboStrategy::Strict => 1,
-                ComboStrategy::Fusion => combo.targets.len().saturating_sub(1),
-                _ => combo.targets.len(),
+            let fusion_judge_index = if combo.strategy == ComboStrategy::Fusion {
+                combo.targets.iter().rposition(|target| target.enabled)
+            } else {
+                None
             };
             combo
                 .targets
                 .into_iter()
-                .take(target_limit)
+                .enumerate()
+                .filter(|(index, target)| {
+                    target.enabled
+                        && (combo.strategy != ComboStrategy::Strict || *index == 0)
+                        && (combo.strategy != ComboStrategy::Fusion
+                            || Some(*index) != fusion_judge_index)
+                })
                 .filter_map(|target| {
                     let provider = cfg
                         .providers
                         .iter()
-                        .find(|provider| provider.id == target.provider_id && provider.enabled)?;
+                        .find(|provider| provider.id == target.1.provider_id && provider.enabled)?;
                     let mapping = provider
                         .models
                         .iter()
-                        .find(|mapping| mapping.alias == target.model_alias)?;
+                        .find(|mapping| mapping.alias == target.1.model_alias)?;
                     Some((provider.clone(), mapping.clone()))
                 })
                 .collect()
@@ -1904,7 +1910,7 @@ impl AppState {
             model_names.extend(provider.models.iter().map(|model| model.alias.clone()));
         }
         for combo in &cfg.combos {
-            if combo.targets.iter().any(|target| {
+            if combo_has_routable_targets(combo, |target| {
                 cfg.providers.iter().any(|provider| {
                     provider.id == target.provider_id
                         && provider.enabled
@@ -3291,10 +3297,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         };
@@ -3552,6 +3560,45 @@ mod tests {
             admin_token: None,
             started: Instant::now(),
         }))
+    }
+
+    #[tokio::test]
+    async fn overview_excludes_fusion_without_two_routable_panels_and_a_judge() {
+        let mut unavailable_panel = test_provider("provider-a");
+        unavailable_panel.enabled = false;
+        let config = AppConfig {
+            providers: vec![
+                unavailable_panel,
+                test_provider("provider-b"),
+                test_provider("provider-c"),
+            ],
+            combos: vec![ModelCombo {
+                id: "fusion-overview-id".to_owned(),
+                name: "fusion-overview".to_owned(),
+                strategy: ComboStrategy::Fusion,
+                sticky_limit: 1,
+                targets: vec![
+                    ComboTarget {
+                        provider_id: "provider-a".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                        enabled: true,
+                    },
+                    ComboTarget {
+                        provider_id: "provider-b".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                        enabled: true,
+                    },
+                    ComboTarget {
+                        provider_id: "provider-c".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                        enabled: true,
+                    },
+                ],
+            }],
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config, PathBuf::new());
+        assert_eq!(state.overview().await["model_count"], 1);
     }
 
     fn test_state_with_database(
@@ -4377,14 +4424,17 @@ mod tests {
                     ComboTarget {
                         provider_id: "provider-a".to_owned(),
                         model_alias: "shared-model".to_owned(),
+                        enabled: true,
                     },
                     ComboTarget {
                         provider_id: "provider-unknown".to_owned(),
                         model_alias: "shared-model".to_owned(),
+                        enabled: true,
                     },
                     ComboTarget {
                         provider_id: "provider-b".to_owned(),
                         model_alias: "shared-model".to_owned(),
+                        enabled: true,
                     },
                 ],
             });
@@ -4489,10 +4539,12 @@ mod tests {
                     ComboTarget {
                         provider_id: "provider-b".to_owned(),
                         model_alias: "shared-model".to_owned(),
+                        enabled: true,
                     },
                     ComboTarget {
                         provider_id: "provider-a".to_owned(),
                         model_alias: "shared-model".to_owned(),
+                        enabled: true,
                     },
                 ],
             });
@@ -4529,10 +4581,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -4547,6 +4601,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["provider-b", "provider-a"]
         );
+
+        state.0.config.write().await.combos[0].targets[0].enabled = false;
+        let paused_primary = state.candidates_for_model("ordered-combo").await;
+        assert_eq!(paused_primary.candidates.len(), 1);
+        assert_eq!(paused_primary.candidates[0].0.id, "provider-a");
+        state.0.config.write().await.combos[0].targets[0].enabled = true;
 
         state.mark_provider_failure("provider-b", None).await;
         let after_cooldown = state.candidates_for_model("ordered-combo").await;
@@ -4566,10 +4626,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -4727,10 +4789,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -4814,10 +4878,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -4851,10 +4917,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -4884,10 +4952,12 @@ mod tests {
         let target_b = ComboTarget {
             provider_id: "provider-b".to_owned(),
             model_alias: "shared-model".to_owned(),
+            enabled: true,
         };
         let target_a = ComboTarget {
             provider_id: "provider-a".to_owned(),
             model_alias: "shared-model".to_owned(),
+            enabled: true,
         };
         state.0.config.write().await.combos = vec![
             ModelCombo {
@@ -5004,10 +5074,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -5034,10 +5106,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -5066,10 +5140,12 @@ mod tests {
             ComboTarget {
                 provider_id: "provider-a".to_owned(),
                 model_alias: "shared-model".to_owned(),
+                enabled: true,
             },
             ComboTarget {
                 provider_id: "provider-b".to_owned(),
                 model_alias: "shared-model".to_owned(),
+                enabled: true,
             },
         ];
         state.0.config.write().await.combos = vec![
@@ -5113,10 +5189,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -5157,10 +5235,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });
@@ -5204,10 +5284,12 @@ mod tests {
                 ComboTarget {
                     provider_id: "provider-a".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
                 ComboTarget {
                     provider_id: "provider-b".to_owned(),
                     model_alias: "shared-model".to_owned(),
+                    enabled: true,
                 },
             ],
         });

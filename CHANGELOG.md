@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.22
+
+- Added native per-target enabled/paused controls for named combo models. Legacy configuration and API payloads that omit `enabled` default to `true`; paused entries remain visible in their configured order but are omitted from routing.
+- Strict continues to use only the first configured target and never promotes a later target. Fusion uses the last enabled target as judge and requires at least two enabled, routable panels plus an enabled, routable judge. Model discovery, access-scoped catalogs, overview counts, diagnostics, and the dashboard editor reflect that routeability.
+- Verified offline/mock: 102 library tests, 425 binary tests, and 65 frontend tests; Rust formatting, strict all-target Clippy, JavaScript syntax, HTML parsing, and `git diff --check` passed. The pause behavior itself has not been provider-live tested.
+- Separate live-routing smoke through the local v0.1.22 release binary sent one minimal OpenAI-compatible request to Gemini and received HTTP 200 with assistant text `OK`; this confirms general provider routing only, not per-target pause behavior.
+
 ## v0.1.21
 
 - Added native Rust round-robin combo `sticky_limit`: each capability-ranked target can be the starting target for 1–1,000 consecutive requests (default 1), then rotation advances. Ordinary fallback within each request is unchanged; the feature adds no provider calls.

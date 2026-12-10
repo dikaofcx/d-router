@@ -621,11 +621,13 @@
   function targetLabel(target) {
     const provider = providersCache.find((item) => item.id === target.provider_id);
     if (!provider) return `Missing provider · ${target.model_alias}`;
-    return `${provider.name}${provider.enabled ? '' : ' (disabled)'} · ${target.model_alias}`;
+    const targetState = target.enabled === false ? ' (paused)' : '';
+    return `${provider.name}${provider.enabled ? '' : ' (provider disabled)'}${targetState} · ${target.model_alias}`;
   }
 
   function comboMarkup(combo) {
-    const targets = combo.targets.map((target, index) => `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
+    const enabledTargets = combo.targets.filter((target) => target.enabled !== false).length;
+    const targets = combo.targets.map((target, index) => `<li class="${target.enabled === false ? 'paused-target' : ''}"><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
     const strategyLabel = combo.strategy === 'round_robin'
       ? `round-robin · ${Number(combo.sticky_limit) || 1} request${Number(combo.sticky_limit) === 1 ? '' : 's'} per starting target`
       : combo.strategy === 'smart' ? 'smart · recent performance'
@@ -633,7 +635,7 @@
           : combo.strategy === 'strict' ? 'strict · first target only'
             : combo.strategy === 'fusion' ? 'fusion · parallel panel + judge' : 'sequential fallback';
     return `<article class="combo-row" data-id="${escapeHtml(combo.id)}">
-      <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${combo.targets.length} targets · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
+      <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${enabledTargets}/${combo.targets.length} targets enabled · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
       <ol class="combo-sequence">${targets}</ol>
     </article>`;
   }
@@ -669,6 +671,8 @@
       row.querySelector('.move-target-up').disabled = index === 0;
       row.querySelector('.move-target-down').disabled = index === rows.length - 1;
       row.querySelector('.remove-target').setAttribute('aria-label', `Remove fallback target ${index + 1}`);
+      row.querySelector('.combo-target-enabled').setAttribute('aria-label', `Enable combo target ${index + 1}`);
+      row.classList.toggle('paused-target-row', !row.querySelector('.combo-target-enabled').checked);
     });
     $('#add-combo-target').disabled = rows.length >= 12;
     renderComboPreview();
@@ -676,30 +680,40 @@
 
   function renderComboPreview() {
     const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
-    const targets = rows.map((row) => {
-      try { return JSON.parse(row.querySelector('select').value); } catch { return null; }
-    }).filter(Boolean).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
+    const targets = rows.map((row, index) => {
+      try {
+        const [provider_id, model_alias] = JSON.parse(row.querySelector('select').value);
+        return { provider_id, model_alias, enabled: row.querySelector('.combo-target-enabled').checked, position: index + 1 };
+      } catch { return null; }
+    }).filter(Boolean);
     const strategy = $('#combo-strategy').value;
     const stickyLimit = Math.min(1000, Math.max(1, Number($('#combo-sticky-limit').value) || 1));
     const attempts = Math.max(1, Number($('#attempts-setting').value) || 4);
+    const enabledTargets = targets.filter((target) => target.enabled);
+    const fusionJudgeTarget = enabledTargets[enabledTargets.length - 1] || null;
     const previewTargets = strategy === 'strict'
       ? targets.slice(0, 1)
-      : strategy === 'fusion' && targets.length > attempts
-        ? targets.slice(0, Math.max(0, attempts - 1)).concat(targets.slice(-1))
-        : targets.slice(0, attempts);
+      : strategy === 'fusion'
+        ? (enabledTargets.length > attempts
+          ? enabledTargets.slice(0, Math.max(0, attempts - 1)).concat(fusionJudgeTarget ? [fusionJudgeTarget] : [])
+          : enabledTargets)
+        : enabledTargets.slice(0, attempts);
     const attemptLabel = strategy === 'strict' ? 'strict · first target only' : strategy === 'fusion' ? `max ${attempts} slots · panel + judge` : `max ${attempts} attempts`;
-    $('#combo-preview-cap').textContent = `${previewTargets.length} of ${targets.length} selected target${targets.length === 1 ? '' : 's'} · ${attemptLabel}`;
+    const pausedCount = targets.filter((target) => !target.enabled).length;
+    const routableCount = strategy === 'strict' ? Number(Boolean(targets[0]?.enabled)) : enabledTargets.length;
+    $('#combo-preview-cap').textContent = `${routableCount} enabled · ${targets.length} configured${pausedCount ? ` · ${pausedCount} paused` : ''} · ${attemptLabel}`;
     $('#combo-preview-steps').innerHTML = previewTargets.length
       ? previewTargets.map((target, index) => {
         const provider = providersCache.find((item) => item.id === target.provider_id);
-        const unavailable = !provider || !provider.enabled;
+        const unavailable = !target.enabled || !provider || !provider.enabled;
         const cooldown = Number(provider?.cooldown_remaining_seconds || 0);
-        const label = `${provider?.name || 'Missing provider'} · ${target.model_alias}${unavailable ? ' · disabled / missing' : (cooldown > 0 ? ` · cooling ${cooldown}s` : '')}`;
-        const role = strategy === 'fusion' && index === previewTargets.length - 1 ? 'judge' : strategy === 'fusion' ? 'panel' : '';
+        const status = !target.enabled ? 'paused' : !provider ? 'missing provider' : !provider.enabled ? 'provider disabled' : cooldown > 0 ? `cooling ${cooldown}s` : '';
+        const label = `${provider?.name || 'Missing provider'} · ${target.model_alias}${status ? ` · ${status}` : ''}`;
+        const role = strategy === 'fusion' ? (target === fusionJudgeTarget ? 'judge' : 'panel') : '';
         const roleLabel = role ? ` · ${role}` : '';
-        return `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span class="${unavailable || cooldown > 0 ? 'preview-warning' : ''}">${escapeHtml(label)}${roleLabel ? `<small>${escapeHtml(roleLabel)}</small>` : ''}</span></li>`;
+        return `<li><span class="target-number">${String(target.position).padStart(2, '0')}</span><span class="${unavailable || cooldown > 0 ? 'preview-warning' : ''}">${escapeHtml(label)}${roleLabel ? `<small>${escapeHtml(roleLabel)}</small>` : ''}</span></li>`;
       }).join('')
-      : '<li>Choose provider/model targets to preview the route.</li>';
+      : '<li>No enabled target can be previewed. The combo will not route requests.</li>';
     const strategyNote = strategy === 'round_robin'
       ? `This preview starts at target 1 and holds each starting target for ${stickyLimit} request${stickyLimit === 1 ? '' : 's'} before rotating. If a target errors, normal fallback continues to the remaining targets in that same request.`
       : strategy === 'smart'
@@ -707,9 +721,9 @@
         : strategy === 'session_sticky'
           ? 'This preview shows configured candidates. At runtime, requests with the same X-D-Router-Session-ID prefer that session’s last successful provider/model; failures clear the preference and fall through to remaining targets.'
         : strategy === 'strict'
-          ? 'Strict uses only target 1 and never switches to another provider/model. Eligible accounts belonging to that provider may still be tried.'
-          : strategy === 'fusion'
-            ? 'Fusion runs the targets before the last in parallel as the panel, then sends their results to the last target as judge. Majority quorum uses a 150 ms grace window; if the judge fails, the first successful panel answer is used.'
+          ? 'Strict uses only target 1 and never switches to another provider/model. If target 1 is paused, it returns unavailable and does not promote target 2. Eligible accounts belonging to that provider may still be tried.'
+        : strategy === 'fusion'
+            ? 'Fusion runs enabled targets except the last enabled target in parallel as panels, then sends their results to that last enabled target as judge. It requires two enabled panels plus one enabled judge. Majority quorum uses a 150 ms grace window; if the judge fails, the first successful panel answer is used.'
           : 'Each request starts at target 1 and follows the listed order.';
     const runtimeNote = strategy === 'fusion'
       ? `Fusion accepts only non-streaming text chat without tools, images, structured output, Anthropic Messages, or embeddings. One request can make several provider calls and increase cost. Runtime may skip disabled or cooling providers; this preview does not test upstream availability.${attempts < 3 ? ' Maximum provider attempts must be at least 3 for two panel calls plus the judge.' : ''}`
@@ -736,7 +750,9 @@
   function addComboTargetRow(target = null) {
     const row = document.createElement('li');
     row.className = 'combo-target-row';
-    row.innerHTML = `<span class="target-number"></span><select class="combo-target-select" required>${targetOptionMarkup(target)}</select><div class="target-row-actions"><button class="mini-button move-target-up" type="button" aria-label="Move target up">↑</button><button class="mini-button move-target-down" type="button" aria-label="Move target down">↓</button><button class="mini-button danger remove-target" type="button" aria-label="Remove target">×</button></div>`;
+    row.innerHTML = `<span class="target-number"></span><select class="combo-target-select" required>${targetOptionMarkup(target)}</select><label class="combo-target-toggle"><input class="combo-target-enabled" type="checkbox"${target?.enabled === false ? '' : ' checked'}><span>Enabled</span></label><div class="target-row-actions"><button class="mini-button move-target-up" type="button" aria-label="Move target up">↑</button><button class="mini-button move-target-down" type="button" aria-label="Move target down">↓</button><button class="mini-button danger remove-target" type="button" aria-label="Remove target">×</button></div>`;
+    row.querySelector('.combo-target-select').addEventListener('change', updateComboTargetControls);
+    row.querySelector('.combo-target-enabled').addEventListener('change', updateComboTargetControls);
     comboTargetEditor.append(row);
     updateComboTargetControls();
   }
@@ -782,13 +798,20 @@
     }
     let targets;
     try {
-      targets = rows.map((row) => JSON.parse(row.querySelector('select').value)).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
+      targets = rows.map((row) => {
+        const [provider_id, model_alias] = JSON.parse(row.querySelector('select').value);
+        return { provider_id, model_alias, enabled: row.querySelector('.combo-target-enabled').checked };
+      });
     } catch {
       $('#combo-form-error').textContent = 'Choose a provider/model for every target.';
       return;
     }
     if (new Set(targets.map((target) => JSON.stringify([target.provider_id, target.model_alias]))).size !== targets.length) {
       $('#combo-form-error').textContent = 'The same provider/model cannot appear twice.';
+      return;
+    }
+    if (strategy === 'fusion' && targets.filter((target) => target.enabled).length < 3) {
+      $('#combo-form-error').textContent = 'Fusion requires at least two enabled panel targets and one enabled judge target.';
       return;
     }
     const payload = { name: $('#combo-name').value, strategy, targets };

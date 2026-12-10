@@ -141,6 +141,12 @@ pub struct ModelMapping {
 pub struct ComboTarget {
     pub provider_id: String,
     pub model_alias: String,
+    #[serde(default = "default_combo_target_enabled")]
+    pub enabled: bool,
+}
+
+fn default_combo_target_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -152,6 +158,38 @@ pub struct ModelCombo {
     #[serde(default = "default_combo_sticky_limit")]
     pub sticky_limit: u32,
     pub targets: Vec<ComboTarget>,
+}
+
+pub fn combo_has_routable_targets(
+    combo: &ModelCombo,
+    mut target_is_routable: impl FnMut(&ComboTarget) -> bool,
+) -> bool {
+    match combo.strategy {
+        ComboStrategy::Strict => combo
+            .targets
+            .first()
+            .is_some_and(|target| target.enabled && target_is_routable(target)),
+        ComboStrategy::Fusion => {
+            let mut enabled_targets = combo
+                .targets
+                .iter()
+                .filter(|target| target.enabled)
+                .collect::<Vec<_>>();
+            let Some(judge) = enabled_targets.pop() else {
+                return false;
+            };
+            target_is_routable(judge)
+                && enabled_targets
+                    .into_iter()
+                    .filter(|target| target_is_routable(target))
+                    .count()
+                    >= 2
+        }
+        _ => combo
+            .targets
+            .iter()
+            .any(|target| target.enabled && target_is_routable(target)),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1089,6 +1127,8 @@ mod tests {
         assert_eq!(input.strategy, ComboStrategy::Sequential);
         assert_eq!(combo.sticky_limit, 1);
         assert_eq!(input.sticky_limit, None);
+        assert!(combo.targets[0].enabled);
+        assert!(input.targets[0].enabled);
     }
 
     #[test]
@@ -1103,6 +1143,15 @@ mod tests {
             serde_json::to_value(input.strategy).unwrap(),
             serde_json::json!("session_sticky")
         );
+    }
+
+    #[test]
+    fn combo_target_enabled_round_trips_explicit_disabled_state() {
+        let target: ComboTarget =
+            serde_json::from_str(r#"{"provider_id":"p","model_alias":"m","enabled":false}"#)
+                .unwrap();
+        assert!(!target.enabled);
+        assert_eq!(serde_json::to_value(target).unwrap()["enabled"], false);
     }
 
     #[test]

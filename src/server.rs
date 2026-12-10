@@ -6,7 +6,7 @@ use crate::{
         MAX_COMBO_STICKY_LIMIT, MAX_RUNTIME_ENDPOINT_CANDIDATES, ModelCapability, ModelCombo,
         ModelMapping, OAuthConfig, OAuthGrantType, OAuthRefreshStatus, Provider,
         ProviderBudgetInput, ProviderInput, ProviderSummary, RuntimeTransportOverlay,
-        SettingsInput, Tier, TokenRequestEncoding,
+        SettingsInput, Tier, TokenRequestEncoding, combo_has_routable_targets,
     },
     device_oauth::{
         DevicePollError, MAX_DEVICE_FLOW_POLLS, PendingDeviceOAuth,
@@ -2009,6 +2009,14 @@ fn validate_combo_input(
             "A {combo_kind} must contain between {min_targets} and {MAX_COMBO_TARGETS} ordered targets"
         ));
     }
+    if input.strategy == ComboStrategy::Fusion
+        && input.targets.iter().filter(|target| target.enabled).count() < 3
+    {
+        return Err(
+            "Fusion requires at least two enabled panel targets and one enabled judge target"
+                .to_owned(),
+        );
+    }
 
     let mut seen = std::collections::HashSet::new();
     let mut targets = Vec::with_capacity(input.targets.len());
@@ -2042,6 +2050,7 @@ fn validate_combo_input(
         targets.push(ComboTarget {
             provider_id: provider_id.to_owned(),
             model_alias: model_alias.to_owned(),
+            enabled: target.enabled,
         });
     }
 
@@ -2621,7 +2630,7 @@ fn active_model_ids(config: &AppConfig) -> std::collections::BTreeSet<String> {
         }
     }
     for combo in &config.combos {
-        if combo.targets.iter().any(|target| {
+        if combo_has_routable_targets(combo, |target| {
             config.providers.iter().any(|provider| {
                 provider.id == target.provider_id
                     && provider.enabled
@@ -2657,12 +2666,7 @@ fn active_model_ids_for_access(
                 })
         };
         if let Some(combo) = config.combos.iter().find(|combo| combo.name == *model) {
-            let targets = if combo.strategy == crate::config::ComboStrategy::Strict {
-                combo.targets.iter().take(1).collect::<Vec<_>>()
-            } else {
-                combo.targets.iter().collect::<Vec<_>>()
-            };
-            targets.iter().any(|target| {
+            combo_has_routable_targets(combo, |target| {
                 config.providers.iter().any(|provider| {
                     provider.id == target.provider_id && supports(provider, &target.model_alias)
                 })
@@ -5251,7 +5255,7 @@ async fn execute_fusion(
         return response;
     };
 
-    let judge_target = combo.targets.last();
+    let judge_target = combo.targets.iter().rev().find(|target| target.enabled);
     let judge_candidate = if let Some(target) = judge_target {
         let judge_routes = state
             .candidates_for_request_with_output(&target.model_alias, &[], requested_output_tokens)
@@ -5735,10 +5739,10 @@ async fn execute_chat_inner(
         .find(|combo| combo.name == requested_model && combo.strategy == ComboStrategy::Fusion)
         .cloned();
     if let Some(combo) = &fusion_combo {
-        if combo.targets.len() < 3 {
+        if combo.targets.iter().filter(|target| target.enabled).count() < 3 {
             return error(
                 StatusCode::BAD_REQUEST,
-                "Fusion requires at least two panel targets followed by a judge target",
+                "Fusion requires at least two enabled panel targets followed by an enabled judge target",
                 "invalid_request_error",
             );
         }
@@ -11726,10 +11730,12 @@ mod tests {
             ComboTarget {
                 provider_id: "p-openai".to_owned(),
                 model_alias: "primary".to_owned(),
+                enabled: true,
             },
             ComboTarget {
                 provider_id: "p-anthropic".to_owned(),
                 model_alias: "backup".to_owned(),
+                enabled: true,
             },
         ]
     }
@@ -11797,14 +11803,17 @@ mod tests {
                     ComboTarget {
                         provider_id: "p-fusion-panel-a".to_owned(),
                         model_alias: "fusion-panel-a".to_owned(),
+                        enabled: true,
                     },
                     ComboTarget {
                         provider_id: "p-fusion-panel-b".to_owned(),
                         model_alias: "fusion-panel-b".to_owned(),
+                        enabled: true,
                     },
                     ComboTarget {
                         provider_id: "p-fusion-judge".to_owned(),
                         model_alias: "fusion-judge".to_owned(),
+                        enabled: true,
                     },
                 ],
             }],
@@ -11857,10 +11866,12 @@ mod tests {
                     ComboTarget {
                         provider_id: "p-request-scoped".to_owned(),
                         model_alias: "reject-member".to_owned(),
+                        enabled: true,
                     },
                     ComboTarget {
                         provider_id: "p-request-scoped".to_owned(),
                         model_alias: "next-member".to_owned(),
+                        enabled: true,
                     },
                 ],
             }],
@@ -14261,10 +14272,12 @@ mod tests {
                         ComboTarget {
                             provider_id: "nvidia".to_owned(),
                             model_alias: "degraded".to_owned(),
+                            enabled: true,
                         },
                         ComboTarget {
                             provider_id: "backup".to_owned(),
                             model_alias: "fallback".to_owned(),
+                            enabled: true,
                         },
                     ],
                 }],
@@ -15900,6 +15913,56 @@ mod tests {
             targets: two_targets,
         };
         assert!(validate_combo_input(sequential, &config, None).is_ok());
+
+        let mut paused_fusion = fusion_test_config(base_url);
+        paused_fusion.combos[0].targets[2].enabled = false;
+        let input = ComboInput {
+            name: "paused-fusion".to_owned(),
+            strategy: ComboStrategy::Fusion,
+            sticky_limit: None,
+            targets: paused_fusion.combos[0].targets.clone(),
+        };
+        assert!(
+            validate_combo_input(input, &paused_fusion, None)
+                .unwrap_err()
+                .contains("two enabled panel targets and one enabled judge")
+        );
+    }
+
+    #[test]
+    fn fusion_model_registry_requires_two_routable_panels_and_a_routable_judge() {
+        let base_url = "http://127.0.0.1:1/v1";
+        let mut config = fusion_test_config(base_url);
+        assert!(active_model_ids(&config).contains("fusion-model"));
+
+        config.providers[0].enabled = false;
+        assert!(!active_model_ids(&config).contains("fusion-model"));
+        config.providers[0].enabled = true;
+        config.providers[2].enabled = false;
+        assert!(!active_model_ids(&config).contains("fusion-model"));
+
+        let mut judge_only_access_config = fusion_test_config(base_url);
+        for provider in &mut judge_only_access_config.providers {
+            let account = CredentialAccount {
+                id: "allowed".to_owned(),
+                ..CredentialAccount::default()
+            };
+            provider.accounts = vec![account];
+        }
+        let judge_only = ApiRequestAccess::Managed {
+            key_id: "judge-only".to_owned(),
+            allowed_models: Vec::new(),
+            requests_per_minute: None,
+            allowed_accounts: Some(vec![ClientApiAccountRef {
+                provider_id: "p-fusion-judge".to_owned(),
+                account_id: "allowed".to_owned(),
+            }]),
+            allowed_endpoints: None,
+        };
+        assert!(
+            !active_model_ids_for_access(&judge_only_access_config, &judge_only)
+                .contains("fusion-model")
+        );
     }
 
     #[test]
@@ -16035,6 +16098,30 @@ mod tests {
         panel_calls.sort();
         assert_eq!(panel_calls, ["panel-a", "panel-b"]);
         assert_eq!(calls.last().map(String::as_str), Some("judge"));
+
+        mock.calls.lock().unwrap().clear();
+        mock.judge_saw_panel_answers
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut paused_tail = fusion_test_config(&base_url);
+        paused_tail.combos[0].targets.push(ComboTarget {
+            provider_id: "missing-paused-provider".to_owned(),
+            model_alias: "paused-judge".to_owned(),
+            enabled: false,
+        });
+        let paused_tail_state = AppState::test_with_config(paused_tail, std::path::PathBuf::new());
+        let paused_tail_response = app(paused_tail_state).oneshot(request()).await.unwrap();
+        assert_eq!(paused_tail_response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(paused_tail_response).await["choices"][0]["message"]["content"],
+            "judge synthesized"
+        );
+        assert!(
+            mock.judge_saw_panel_answers
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let paused_tail_calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(paused_tail_calls.len(), 3);
+        assert_eq!(paused_tail_calls.last().map(String::as_str), Some("judge"));
 
         mock.calls.lock().unwrap().clear();
         let mut under_budget = fusion_test_config(&base_url);
@@ -16242,14 +16329,17 @@ mod tests {
                         ComboTarget {
                             provider_id: "nvidia".to_owned(),
                             model_alias: "fusion-panel-a".to_owned(),
+                            enabled: true,
                         },
                         ComboTarget {
                             provider_id: "p-fusion-panel-b".to_owned(),
                             model_alias: "fusion-panel-b".to_owned(),
+                            enabled: true,
                         },
                         ComboTarget {
                             provider_id: "nvidia".to_owned(),
                             model_alias: "fusion-judge".to_owned(),
+                            enabled: true,
                         },
                     ],
                 }],
@@ -16390,10 +16480,12 @@ mod tests {
                         ComboTarget {
                             provider_id: "p-primary".to_owned(),
                             model_alias: "primary".to_owned(),
+                            enabled: true,
                         },
                         ComboTarget {
                             provider_id: "p-backup".to_owned(),
                             model_alias: "backup".to_owned(),
+                            enabled: true,
                         },
                     ],
                 }],
@@ -16630,10 +16722,12 @@ mod tests {
                         ComboTarget {
                             provider_id: "p-stream-primary".to_owned(),
                             model_alias: "primary".to_owned(),
+                            enabled: true,
                         },
                         ComboTarget {
                             provider_id: "p-stream-backup".to_owned(),
                             model_alias: "backup".to_owned(),
+                            enabled: true,
                         },
                     ],
                 }],
@@ -16808,10 +16902,12 @@ mod tests {
                     ComboTarget {
                         provider_id: "p-json-primary".to_owned(),
                         model_alias: "primary".to_owned(),
+                        enabled: true,
                     },
                     ComboTarget {
                         provider_id: "p-json-backup".to_owned(),
                         model_alias: "backup".to_owned(),
+                        enabled: true,
                     },
                 ],
             }],
@@ -19693,6 +19789,7 @@ mod tests {
             targets: vec![ComboTarget {
                 provider_id: "p-openai".to_owned(),
                 model_alias: "primary".to_owned(),
+                enabled: true,
             }],
         });
         let state = AppState::test_with_config(config, config_path.clone());
@@ -19953,7 +20050,7 @@ mod tests {
             .oneshot(json_request(
                 "POST",
                 "/api/combos",
-                &json!({"name":"created-combo","targets":combo_targets()}),
+                &json!({"name":"created-combo","targets":[{"provider_id":"p-openai","model_alias":"primary"},{"provider_id":"p-anthropic","model_alias":"backup"}]}),
             ))
             .await
             .unwrap();
@@ -19980,6 +20077,12 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
         assert_eq!(persisted.combos[0].name, "created-combo");
         assert_eq!(persisted.combos[0].strategy, ComboStrategy::Sequential);
+        assert!(
+            persisted.combos[0]
+                .targets
+                .iter()
+                .all(|target| target.enabled)
+        );
         let dashboard_combos = app(state.clone())
             .oneshot(
                 axum::http::Request::builder()
@@ -20003,6 +20106,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response_json(overview).await["model_count"], 3);
+
+        let mut paused_targets = combo_targets();
+        paused_targets
+            .iter_mut()
+            .for_each(|target| target.enabled = false);
+        let paused = app(state.clone())
+            .oneshot(json_request(
+                "PUT",
+                &format!("/api/combos/{id}"),
+                &json!({"name":"created-combo","strategy":"sequential","targets":paused_targets}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(paused.status(), StatusCode::OK);
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert!(
+            persisted.combos[0]
+                .targets
+                .iter()
+                .all(|target| !target.enabled)
+        );
+        let overview = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response_json(overview).await["model_count"], 2);
 
         let provider_delete = app(state.clone())
             .oneshot(
@@ -20055,11 +20190,13 @@ mod tests {
             response_json(dashboard_combos).await[0]["strategy"],
             "smart"
         );
+        let mut strict_targets = combo_targets();
+        strict_targets[0].enabled = false;
         let strict_update = app(state.clone())
             .oneshot(json_request(
                 "PUT",
                 &format!("/api/combos/{id}"),
-                &json!({"name":"renamed-combo","strategy":"strict","targets":combo_targets()}),
+                &json!({"name":"renamed-combo","strategy":"strict","targets":strict_targets}),
             ))
             .await
             .unwrap();
@@ -20067,6 +20204,8 @@ mod tests {
         let persisted: AppConfig =
             serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
         assert_eq!(persisted.combos[0].strategy, ComboStrategy::Strict);
+        assert!(!persisted.combos[0].targets[0].enabled);
+        assert!(persisted.combos[0].targets[1].enabled);
         let dashboard_combos = app(state.clone())
             .oneshot(
                 axum::http::Request::builder()
@@ -20098,7 +20237,7 @@ mod tests {
                 .any(|model| model["id"] == "created-combo")
         );
         assert!(
-            models["data"]
+            !models["data"]
                 .as_array()
                 .unwrap()
                 .iter()

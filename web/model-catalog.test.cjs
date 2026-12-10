@@ -63,6 +63,39 @@ test('missing combo providers remain visible but are never reported ready', () =
   assert.match(rows[0].targetSummary, /Missing provider · old-model/);
 });
 
+test('paused targets remain visible but do not route; Strict never promotes a later target', () => {
+  const rows = buildCatalog(providers, [
+    { name: 'all-paused', targets: [{ provider_id: 'p-a', model_alias: 'fast', enabled: false }] },
+    { name: 'strict-paused', strategy: 'strict', targets: [
+      { provider_id: 'p-a', model_alias: 'fast', enabled: false },
+      { provider_id: 'p-a', model_alias: 'fast', enabled: true },
+    ] },
+  ]);
+  const paused = rows.find((row) => row.name === 'all-paused');
+  const strict = rows.find((row) => row.name === 'strict-paused');
+  assert.equal(paused.statusText, 'No active target');
+  assert.match(paused.targetSummary, /Alpha · fast \(paused\)/);
+  assert.equal(strict.statusText, 'No active target');
+  assert.match(strict.route, /0\/2 enabled/);
+});
+
+test('Fusion catalog is not ready without two enabled panels and an enabled judge', () => {
+  const rows = buildCatalog([{
+    id: 'p-a', name: 'Alpha', enabled: true,
+    models: [{ alias: 'panel', upstream: 'panel' }, { alias: 'judge', upstream: 'judge' }],
+  }], [{
+    name: 'fusion-paused', strategy: 'fusion', targets: [
+      { provider_id: 'p-a', model_alias: 'panel', enabled: true },
+      { provider_id: 'p-a', model_alias: 'panel', enabled: false },
+      { provider_id: 'p-a', model_alias: 'judge', enabled: true },
+    ],
+  }]);
+  const fusion = rows.find((row) => row.name === 'fusion-paused');
+  assert.equal(fusion.statusText, 'No active target');
+  assert.match(fusion.route, /0\/3 enabled/);
+  assert.match(fusion.targetSummary, /Alpha · panel \(paused\)/);
+});
+
 test('empty catalog and empty result have distinct, escaped messages', () => {
   assert.equal(buildCatalog(null, null).length, 0);
   assert.match(renderRows([], 'No match <yet>'), /No match &lt;yet&gt;/);

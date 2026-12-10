@@ -559,8 +559,12 @@ label { line-height: 1.45; }
 .target-editor-head strong { font-size: 12px; }
 .target-editor-head small { color: var(--muted); font-size: 11px; }
 .combo-target-editor { display: grid; max-height: 37vh; gap: 7px; overflow: auto; margin: 0; padding: 0; list-style: none; }
-.combo-target-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: 9px; }
+.combo-target-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; align-items: center; gap: 9px; }
 .combo-target-row select { width: 100%; }
+.combo-target-toggle { display: flex; min-height: 34px; align-items: center; gap: 6px; white-space: nowrap; color: var(--muted); font-size: 11px; cursor: pointer; }
+.combo-target-toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); }
+.paused-target-row { opacity: .64; }
+.combo-sequence .paused-target { color: var(--muted); opacity: .7; }
 .target-row-actions { display: flex; gap: 4px; }
 .target-row-actions .mini-button { min-width: 32px; padding: 5px; }
 .combo-dialog .helper-note { margin: 12px 0 0; }
@@ -978,8 +982,9 @@ tbody tr:hover:not(.trace-detail-row) { background: #111b23; }
   .combo-actions { gap: 4px; }
   .combo-actions .mini-button { min-height: 34px; padding: 6px 7px; }
   .combo-sequence { grid-template-columns: 1fr; gap: 4px; }
-  .combo-target-row { grid-template-columns: 25px minmax(0, 1fr); gap: 7px; }
-  .target-row-actions { grid-column: 2; justify-content: flex-end; }
+  .combo-target-row { grid-template-columns: 25px minmax(0, 1fr) auto; gap: 7px; }
+  .combo-target-toggle { grid-column: 2 / 4; }
+  .target-row-actions { grid-column: 2 / 4; justify-content: flex-end; }
   .target-row-actions .mini-button { min-width: 36px; }
   .target-editor-head { align-items: flex-start; }
   .table-wrap { margin-inline: -1px; }

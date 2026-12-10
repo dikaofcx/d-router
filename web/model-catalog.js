@@ -39,17 +39,28 @@
       const targets = (Array.isArray(combo.targets) ? combo.targets : []).map((target) => {
         const provider = providersById.get(String(target?.provider_id));
         const alias = String(target?.model_alias || 'model');
+        const targetEnabled = target?.enabled !== false;
+        const providerEnabled = Boolean(provider?.enabled);
+        const coolingDown = Number(provider?.cooldown_remaining_seconds) > 0;
         return {
-          label: `${provider?.name || 'Missing provider'} · ${alias}`,
+          label: `${provider?.name || 'Missing provider'} · ${alias}${targetEnabled ? '' : ' (paused)'}`,
           searchable: `${provider?.name || ''} ${alias} ${provider?.tier || ''}`,
-          ready: Boolean(provider?.enabled) && !(Number(provider?.cooldown_remaining_seconds) > 0),
-          enabled: Boolean(provider?.enabled),
+          ready: targetEnabled && providerEnabled && !coolingDown,
+          enabled: targetEnabled && providerEnabled,
+          cooling: targetEnabled && providerEnabled && coolingDown,
         };
       });
-      const ready = targets.some((target) => target.ready);
-      const cooling = targets.some((target) => target.enabled);
+      const strategyTargets = combo.strategy === 'strict' ? targets.slice(0, 1) : targets;
+      const routableTargets = strategyTargets.filter((target) => target.enabled);
+      const activeTargets = combo.strategy === 'fusion' && routableTargets.length < 3
+        ? [] : routableTargets;
+      const ready = activeTargets.some((target) => target.ready);
+      const cooling = activeTargets.some((target) => target.cooling);
       const fullTargets = targets.map((target) => target.label).join(' → ') || 'No targets configured';
-      const strategy = combo.strategy === 'round_robin' ? 'round-robin start' : 'sequential fallback';
+      const strategy = combo.strategy === 'round_robin' ? 'round-robin start'
+        : combo.strategy === 'strict' ? 'strict · first target only'
+          : combo.strategy === 'fusion' ? 'fusion · active panels + judge'
+            : 'sequential fallback';
       rows.push({
         name,
         kind: 'combo',
@@ -58,7 +69,7 @@
         tier: '',
         priority: 0,
         upstream: '',
-        route: `${targets.length} target${targets.length === 1 ? '' : 's'} · ${strategy}`,
+        route: `${activeTargets.length}/${targets.length} enabled target${targets.length === 1 ? '' : 's'} · ${strategy}`,
         targetSummary: fullTargets,
         targetsSearch: targets.map((target) => target.searchable).join(' '),
         status: ready ? 'ready' : cooling ? 'cooling' : 'disabled',

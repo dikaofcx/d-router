@@ -177,7 +177,7 @@ pub fn diagnose_config(config: &AppConfig) -> Vec<ConfigDiagnostic> {
 
         let mut target_keys = HashSet::new();
         let mut active_targets = 0;
-        for target in &combo.targets {
+        for (target_index, target) in combo.targets.iter().enumerate() {
             if !target_keys.insert((target.provider_id.as_str(), target.model_alias.as_str())) {
                 report(
                     &mut diagnostics,
@@ -239,9 +239,7 @@ pub fn diagnose_config(config: &AppConfig) -> Vec<ConfigDiagnostic> {
                     ),
                 );
             }
-            if provider.enabled {
-                active_targets += 1;
-            } else {
+            if !provider.enabled {
                 report(
                     &mut diagnostics,
                     "combo.target.provider_disabled",
@@ -251,6 +249,23 @@ pub fn diagnose_config(config: &AppConfig) -> Vec<ConfigDiagnostic> {
                     ),
                 );
             }
+            if target.enabled
+                && provider.enabled
+                && matching_models == 1
+                && (combo.strategy != crate::config::ComboStrategy::Strict || target_index == 0)
+            {
+                active_targets += 1;
+            }
+        }
+        if combo.strategy == crate::config::ComboStrategy::Fusion && active_targets < 3 {
+            report(
+                &mut diagnostics,
+                "combo.fusion.targets.active",
+                format!(
+                    "Fusion combo '{}' has fewer than two active panels and one active judge",
+                    combo.name
+                ),
+            );
         }
         if !combo.targets.is_empty() && active_targets == 0 {
             report(
@@ -500,6 +515,7 @@ mod tests {
         ComboTarget {
             provider_id: provider_id.to_owned(),
             model_alias: model_alias.to_owned(),
+            enabled: true,
         }
     }
 
@@ -565,6 +581,7 @@ mod tests {
                 "combo.target.provider_ambiguous",
                 "combo.target.model_ambiguous",
                 "combo.target.provider_missing",
+                "combo.no_active_targets",
                 "combo.id.duplicate",
                 "combo.name.duplicate",
                 "model.combo.name_conflict",
@@ -573,6 +590,7 @@ mod tests {
                 "combo.target.duplicate",
                 "combo.target.provider_ambiguous",
                 "combo.target.model_ambiguous",
+                "combo.no_active_targets",
             ]
         );
         assert!(diagnostics.iter().all(|diagnostic| {
@@ -633,6 +651,61 @@ mod tests {
                 "combo.no_active_targets",
             ]
         );
+    }
+
+    #[test]
+    fn paused_targets_are_not_counted_as_routable_or_promoted_in_strict_and_fusion() {
+        let mut sequential = combo(
+            "paused-sequential",
+            "paused-sequential",
+            vec![target("provider-a", "model"), target("provider-b", "model")],
+        );
+        sequential
+            .targets
+            .iter_mut()
+            .for_each(|target| target.enabled = false);
+
+        let mut strict = combo(
+            "strict-no-promotion",
+            "strict-no-promotion",
+            vec![target("provider-a", "model"), target("provider-b", "model")],
+        );
+        strict.strategy = ComboStrategy::Strict;
+        strict.targets[0].enabled = false;
+
+        let mut fusion = combo(
+            "fusion-paused-judge",
+            "fusion-paused-judge",
+            vec![
+                target("provider-a", "model"),
+                target("provider-b", "model"),
+                target("provider-c", "model"),
+            ],
+        );
+        fusion.strategy = ComboStrategy::Fusion;
+        fusion.targets[2].enabled = false;
+
+        let config = AppConfig {
+            providers: vec![
+                provider("provider-a", true, vec![model("model", "a")]),
+                provider("provider-b", true, vec![model("model", "b")]),
+                provider("provider-c", true, vec![model("model", "c")]),
+            ],
+            combos: vec![sequential, strict, fusion],
+            ..AppConfig::default()
+        };
+        let codes = diagnose_config(&config)
+            .into_iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|code| **code == "combo.no_active_targets")
+                .count(),
+            2
+        );
+        assert!(codes.contains(&"combo.fusion.targets.active"));
     }
 
     #[test]
