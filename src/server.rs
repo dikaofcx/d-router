@@ -1305,6 +1305,31 @@ fn model_capabilities_are_unique(mapping: &ModelMapping) -> bool {
     })
 }
 
+fn model_output_capacity_is_valid(mapping: &ModelMapping) -> bool {
+    mapping.max_output_tokens.is_none_or(|tokens| tokens > 0)
+}
+
+fn requested_output_tokens(body: &Value) -> Option<u64> {
+    let mut requested = None;
+    for field in [
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "max_tokens_to_sample",
+    ] {
+        let Some(value) = body.get(field) else {
+            continue;
+        };
+        let tokens = value.as_u64().filter(|tokens| *tokens > 0)?;
+        match requested {
+            Some(existing) if existing != tokens => return None,
+            Some(_) => {}
+            None => requested = Some(tokens),
+        }
+    }
+    requested
+}
+
 async fn create_provider(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1326,6 +1351,7 @@ async fn create_provider(
         m.alias.trim().is_empty()
             || m.upstream.trim().is_empty()
             || !model_capabilities_are_unique(m)
+            || !model_output_capacity_is_valid(m)
     }) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1431,6 +1457,7 @@ async fn update_provider(
             || model.alias.chars().any(char::is_control)
             || model.upstream.chars().any(char::is_control)
             || !model_capabilities_are_unique(model)
+            || !model_output_capacity_is_valid(model)
     }) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1508,6 +1535,7 @@ async fn update_provider(
             alias: model.alias.trim().to_owned(),
             upstream: model.upstream.trim().to_owned(),
             capabilities: model.capabilities,
+            max_output_tokens: model.max_output_tokens,
         })
         .collect();
     match state.replace_provider(provider).await {
@@ -3295,6 +3323,7 @@ struct FusionContext {
     access: ApiRequestAccess,
     request_id: String,
     requested_model: String,
+    requested_output_tokens: Option<u64>,
 }
 
 async fn execute_fusion(
@@ -3309,6 +3338,7 @@ async fn execute_fusion(
         access,
         request_id,
         requested_model,
+        requested_output_tokens,
     } = context;
     let panel_limit = max_attempts.saturating_sub(1);
     let mut panel: Vec<(Provider, ModelMapping, Vec<CredentialAccount>)> =
@@ -3360,6 +3390,7 @@ async fn execute_fusion(
             access: access.clone(),
             request_id: request_id.clone(),
             requested_model: requested_model.clone(),
+            requested_output_tokens,
         };
         let body = body.clone();
         tasks.spawn(async move {
@@ -3417,7 +3448,9 @@ async fn execute_fusion(
 
     let judge_target = combo.targets.last();
     let judge_candidate = if let Some(target) = judge_target {
-        let judge_routes = state.candidates_for_model(&target.model_alias).await;
+        let judge_routes = state
+            .candidates_for_request_with_output(&target.model_alias, &[], requested_output_tokens)
+            .await;
         if let Some((provider, mapping)) =
             judge_routes
                 .candidates
@@ -3484,6 +3517,7 @@ async fn execute_fusion(
             access: access.clone(),
             request_id: request_id.clone(),
             requested_model: requested_model.clone(),
+            requested_output_tokens,
         },
         judge_body,
         (provider, mapping, accounts),
@@ -3872,17 +3906,23 @@ async fn execute_chat_inner(
         }
     }
     let required_capabilities = chat_request_capabilities(&body);
-    let route = if required_capabilities.is_empty() {
+    let output_budget = requested_output_tokens(&body);
+    let route = if required_capabilities.is_empty() && output_budget.is_none() {
         state.candidates_for_model(&requested_model).await
     } else {
         state
-            .candidates_for_request(&requested_model, &required_capabilities)
+            .candidates_for_request_with_output(
+                &requested_model,
+                &required_capabilities,
+                output_budget,
+            )
             .await
     };
     let is_combo = route.is_combo;
     let route_configured = route.configured;
     let route_had_candidates = !route.candidates.is_empty();
     let capability_excluded = route.capability_excluded;
+    let capacity_excluded = route.capacity_excluded;
     let quota_retry_after_seconds = route.quota_retry_after_seconds;
     let budget_limited = route.budget_limited;
     let budget_unknown = route.budget_unknown;
@@ -3946,6 +3986,13 @@ async fn execute_chat_inner(
                 "provider_unavailable",
             );
         }
+        if capacity_excluded > 0 {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Requested output token limit exceeds every eligible model's declared output capacity",
+                "model_capacity_exceeded",
+            );
+        }
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "No enabled credential accounts are available for this model",
@@ -3966,6 +4013,7 @@ async fn execute_chat_inner(
                 access,
                 request_id,
                 requested_model,
+                requested_output_tokens: output_budget,
             },
             body,
             combo,
@@ -5672,6 +5720,7 @@ async fn import_provider_models(
             || model.upstream.len() > 512
             || model.upstream.chars().any(char::is_control)
             || !model_capabilities_are_unique(&model)
+            || !model_output_capacity_is_valid(&model)
             || !aliases.insert(alias.to_owned())
         {
             return error(
@@ -5684,6 +5733,7 @@ async fn import_provider_models(
             alias: alias.to_owned(),
             upstream: model.upstream,
             capabilities: model.capabilities,
+            max_output_tokens: model.max_output_tokens,
         });
     }
 
@@ -5718,6 +5768,9 @@ async fn import_provider_models(
             existing.upstream = model.upstream.clone();
             if model.capabilities.is_some() {
                 existing.capabilities = model.capabilities.clone();
+            }
+            if model.max_output_tokens.is_some() {
+                existing.max_output_tokens = model.max_output_tokens;
             }
         } else {
             provider.models.push(model.clone());
@@ -6109,6 +6162,78 @@ mod tests {
             }))
             .is_empty()
         );
+    }
+
+    #[test]
+    fn requested_output_budget_is_only_used_when_unambiguous_and_bounded() {
+        assert_eq!(
+            requested_output_tokens(&json!({"max_tokens":4096})),
+            Some(4096)
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({"max_output_tokens":128})),
+            Some(128)
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({"max_tokens":u64::MAX})),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            requested_output_tokens(&json!({"max_tokens":128,"max_completion_tokens":256})),
+            None
+        );
+        assert_eq!(requested_output_tokens(&json!({"max_tokens":0})), None);
+        assert_eq!(requested_output_tokens(&json!({"temperature":0.2})), None);
+    }
+
+    #[test]
+    fn model_output_capacity_must_be_positive_when_declared() {
+        let mut mapping = ModelMapping {
+            alias: "m".to_owned(),
+            upstream: "upstream-m".to_owned(),
+            capabilities: None,
+            max_output_tokens: None,
+        };
+        assert!(model_output_capacity_is_valid(&mapping));
+        mapping.max_output_tokens = Some(1);
+        assert!(model_output_capacity_is_valid(&mapping));
+        mapping.max_output_tokens = Some(0);
+        assert!(!model_output_capacity_is_valid(&mapping));
+    }
+
+    #[tokio::test]
+    async fn chat_with_output_budget_above_all_declared_limits_is_rejected_before_dispatch() {
+        let mut provider = combo_provider(
+            "capacity-provider",
+            "Capacity provider",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::OpenAi,
+            "capacity-model",
+            "upstream-model",
+        );
+        provider.models[0].max_output_tokens = Some(32);
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let response = execute_chat_inner(
+            state,
+            json!({
+                "model":"capacity-model",
+                "messages":[{"role":"user","content":"hello"}],
+                "max_tokens":33
+            }),
+            false,
+            None,
+            ApiRequestAccess::Unrestricted,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     async fn capture_webhook(
@@ -7009,6 +7134,7 @@ mod tests {
                 alias: alias.to_owned(),
                 upstream: upstream.to_owned(),
                 capabilities: None,
+                max_output_tokens: None,
             }],
             api_key: None,
             oauth: None,
@@ -7123,6 +7249,7 @@ mod tests {
             alias: "next-member".to_owned(),
             upstream: "next-upstream".to_owned(),
             capabilities: Some(vec![ModelCapability::Embeddings]),
+            max_output_tokens: None,
         });
         provider.accounts = vec![
             CredentialAccount {
@@ -8265,6 +8392,7 @@ mod tests {
             alias: "healthy".to_owned(),
             upstream: "healthy-upstream".to_owned(),
             capabilities: None,
+            max_output_tokens: None,
         });
         provider.accounts = vec![
             crate::config::CredentialAccount {
@@ -9100,6 +9228,7 @@ mod tests {
             alias: "account-embedding-model".to_owned(),
             upstream: "upstream-embedding-model".to_owned(),
             capabilities: Some(vec![ModelCapability::Embeddings]),
+            max_output_tokens: None,
         });
         let state = AppState::test_with_config(config, std::path::PathBuf::new());
 
@@ -9682,6 +9811,7 @@ mod tests {
             alias: "fusion-judge".to_owned(),
             upstream: "judge".to_owned(),
             capabilities: None,
+            max_output_tokens: None,
         });
         nvidia.accounts = vec![
             crate::config::CredentialAccount {
@@ -11168,6 +11298,7 @@ mod tests {
             alias: "vendor/model".to_owned(),
             upstream: "vendor/model".to_owned(),
             capabilities: None,
+            max_output_tokens: None,
         });
         config.require_api_key = true;
         config.client_api_keys.push(ClientApiKey {
@@ -13437,6 +13568,7 @@ mod tests {
                 alias: "test-model".to_owned(),
                 upstream: "model-1".to_owned(),
                 capabilities: None,
+                max_output_tokens: None,
             }],
             api_key: None,
             oauth: Some(OAuthConfig {

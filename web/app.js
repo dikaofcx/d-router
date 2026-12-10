@@ -1504,19 +1504,38 @@
       const mapping = { alias, upstream };
       if (separator >= 0) {
         const declaration = line.slice(separator + 1).trim();
-        const capabilities = declaration === '-' ? [] : declaration.split(',').map((name) => name.trim()).filter(Boolean);
+        const declarations = declaration.split(',').map((name) => name.trim()).filter(Boolean);
+        const outputLimits = declarations.filter((name) => name.startsWith('max_output_tokens='));
+        if (outputLimits.length > 1) throw new Error('Declare max_output_tokens at most once per model.');
+        const outputLimit = outputLimits[0]?.slice('max_output_tokens='.length);
+        if (outputLimit !== undefined) {
+          if (!/^\d+$/.test(outputLimit) || !Number.isSafeInteger(Number(outputLimit)) || Number(outputLimit) < 1) {
+            throw new Error('max_output_tokens must be a positive safe integer.');
+          }
+          mapping.max_output_tokens = Number(outputLimit);
+        }
+        const capabilityNames = declarations.filter((name) => !name.startsWith('max_output_tokens='));
+        const capabilities = capabilityNames.length === 1 && capabilityNames[0] === '-'
+          ? []
+          : capabilityNames;
+        if (capabilities.includes('-') && !(capabilities.length === 1 && outputLimit !== undefined)) {
+          throw new Error('Use "-" alone for no declared capabilities, or combine it only with max_output_tokens.');
+        }
         if (capabilities.some((name) => !modelCapabilityNames.has(name)) || new Set(capabilities).size !== capabilities.length) {
           throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings, images.');
         }
-        mapping.capabilities = capabilities;
+        if (capabilityNames.length) mapping.capabilities = capabilities;
       }
       return mapping;
     });
   }
   function formatModelMapping(model) {
-    const declaration = Array.isArray(model.capabilities)
-      ? ` | ${model.capabilities.length ? model.capabilities.join(', ') : '-'}`
-      : '';
+    const declarations = [];
+    if (Array.isArray(model.capabilities)) declarations.push(model.capabilities.length ? model.capabilities.join(', ') : '-');
+    if (Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0) {
+      declarations.push(`max_output_tokens=${model.max_output_tokens}`);
+    }
+    const declaration = declarations.length ? ` | ${declarations.join(', ')}` : '';
     return `${model.alias}=${model.upstream}${declaration}`;
   }
 

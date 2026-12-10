@@ -71,6 +71,16 @@ pub fn diagnose_config(config: &AppConfig) -> Vec<ConfigDiagnostic> {
                     ),
                 );
             }
+            if model.max_output_tokens == Some(0) {
+                report(
+                    &mut diagnostics,
+                    "model.capacity.invalid",
+                    format!(
+                        "Provider '{id}' model '{}' has a zero output-token capacity",
+                        model.alias
+                    ),
+                );
+            }
             if model.capabilities.as_ref().is_some_and(|capabilities| {
                 let mut seen = HashSet::<ModelCapability>::new();
                 capabilities
@@ -257,6 +267,7 @@ mod tests {
             alias: alias.to_owned(),
             upstream: upstream.to_owned(),
             capabilities: None,
+            max_output_tokens: None,
         }
     }
 

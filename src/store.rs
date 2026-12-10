@@ -90,6 +90,7 @@ pub struct RouteCandidates {
     pub candidates: Vec<(Provider, ModelMapping)>,
     pub configured: bool,
     pub capability_excluded: usize,
+    pub capacity_excluded: usize,
     pub is_combo: bool,
     pub retry_after_seconds: Option<u64>,
     pub quota_retry_after_seconds: Option<u64>,
@@ -926,12 +927,22 @@ impl AppState {
     }
 
     pub async fn candidates_for_model(&self, model: &str) -> RouteCandidates {
-        self.candidates_for_request(model, &[]).await
+        self.candidates_for_request_with_output(model, &[], None)
+            .await
     }
     pub async fn candidates_for_request(
         &self,
         model: &str,
         required_capabilities: &[ModelCapability],
+    ) -> RouteCandidates {
+        self.candidates_for_request_with_output(model, required_capabilities, None)
+            .await
+    }
+    pub async fn candidates_for_request_with_output(
+        &self,
+        model: &str,
+        required_capabilities: &[ModelCapability],
+        requested_output_tokens: Option<u64>,
     ) -> RouteCandidates {
         let cfg = self.config_snapshot().await;
         let combo = cfg.combos.iter().find(|combo| combo.name == model).cloned();
@@ -988,6 +999,16 @@ impl AppState {
             all.sort_by_key(|(_, mapping)| {
                 model_capability_rank(mapping, required_capabilities).unwrap_or(0)
             });
+        }
+        let mut capacity_excluded = 0;
+        if let Some(requested_output_tokens) = requested_output_tokens {
+            let before_capacity_filter = all.len();
+            all.retain(|(_, mapping)| {
+                mapping
+                    .max_output_tokens
+                    .is_none_or(|capacity| requested_output_tokens <= u64::from(capacity))
+            });
+            capacity_excluded = before_capacity_filter - all.len();
         }
         let mut budget_limited = 0;
         let mut budget_unknown = 0;
@@ -1213,6 +1234,7 @@ impl AppState {
             candidates,
             configured,
             capability_excluded,
+            capacity_excluded,
             is_combo,
             quota_retry_after_seconds,
             budget_limited,
@@ -2805,6 +2827,7 @@ mod tests {
                 alias: "shared-model".to_owned(),
                 upstream: "upstream-model".to_owned(),
                 capabilities: None,
+                max_output_tokens: None,
             }],
             api_key: None,
             oauth: None,
@@ -3566,6 +3589,94 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["provider-a", "provider-unknown", "provider-b"]
         );
+    }
+
+    #[tokio::test]
+    async fn output_capacity_skips_only_known_too_small_mappings_and_handles_large_budgets() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].models[0].max_output_tokens = Some(64);
+        }
+
+        let fits = state
+            .candidates_for_request_with_output("shared-model", &[], Some(64))
+            .await;
+        assert_eq!(fits.capacity_excluded, 0);
+        assert_eq!(
+            fits.candidates
+                .iter()
+                .map(|(provider, _)| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["provider-a", "provider-b"]
+        );
+
+        let unknown_fallback = state
+            .candidates_for_request_with_output("shared-model", &[], Some(65))
+            .await;
+        assert_eq!(unknown_fallback.capacity_excluded, 1);
+        assert_eq!(unknown_fallback.candidates.len(), 1);
+        assert_eq!(unknown_fallback.candidates[0].0.id, "provider-b");
+
+        let huge_budget = state
+            .candidates_for_request_with_output("shared-model", &[], Some(u64::MAX))
+            .await;
+        assert_eq!(huge_budget.capacity_excluded, 1);
+        assert_eq!(huge_budget.candidates.len(), 1);
+        assert_eq!(huge_budget.candidates[0].0.id, "provider-b");
+
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[1].models[0].max_output_tokens = Some(32);
+        }
+        let all_too_small = state
+            .candidates_for_request_with_output("shared-model", &[], Some(u64::MAX))
+            .await;
+        assert!(all_too_small.candidates.is_empty());
+        assert_eq!(all_too_small.capacity_excluded, 2);
+    }
+
+    #[tokio::test]
+    async fn capacity_filter_preserves_explicit_combo_order() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].models[0].max_output_tokens = Some(128);
+            config.providers[1].models[0].max_output_tokens = Some(64);
+            config.combos.push(ModelCombo {
+                id: "capacity-combo-id".to_owned(),
+                name: "capacity-combo".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: vec![
+                    ComboTarget {
+                        provider_id: "provider-b".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                    },
+                    ComboTarget {
+                        provider_id: "provider-a".to_owned(),
+                        model_alias: "shared-model".to_owned(),
+                    },
+                ],
+            });
+        }
+
+        let fits = state
+            .candidates_for_request_with_output("capacity-combo", &[], Some(64))
+            .await;
+        assert_eq!(
+            fits.candidates
+                .iter()
+                .map(|(provider, _)| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["provider-b", "provider-a"]
+        );
+
+        let skips_first = state
+            .candidates_for_request_with_output("capacity-combo", &[], Some(65))
+            .await;
+        assert_eq!(skips_first.capacity_excluded, 1);
+        assert_eq!(skips_first.candidates.len(), 1);
+        assert_eq!(skips_first.candidates[0].0.id, "provider-a");
     }
 
     #[tokio::test]

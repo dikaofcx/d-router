@@ -55,6 +55,8 @@ pub struct ModelMapping {
     pub upstream: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<ModelCapability>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -617,9 +619,21 @@ mod tests {
         let declared: ModelMapping =
             serde_json::from_str(r#"{"alias":"m","upstream":"upstream-m","capabilities":[]}"#)
                 .unwrap();
+        let limited: ModelMapping = serde_json::from_str(
+            r#"{"alias":"limited","upstream":"upstream-limited","max_output_tokens":8192}"#,
+        )
+        .unwrap();
 
         assert_eq!(legacy.capabilities, None);
+        assert_eq!(legacy.max_output_tokens, None);
         assert_eq!(declared.capabilities, Some(Vec::new()));
+        assert_eq!(limited.max_output_tokens, Some(8192));
+        assert_eq!(
+            serde_json::from_str::<ModelMapping>(&serde_json::to_string(&limited).unwrap())
+                .unwrap()
+                .max_output_tokens,
+            Some(8192)
+        );
         assert_eq!(
             serde_json::from_str::<ModelCapability>("\"structured_output\"").unwrap(),
             ModelCapability::StructuredOutput

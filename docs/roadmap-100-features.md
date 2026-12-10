@@ -1,8 +1,8 @@
-# Roadmap backlog dan ledger implementasi: 111 fitur D-router
+# Roadmap backlog dan ledger implementasi: 112 fitur D-router
 
 **Status dokumen:** backlog sintesis riset dan catatan implementasi. Entri **implemented in D-router** hanya ditandai setelah implementasi native Rust, tes, dan dokumentasi diverifikasi. Entri berstatus **implemented (upstream 9Router)** adalah perilaku/kontrak yang teramati atau terdokumentasi di upstream dan belum boleh dianggap tersedia di D-router. Entri **documented contract (upstream unwired)** hanya didefinisikan dalam skema upstream, belum terhubung ke runtime. Entri **proposal** adalah usulan/derived untuk D-router dan belum terverifikasi sebagai fitur upstream.
 
-**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 111 ID unik (`f001`–`f111`), P1 9, P2 53, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
+**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 112 ID unik (`f001`–`f112`), P1 10, P2 53, P3 49. Ini hitungan item roadmap, bukan jumlah fitur native yang sudah selesai.
 
 | ID | Fitur / inti | Fase | Status | Sumber primer |
 |---|---|---:|---|---|
@@ -128,6 +128,8 @@
 ## Implementasi native di D-router
 
 Status `implemented in D-router` menandai implementasi lokal yang sudah diverifikasi dan dijelaskan kembali pada ledger ini. Status `implemented (upstream 9Router)`, `documented contract (upstream unwired)`, dan `proposal` menjelaskan bukti upstream atau asal usul rancangan; label upstream bukan status implementasi D-router.
+
+- **f112 — partial in D-router (Rust, declared output-limit subset of rp006):** mapping model dapat menyimpan `max_output_tokens` positif `u32` opsional, dan dashboard dapat mengaturnya dengan suffix `| max_output_tokens=N` (dapat digabung dengan daftar capability). Request Chat/Responses/Anthropic Messages/legacy dengan output budget positif yang tidak ambigu melewati mapping yang batasnya diketahui lebih kecil; budget `u64::MAX` dibandingkan tanpa aritmetika overflow. Unknown capacity fail-open, dan urutan kandidat yang tersisa tidak berubah, termasuk kandidat panel/judge Fusion. Jika seluruh kandidat route biasa atau pool panel Fusion dieliminasi oleh batas yang diketahui, request mendapat HTTP 422 `model_capacity_exceeded` sebelum dispatch; judge Fusion yang tak muat mengikuti fallback panel yang sudah ada. Tes offline/mock mencakup fit, non-fit, unknown, overflow, parser, dan penolakan pre-dispatch. **Belum termasuk:** tokenisasi/estimasi prompt, batas total context, estimasi gambar/PDF/multimodal, atau kapasitas yang ditemukan otomatis dari provider. Tidak ada provider-live test; ini bukan implementasi penuh rp006.
 
 - **f111 — implemented in D-router (Rust, absolute-expiry subset of dc006):** Client API keys dapat menyimpan expiry absolut RFC3339 opsional; create/update memvalidasi waktu masa depan, daftar admin menampilkannya, dan dashboard dapat mengatur, mengubah, atau menghapusnya. Auth menolak key yang sudah kedaluwarsa sebelum route diproses; timestamp tersimpan yang malformed gagal tertutup. Config lama tanpa field tetap tidak kedaluwarsa, dan update access yang tidak menyertakan field expiry mempertahankan nilai sebelumnya; `null` eksplisit menghapusnya. Tes offline mencakup format/waktu invalid, persistensi, create/update/list, kompatibilitas payload lama, expiry dan malformed fail-closed, serta rotasi mempertahankan expiry. **Tidak termasuk:** expiry karena tidak aktif atau telemetry last-used. Tidak ada provider-live test.
 
