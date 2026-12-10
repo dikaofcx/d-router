@@ -7021,6 +7021,35 @@ fn model_cursor_is_safe(cursor: &ModelPageCursor, secrets: &[&str]) -> bool {
             .any(|secret| value.contains(secret))
 }
 
+#[derive(Debug)]
+struct ModelDiscoveryFailure {
+    message: String,
+    retryable: bool,
+}
+
+impl ModelDiscoveryFailure {
+    fn terminal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+}
+
+fn model_discovery_status_is_retryable(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_EARLY
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 async fn fetch_model_pages(
     state: &AppState,
     provider: &Provider,
@@ -7029,7 +7058,7 @@ async fn fetch_model_pages(
     endpoint_url: &url::Url,
     token: &str,
     secrets: &[&str],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, ModelDiscoveryFailure> {
     let mut models = Vec::new();
     let mut seen_models = HashSet::new();
     let mut seen_cursors = HashSet::new();
@@ -7053,7 +7082,9 @@ async fn fetch_model_pages(
         )
         .send()
         .await
-        .map_err(|_| "Could not reach the provider models endpoint".to_owned())?;
+        .map_err(|_| {
+            ModelDiscoveryFailure::transient("Could not reach the provider models endpoint")
+        })?;
         let status = response.status();
         state
             .observe_provider_quota(&provider.id, response.headers())
@@ -7062,40 +7093,49 @@ async fn fetch_model_pages(
             .observe_account_quota(&provider.id, &account.id, response.headers())
             .await;
         if !status.is_success() {
-            return Err(format!(
-                "Provider models endpoint returned HTTP {}",
-                status.as_u16()
-            ));
+            let message = format!("Provider models endpoint returned HTTP {}", status.as_u16());
+            return Err(if model_discovery_status_is_retryable(status) {
+                ModelDiscoveryFailure::transient(message)
+            } else {
+                ModelDiscoveryFailure::terminal(message)
+            });
         }
         if response
             .content_length()
             .is_some_and(|length| length > MODEL_LIST_RESPONSE_LIMIT as u64)
         {
-            return Err("Provider models page exceeds the 1 MiB limit".to_owned());
+            return Err(ModelDiscoveryFailure::terminal(
+                "Provider models page exceeds the 1 MiB limit",
+            ));
         }
 
         let mut stream = response.bytes_stream();
         let mut page_bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|_| "Provider models response could not be read".to_owned())?;
+            let chunk = chunk.map_err(|_| {
+                ModelDiscoveryFailure::transient("Provider models response could not be read")
+            })?;
             let page_size = page_bytes.len().saturating_add(chunk.len());
             if page_size > MODEL_LIST_RESPONSE_LIMIT {
-                return Err("Provider models page exceeds the 1 MiB limit".to_owned());
+                return Err(ModelDiscoveryFailure::terminal(
+                    "Provider models page exceeds the 1 MiB limit",
+                ));
             }
             if total_response_bytes.saturating_add(page_size) > MODEL_LIST_TOTAL_RESPONSE_LIMIT {
-                return Err("Provider models discovery exceeds the 16 MiB total limit".to_owned());
+                return Err(ModelDiscoveryFailure::terminal(
+                    "Provider models discovery exceeds the 16 MiB total limit",
+                ));
             }
             page_bytes.extend_from_slice(&chunk);
         }
         total_response_bytes = total_response_bytes.saturating_add(page_bytes.len());
 
-        let body: Value = serde_json::from_slice(&page_bytes)
-            .map_err(|_| "Provider returned an invalid models response".to_owned())?;
-        let entries = body
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Provider returned an unsupported models response".to_owned())?;
+        let body: Value = serde_json::from_slice(&page_bytes).map_err(|_| {
+            ModelDiscoveryFailure::terminal("Provider returned an invalid models response")
+        })?;
+        let entries = body.get("data").and_then(Value::as_array).ok_or_else(|| {
+            ModelDiscoveryFailure::terminal("Provider returned an unsupported models response")
+        })?;
         for entry in entries {
             let Some(id) = entry.get("id").and_then(Value::as_str) else {
                 continue;
@@ -7113,27 +7153,36 @@ async fn fetch_model_pages(
             }
             if seen_models.insert(id.to_owned()) {
                 if models.len() >= MAX_DISCOVERED_MODELS {
-                    return Err("Provider returned more than 500 models".to_owned());
+                    return Err(ModelDiscoveryFailure::terminal(
+                        "Provider returned more than 500 models",
+                    ));
                 }
                 models.push(id.to_owned());
             }
         }
 
-        let Some(next_cursor) = next_model_page_cursor(&body)
-            .map_err(|_| "Provider returned invalid model pagination metadata".to_owned())?
+        let Some(next_cursor) = next_model_page_cursor(&body).map_err(|_| {
+            ModelDiscoveryFailure::terminal("Provider returned invalid model pagination metadata")
+        })?
         else {
             return Ok(models);
         };
         if !model_cursor_is_safe(&next_cursor, secrets) {
-            return Err("Provider returned an unsafe model pagination cursor".to_owned());
+            return Err(ModelDiscoveryFailure::terminal(
+                "Provider returned an unsafe model pagination cursor",
+            ));
         }
         if !seen_cursors.insert(next_cursor.clone()) {
-            return Err("Provider repeated a model pagination cursor".to_owned());
+            return Err(ModelDiscoveryFailure::terminal(
+                "Provider repeated a model pagination cursor",
+            ));
         }
         cursor = Some(next_cursor);
     }
 
-    Err("Provider models discovery exceeded the 50-page limit".to_owned())
+    Err(ModelDiscoveryFailure::terminal(
+        "Provider models discovery exceeded the 50-page limit",
+    ))
 }
 
 #[derive(Deserialize)]
@@ -7163,6 +7212,20 @@ fn model_discovery_cache_key(
         digest.update(value.as_bytes());
     }
     format!("{:x}", digest.finalize())
+}
+
+async fn stale_model_discovery_response(state: &AppState, cache_key: &str) -> Option<Response> {
+    let (models, stale_grace_seconds) = state.stale_discovered_models(cache_key).await?;
+    Some(
+        Json(json!({
+            "models": models,
+            "cached": true,
+            "stale": true,
+            "cache_ttl_seconds": 0,
+            "stale_grace_seconds": stale_grace_seconds
+        }))
+        .into_response(),
+    )
 }
 
 async fn discover_provider_models(
@@ -7255,6 +7318,16 @@ async fn discover_provider_models(
                 "unsafe_endpoint",
             );
         }
+        Err(network::EndpointError::Unreachable) if !query.refresh => {
+            if let Some(response) = stale_model_discovery_response(&state, &cache_key).await {
+                return response;
+            }
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not resolve the provider models endpoint",
+                "upstream_error",
+            );
+        }
         Err(_) => {
             return error(
                 StatusCode::BAD_GATEWAY,
@@ -7300,10 +7373,21 @@ async fn discover_provider_models(
     .await
     {
         Ok(Ok(models)) => models,
-        Ok(Err(message)) => {
-            return error(StatusCode::BAD_GATEWAY, message, "upstream_error");
+        Ok(Err(failure)) => {
+            if failure.retryable
+                && !query.refresh
+                && let Some(response) = stale_model_discovery_response(&state, &cache_key).await
+            {
+                return response;
+            }
+            return error(StatusCode::BAD_GATEWAY, failure.message, "upstream_error");
         }
         Err(_) => {
+            if !query.refresh
+                && let Some(response) = stale_model_discovery_response(&state, &cache_key).await
+            {
+                return response;
+            }
             return error(
                 StatusCode::BAD_GATEWAY,
                 "Provider models discovery timed out after 60 seconds",
@@ -10177,6 +10261,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn model_discovery_retryable_statuses_exclude_terminal_client_errors() {
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_EARLY,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(model_discovery_status_is_retryable(status));
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(!model_discovery_status_is_retryable(status));
+        }
+    }
+
     #[tokio::test]
     async fn model_discovery_follows_after_id_pages_and_deduplicates_models() {
         let (state, mock, server, config_path) =
@@ -10300,6 +10407,17 @@ mod tests {
         let mut rotated = state.find_provider("discovery-cache").await.unwrap();
         rotated.api_key = Some("rotated-discovery-cache-secret".to_owned());
         state.replace_provider(rotated).await.unwrap();
+        *mock.status.lock().unwrap() = StatusCode::SERVICE_UNAVAILABLE;
+        let rotated_failure = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        assert_eq!(rotated_failure.status(), StatusCode::BAD_GATEWAY);
+        let rotated_failure = response_json(rotated_failure).await;
+        assert_ne!(rotated_failure["stale"], true);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        *mock.status.lock().unwrap() = StatusCode::OK;
         let rotated_result = app(state.clone())
             .oneshot(discovery_request(path))
             .await
@@ -10307,11 +10425,80 @@ mod tests {
         let rotated_result = response_json(rotated_result).await;
         assert_eq!(rotated_result["models"], json!(["model-v3"]));
         assert_eq!(rotated_result["cached"], false);
-        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
         assert_eq!(
             mock.authorization.lock().unwrap().as_deref(),
             Some("Bearer rotated-discovery-cache-secret")
         );
+
+        let (rotated_provider, rotated_account, rotated_token) = credential_for(
+            &state,
+            state.find_provider("discovery-cache").await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let rotated_cache_key =
+            model_discovery_cache_key(&rotated_provider, &rotated_account, &rotated_token);
+        state
+            .expire_discovered_models_for_test(&rotated_cache_key)
+            .await;
+        *mock.status.lock().unwrap() = StatusCode::SERVICE_UNAVAILABLE;
+        let stale = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::OK);
+        let stale = response_json(stale).await;
+        assert_eq!(stale["models"], json!(["model-v3"]));
+        assert_eq!(stale["cached"], true);
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["cache_ttl_seconds"], 0);
+        assert!(stale["stale_grace_seconds"].as_u64().unwrap() > 0);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+
+        *mock.status.lock().unwrap() = StatusCode::TOO_MANY_REQUESTS;
+        let rate_limited = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        assert_eq!(rate_limited.status(), StatusCode::OK);
+        let rate_limited = response_json(rate_limited).await;
+        assert_eq!(rate_limited["models"], json!(["model-v3"]));
+        assert_eq!(rate_limited["stale"], true);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+
+        let forced = app(state.clone())
+            .oneshot(discovery_request(&format!("{path}?refresh=true")))
+            .await
+            .unwrap();
+        assert_eq!(forced.status(), StatusCode::BAD_GATEWAY);
+        let forced = response_json(forced).await;
+        assert_ne!(forced["stale"], true);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+        *mock.status.lock().unwrap() = StatusCode::UNAUTHORIZED;
+        let unauthorized = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::BAD_GATEWAY);
+        let unauthorized = response_json(unauthorized).await;
+        assert_ne!(unauthorized["stale"], true);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 8);
+
+        *mock.status.lock().unwrap() = StatusCode::SERVICE_UNAVAILABLE;
+        state
+            .expire_stale_discovered_models_for_test(&rotated_cache_key)
+            .await;
+        let expired = app(state.clone())
+            .oneshot(discovery_request(path))
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::BAD_GATEWAY);
+        let expired = response_json(expired).await;
+        assert_ne!(expired["stale"], true);
+        assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 9);
+
         server.abort();
         let _ = std::fs::remove_file(config_path);
     }

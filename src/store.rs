@@ -25,6 +25,7 @@ use tokio::sync::{Mutex, RwLock};
 
 type OAuthRefreshLockMap = HashMap<(String, String), Weak<Mutex<()>>>;
 const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
+const MODEL_DISCOVERY_CACHE_STALE_GRACE: Duration = Duration::from_secs(300);
 const MODEL_DISCOVERY_CACHE_LIMIT: usize = 256;
 const ACCOUNT_MODEL_COOLDOWN_LIMIT: usize = 4096;
 const ACCOUNT_MODEL_COOLDOWN_MAX: Duration = Duration::from_secs(900);
@@ -42,6 +43,7 @@ const LOCAL_ADMISSION_MAX_BURST: u32 = 1_000;
 struct ModelDiscoveryCacheEntry {
     models: Vec<String>,
     expires_at: Instant,
+    stale_until: Instant,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -464,32 +466,69 @@ impl AppState {
     pub async fn cached_discovered_models(&self, key: &str) -> Option<(Vec<String>, u64)> {
         let now = Instant::now();
         let mut cache = self.0.model_discovery_cache.lock().await;
-        cache.retain(|_, entry| entry.expires_at > now);
+        cache.retain(|_, entry| entry.stale_until > now);
         let entry = cache.get(key)?;
+        if entry.expires_at <= now {
+            return None;
+        }
         Some((
             entry.models.clone(),
             ceil_seconds(entry.expires_at.saturating_duration_since(now)),
         ))
     }
 
+    pub async fn stale_discovered_models(&self, key: &str) -> Option<(Vec<String>, u64)> {
+        let now = Instant::now();
+        let mut cache = self.0.model_discovery_cache.lock().await;
+        cache.retain(|_, entry| entry.stale_until > now);
+        let entry = cache.get(key)?;
+        if entry.expires_at > now {
+            return None;
+        }
+        Some((
+            entry.models.clone(),
+            ceil_seconds(entry.stale_until.saturating_duration_since(now)),
+        ))
+    }
+
+    #[cfg(test)]
+    pub async fn expire_discovered_models_for_test(&self, key: &str) {
+        if let Some(entry) = self.0.model_discovery_cache.lock().await.get_mut(key) {
+            let now = Instant::now();
+            entry.expires_at = now - Duration::from_secs(1);
+            entry.stale_until = now + MODEL_DISCOVERY_CACHE_STALE_GRACE;
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn expire_stale_discovered_models_for_test(&self, key: &str) {
+        if let Some(entry) = self.0.model_discovery_cache.lock().await.get_mut(key) {
+            let expired_at = Instant::now() - Duration::from_secs(1);
+            entry.expires_at = expired_at;
+            entry.stale_until = expired_at;
+        }
+    }
+
     pub async fn cache_discovered_models(&self, key: String, models: Vec<String>) -> u64 {
         let now = Instant::now();
         let mut cache = self.0.model_discovery_cache.lock().await;
-        cache.retain(|_, entry| entry.expires_at > now);
+        cache.retain(|_, entry| entry.stale_until > now);
         if !cache.contains_key(&key)
             && cache.len() >= MODEL_DISCOVERY_CACHE_LIMIT
             && let Some(oldest) = cache
                 .iter()
-                .min_by_key(|(_, entry)| entry.expires_at)
+                .min_by_key(|(_, entry)| entry.stale_until)
                 .map(|(key, _)| key.clone())
         {
             cache.remove(&oldest);
         }
+        let expires_at = now + MODEL_DISCOVERY_CACHE_TTL;
         cache.insert(
             key,
             ModelDiscoveryCacheEntry {
                 models,
-                expires_at: now + MODEL_DISCOVERY_CACHE_TTL,
+                expires_at,
+                stale_until: expires_at + MODEL_DISCOVERY_CACHE_STALE_GRACE,
             },
         );
         MODEL_DISCOVERY_CACHE_TTL.as_secs()
@@ -3025,7 +3064,32 @@ mod tests {
             .unwrap();
         assert_eq!(cached.0, vec!["model-a"]);
         assert!(cached.1 > 0 && cached.1 <= ttl);
+        assert!(
+            state
+                .stale_discovered_models("provider-a/account-a/token-hash")
+                .await
+                .is_none()
+        );
 
+        {
+            let mut cache = state.0.model_discovery_cache.lock().await;
+            let entry = cache.get_mut("provider-a/account-a/token-hash").unwrap();
+            let now = Instant::now();
+            entry.expires_at = now - Duration::from_secs(1);
+            entry.stale_until = now + MODEL_DISCOVERY_CACHE_STALE_GRACE;
+        }
+        assert!(
+            state
+                .cached_discovered_models("provider-a/account-a/token-hash")
+                .await
+                .is_none()
+        );
+        let stale = state
+            .stale_discovered_models("provider-a/account-a/token-hash")
+            .await
+            .unwrap();
+        assert_eq!(stale.0, vec!["model-a"]);
+        assert!(stale.1 > 0 && stale.1 <= MODEL_DISCOVERY_CACHE_STALE_GRACE.as_secs());
         state
             .0
             .model_discovery_cache
@@ -3033,10 +3097,10 @@ mod tests {
             .await
             .get_mut("provider-a/account-a/token-hash")
             .unwrap()
-            .expires_at = Instant::now() - Duration::from_secs(1);
+            .stale_until = Instant::now() - Duration::from_secs(1);
         assert!(
             state
-                .cached_discovered_models("provider-a/account-a/token-hash")
+                .stale_discovered_models("provider-a/account-a/token-hash")
                 .await
                 .is_none()
         );
