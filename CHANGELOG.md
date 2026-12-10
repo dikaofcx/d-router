@@ -5,6 +5,7 @@
 - For non-streaming Chat Completions requests, aggregate forced OpenAI-compatible SSE (`Content-Type: text/event-stream`) into one JSON response while retaining choices, text/reasoning, fragmented tool calls and IDs, finish reasons, and usage.
 - Bound response aggregation to 16 MiB while honoring stricter existing route limits; reject empty, malformed, and provider-error streams. Normal JSON responses, client-requested streaming, and Anthropic-format provider handling keep their existing paths.
 - Verified offline/mock: 101 library tests, 375 binary tests (including a local mock-provider request with `stream:false`), 63 frontend tests, formatting, strict Clippy, JavaScript syntax, and diff checks. A separate live Gemini 3.5 Flash Lite non-stream request through D-router v0.1.15 returned HTTP 200 and assistant text `OK`; this verifies basic provider routing, not forced-SSE aggregation, which remains mock-tested.
+- Published at [GitHub Release v0.1.15](https://github.com/dikaofcx/d-router/releases/tag/v0.1.15); [tag workflow 48615542463](https://github.com/dikaofcx/d-router/actions/runs/48615542463) succeeded. Six native platform builds passed executable smoke tests; Termux ARM64 was cross-built, not run on a physical device. All seven package archives and seven SHA-256 sidecars were verified against their file contents and all 14 GitHub asset digests.
 
 ## v0.1.14
 
