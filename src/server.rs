@@ -7,7 +7,7 @@ use crate::{
         ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput, Tier,
         TokenRequestEncoding,
     },
-    images, json_schema, native_prompt, network,
+    images, json_schema, native_prompt, native_token_count, network,
     oauth::{
         CALLBACK_PATH, FLOW_TTL, PendingOAuth, RefreshDisposition, RefreshFailureClassification,
         build_authorization_url, classify_refresh_failure, parse_callback_query, pkce_challenge,
@@ -186,6 +186,10 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic_count_tokens).options(anthropic_count_tokens_options),
+        )
         .route("/v1/messages", post(anthropic_messages))
         .route(
             "/api/native/prompt-styles",
@@ -3980,6 +3984,91 @@ async fn anthropic_messages(
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     execute_chat(state, body, true, None, false, None, access).await
+}
+
+async fn anthropic_count_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    input: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(input) = match input {
+        Ok(input) => input,
+        Err(rejection) => return with_count_tokens_cors(rejection.into_response()),
+    };
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return with_count_tokens_cors(unauthorized("Provide a valid D-router API key"));
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::AnthropicMessages) {
+        return with_count_tokens_cors(response);
+    }
+    if !input.is_object() {
+        return with_count_tokens_cors(error(
+            StatusCode::BAD_REQUEST,
+            "The request body must be a JSON object",
+            "invalid_request_error",
+        ));
+    }
+    let Some(model) = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    else {
+        return with_count_tokens_cors(error(
+            StatusCode::BAD_REQUEST,
+            "A model name is required",
+            "invalid_request_error",
+        ));
+    };
+    if !access.allows_model(model) {
+        return with_count_tokens_cors(error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        ));
+    }
+    if input.get("messages").and_then(Value::as_array).is_none() {
+        return with_count_tokens_cors(error(
+            StatusCode::BAD_REQUEST,
+            "A messages array is required",
+            "invalid_request_error",
+        ));
+    }
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return with_count_tokens_cors(response);
+    }
+    match native_token_count::estimate_anthropic_input_tokens(&input) {
+        Ok(input_tokens) => with_count_tokens_cors(
+            (StatusCode::OK, Json(json!({"input_tokens": input_tokens}))).into_response(),
+        ),
+        Err(reason) => with_count_tokens_cors(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            reason.message(),
+            "invalid_request_error",
+        )),
+    }
+}
+
+async fn anthropic_count_tokens_options(State(_state): State<AppState>) -> Response {
+    with_count_tokens_cors(StatusCode::NO_CONTENT.into_response())
+}
+
+fn with_count_tokens_cors(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("*"),
+    );
+    response
 }
 
 async fn embeddings(
@@ -9652,6 +9741,140 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn anthropic_count_tokens_is_local_and_supports_cors_preflight() {
+        let state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                &json!({
+                    "model": "claude-example",
+                    "system": "abc",
+                    "messages": [{"role": "user", "content": "12345"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+        assert_eq!(response_json(response).await, json!({"input_tokens": 2}));
+
+        let preflight = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1/messages/count_tokens")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .unwrap(),
+            "POST, OPTIONS"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_count_tokens_obeys_managed_key_endpoint_and_model_scopes() {
+        let secret = "drk_count_tokens_scope_test";
+        let make_state = |allowed_endpoints| {
+            AppState::test_with_config(
+                AppConfig {
+                    require_api_key: true,
+                    client_api_keys: vec![ClientApiKey {
+                        id: "count-token-key".to_owned(),
+                        name: "Count token test".to_owned(),
+                        prefix: secret.chars().take(12).collect(),
+                        key_hash: hash_client_api_key(secret),
+                        enabled: true,
+                        created_at: now_iso(),
+                        allowed_models: vec!["allowed-model".to_owned()],
+                        requests_per_minute: None,
+                        allowed_accounts: None,
+                        allowed_endpoints: Some(allowed_endpoints),
+                        expires_at: None,
+                    }],
+                    ..AppConfig::default()
+                },
+                std::path::PathBuf::new(),
+            )
+        };
+        let request = json!({
+            "model": "allowed-model",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+
+        let allowed = app(make_state(vec![ClientApiEndpoint::AnthropicMessages]))
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                &request,
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+
+        let blocked_model = app(make_state(vec![ClientApiEndpoint::AnthropicMessages]))
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                &json!({
+                    "model": "blocked-model",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocked_model.status(), StatusCode::FORBIDDEN);
+
+        let blocked_endpoint = app(make_state(vec![ClientApiEndpoint::ChatCompletions]))
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                &request,
+                secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(blocked_endpoint.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn anthropic_count_tokens_requires_model_and_messages() {
+        let state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        for body in [
+            json!({"messages": [{"role": "user", "content": "hello"}]}),
+            json!({"model": "claude-example"}),
+        ] {
+            let response = app(state.clone())
+                .oneshot(json_request("POST", "/v1/messages/count_tokens", &body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .unwrap(),
+                "*"
+            );
+        }
     }
 
     #[tokio::test]

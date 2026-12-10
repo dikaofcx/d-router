@@ -17,7 +17,7 @@ mod webhook;
 
 use d_router::{
     json_schema, native_catalog, native_mcp, native_media, native_optimizer, native_search,
-    native_usage,
+    native_token_count, native_usage,
 };
 use std::{env, ffi::OsStr, future::Future, net::IpAddr, thread};
 

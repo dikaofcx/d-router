@@ -305,6 +305,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 - OpenAI Responses API stateless untuk teks, function tools, dan input gambar inline atau URL HTTPS terbatas, termasuk adapter request/response dan SSE event stream; input stateful serta built-in tools ditolak.
 - OpenAI Chat Completions, legacy Text Completions untuk satu prompt dengan streaming teks, embeddings OpenAI-compatible, serta daftar dan detail model alias.
 - Adaptasi request/response dasar antara OpenAI Chat dan Anthropic Messages, termasuk tool calls non-streaming.
+- Anthropic `POST /v1/messages/count_tokens` memberi `{input_tokens}` dari estimasi lokal UTF-16-karakter/4 tanpa panggilan provider; memakai scope endpoint/model dan rate limit key Anthropic Messages. Ini bukan tokenizer Claude, tidak akurat untuk biaya, dan gambar/PDF hanya diperkirakan dari teks payload.
 - **Normalisasi output terminal (opt-in, terbatas):** saat kedua toggle cleanup aktif dan metadata secara eksplisit mengenali command shell yang didukung, hasil 1 KiB–10 MiB dapat menghapus ANSI CSI/OSC lengkap, menyisakan frame terakhir dari redraw `\r`, dan merapikan spasi akhir. Hanya hasil yang lebih pendek dipakai; LF/CRLF dipertahankan, escape tak lengkap tetap utuh, autodeteksi dari isi saja dan tool baca file tidak memicu normalisasi. Ini pengolahan byte, bukan ukuran penghematan token.
 - Gambar input diterjemahkan antara OpenAI Chat, OpenAI Responses `input_image`, dan Anthropic Messages `image` dari base64 data URI atau URL HTTPS port 443. URL memakai DNS validation/pinning, menolak IP nonpublik, tidak mengikuti redirect/proxy, timeout 8 detik, cap streamed-body 1 MiB, serta validasi Content-Type dan signature JPEG/PNG/GIF/WebP; batasnya 1 MiB per gambar dan 8 gambar per request. HTTP, port non-443, file ID, SVG, PDF, audio/video, serta output gambar tidak didukung. URL baru diambil setelah autentikasi, pemeriksaan model, dan rate limit; routing memerlukan capability `images` pada model tujuan.
 - Provider custom dengan API key, generic OAuth 2.0 Authorization Code + PKCE, atau refresh-token.
@@ -326,7 +327,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 
 ## Roadmap pengembangan
 
-[Roadmap 100+ fitur](docs/roadmap-100-features.md) mencatat 113 ID backlog (`f001`–`f113`) pada fase P1–P3 (11/53/49). Jumlah itu adalah item roadmap, bukan jumlah fitur native yang sudah selesai. Label `implemented (upstream 9Router)` hanya menjelaskan bukti di proyek sumber; status implementasi D-router ditandai terpisah per entri.
+[Roadmap 100+ fitur](docs/roadmap-100-features.md) mencatat 114 ID backlog (`f001`–`f114`) pada fase P1–P3 (11/54/49). Jumlah itu adalah item roadmap, bukan jumlah fitur native yang sudah selesai. Label `implemented (upstream 9Router)` hanya menjelaskan bukti di proyek sumber; status implementasi D-router ditandai terpisah per entri.
 
 ### Deteksi output tanpa metadata perintah
 
