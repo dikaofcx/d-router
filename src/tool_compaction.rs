@@ -2,6 +2,14 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MIN_TOOL_RESULT_BYTES_FOR_COMPACTION: usize = 1024;
+const READ_TOOL_NAMES: &[&str] = &[
+    "read",
+    "read_file",
+    "readfile",
+    "read_file_v2",
+    "view",
+    "view_file",
+];
 const MAX_GREP_MATCHES_PER_FILE: usize = 10;
 const MAX_FIND_FILES_PER_DIRECTORY: usize = 10;
 const MAX_FIND_DIRECTORIES: usize = 20;
@@ -73,11 +81,8 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return stats;
     };
-    let (command_filters, tool_call_ids) = if command_aware {
-        command_aware_filter_ids(messages)
-    } else {
-        (HashMap::new(), HashSet::new())
-    };
+    let (command_filters, tool_call_ids, read_tool_call_ids) =
+        tool_call_metadata(messages, command_aware);
 
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("tool") {
@@ -87,6 +92,9 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
             continue;
         }
         let call_id = message.get("tool_call_id").and_then(Value::as_str);
+        if call_id.is_some_and(|id| read_tool_call_ids.contains(id)) {
+            continue;
+        }
         let Some(content) = message.get("content").and_then(Value::as_str) else {
             continue;
         };
@@ -169,11 +177,23 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
     stats
 }
 
-fn command_aware_filter_ids(
+fn is_read_tool_name(name: &str) -> bool {
+    READ_TOOL_NAMES
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+fn tool_call_metadata(
     messages: &[Value],
-) -> (HashMap<String, CommandAwareFilter>, HashSet<String>) {
+    command_aware: bool,
+) -> (
+    HashMap<String, CommandAwareFilter>,
+    HashSet<String>,
+    HashSet<String>,
+) {
     let mut ids = HashMap::new();
     let mut tool_call_ids = HashSet::new();
+    let mut read_tool_call_ids = HashSet::new();
     for message in messages {
         if message.get("role").and_then(Value::as_str) != Some("assistant") {
             continue;
@@ -186,12 +206,20 @@ fn command_aware_filter_ids(
                 continue;
             };
             tool_call_ids.insert(id.to_owned());
-            if let Some(filter) = command_aware_filter_for_call(call) {
+            let name = call
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if is_read_tool_name(name) {
+                read_tool_call_ids.insert(id.to_owned());
+            }
+            if command_aware && let Some(filter) = command_aware_filter_for_call(call) {
                 ids.insert(id.to_owned(), filter);
             }
         }
     }
-    (ids, tool_call_ids)
+    (ids, tool_call_ids, read_tool_call_ids)
 }
 
 fn command_aware_filter_for_call(call: &Value) -> Option<CommandAwareFilter> {
@@ -3420,6 +3448,41 @@ mod tests {
         );
         assert_eq!(stats.compacted_results, 1);
         assert_eq!(stats.input_bytes - stats.output_bytes, 1);
+    }
+
+    #[test]
+    fn known_read_tool_results_are_byte_identical_in_every_cleanup_mode() {
+        let output = "line with preserved whitespace  \n\n\n".repeat(100);
+        assert!(output.len() >= MIN_TOOL_RESULT_BYTES_FOR_COMPACTION);
+
+        let mut control = tool_result_request(output.clone());
+        assert_eq!(
+            compact_tool_results(&mut control, false).compacted_results,
+            1
+        );
+        assert_ne!(control["messages"][0]["content"], output);
+
+        for tool_name in READ_TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(std::iter::once("READ_FILE"))
+        {
+            for command_aware in [false, true] {
+                let mut body = json!({"messages":[
+                    {"role":"assistant","tool_calls":[{
+                        "id":"read-call",
+                        "type":"function",
+                        "function":{"name":tool_name,"arguments":{"path":"src/main.rs"}}
+                    }]},
+                    {"role":"tool","tool_call_id":"read-call","content":output}
+                ]});
+
+                let stats = compact_tool_results(&mut body, command_aware);
+
+                assert_eq!(stats, ToolCompactionStats::default());
+                assert_eq!(body["messages"][1]["content"], output);
+            }
+        }
     }
 
     #[test]
