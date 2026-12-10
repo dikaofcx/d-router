@@ -4,6 +4,8 @@
 
 - Added native OpenAI-compatible `POST /v1/audio/speech`, gated by explicit `text_to_speech` mapping capability and managed-key `audio_speech` scope. Supports bounded raw audio or JSON/base64 output, request validation, model/account routing, endpoint fallback only on 401/403/404/429, a 50 MiB response cap, and no-store responses.
 - Verified offline/mock: 102 library tests, 429 binary tests, and 65 frontend tests; Rust formatting, strict all-target Clippy, JavaScript syntax, HTML parsing, and `git diff --check` passed. Route mocks cover request mapping, raw/JSON responses, capability and managed-key gating, safe fallback, non-retry of ambiguous 5xx, and oversized upstream output. No live TTS provider request has been verified.
+- Separate live smoke through the v0.1.23 binary sent one minimal request to Gemini 3.5 Flash Lite and received HTTP 200 with `OK`; this confirms general provider routing only, not `/v1/audio/speech`, which remains mock-tested.
+- Published [GitHub Release v0.1.23](https://github.com/dikaofcx/d-router/releases/tag/v0.1.23) from commit `b683273d35945aeb5ca89efd3c835adfd263a36f`; [tag workflow 48673912244](https://github.com/dikaofcx/d-router/actions/runs/48673912244) succeeded. Six native targets passed CI tests, builds, and executable smoke; Linux x86_64 also passed strict Clippy and frontend tests. Termux ARM64 was cross-built and packaged, not tested on a physical device. All seven archives and seven `.sha256` sidecars matched, and all 14 GitHub asset SHA-256 digests were verified.
 
 ## v0.1.22
 
