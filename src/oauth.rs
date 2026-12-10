@@ -1,7 +1,13 @@
-use crate::config::OAuthConfig;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use crate::config::{OAuthConfig, TokenRequestEncoding};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use url::Url;
 
 pub const CALLBACK_PATH: &str = "/oauth/callback";
@@ -21,6 +27,161 @@ pub struct CallbackParams {
     pub state: String,
     pub code: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshDisposition {
+    Terminal,
+    Transient,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshFailureClassification {
+    pub disposition: RefreshDisposition,
+    pub reason_code: &'static str,
+}
+
+pub fn classify_refresh_failure(status: Option<u16>, body: &[u8]) -> RefreshFailureClassification {
+    const ERROR_BODY_LIMIT: usize = 16 * 1024;
+    if body.len() <= ERROR_BODY_LIMIT
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+    {
+        for key in ["error", "error_code", "code"] {
+            if let Some(code) = value.get(key).and_then(serde_json::Value::as_str) {
+                let normalized = code.trim().to_ascii_lowercase();
+                let reason = match normalized.as_str() {
+                    "invalid_grant" => Some("invalid_grant"),
+                    "refresh_token_reused" | "refresh_token_reuse" => Some("refresh_token_reused"),
+                    "refresh_token_expired" | "token_expired" => Some("refresh_token_expired"),
+                    "refresh_token_invalidated" | "invalid_token" => {
+                        Some("refresh_token_invalidated")
+                    }
+                    _ => None,
+                };
+                if let Some(reason_code) = reason {
+                    return RefreshFailureClassification {
+                        disposition: RefreshDisposition::Terminal,
+                        reason_code,
+                    };
+                }
+            }
+        }
+    }
+    match status {
+        None => RefreshFailureClassification {
+            disposition: RefreshDisposition::Transient,
+            reason_code: "transport_error",
+        },
+        Some(408 | 425) => RefreshFailureClassification {
+            disposition: RefreshDisposition::Transient,
+            reason_code: "timeout",
+        },
+        Some(429) => RefreshFailureClassification {
+            disposition: RefreshDisposition::Transient,
+            reason_code: "rate_limited",
+        },
+        Some(500..=599) => RefreshFailureClassification {
+            disposition: RefreshDisposition::Transient,
+            reason_code: "upstream_unavailable",
+        },
+        Some(_) => RefreshFailureClassification {
+            disposition: RefreshDisposition::Other,
+            reason_code: "unclassified_oauth_error",
+        },
+    }
+}
+
+pub fn token_request(
+    request: reqwest::RequestBuilder,
+    config: &OAuthConfig,
+    mut fields: Vec<(String, String)>,
+) -> Result<reqwest::RequestBuilder, String> {
+    let mut seen = HashSet::new();
+    for (key, value) in &fields {
+        if key.is_empty()
+            || key.len() > 64
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !seen.insert(key.as_str())
+            || matches!(key.as_str(), "client_id" | "client_secret")
+            || value.len() > 16_384
+            || value.chars().any(char::is_control)
+        {
+            return Err("OAuth token request fields are invalid".to_owned());
+        }
+    }
+
+    let client_id = config
+        .client_id
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let client_secret = config
+        .client_secret
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let mut request = request;
+    match config.token_request_encoding {
+        TokenRequestEncoding::Form => {
+            if let Some(value) = client_id {
+                fields.push(("client_id".to_owned(), value.to_owned()));
+            }
+            if let Some(value) = client_secret {
+                fields.push(("client_secret".to_owned(), value.to_owned()));
+            }
+            Ok(request.form(&fields))
+        }
+        TokenRequestEncoding::Basic => {
+            let client_id =
+                client_id.ok_or("OAuth client ID is required for Basic token authentication")?;
+            let client_secret = client_secret
+                .ok_or("OAuth client secret is required for Basic token authentication")?;
+            let credentials = format!(
+                "{}:{}",
+                form_encode_component(client_id),
+                form_encode_component(client_secret)
+            );
+            request = request.header(
+                reqwest::header::AUTHORIZATION,
+                format!("Basic {}", STANDARD.encode(credentials)),
+            );
+            Ok(request.form(&fields))
+        }
+        TokenRequestEncoding::Json => {
+            if let Some(value) = client_id {
+                fields.push(("client_id".to_owned(), value.to_owned()));
+            }
+            if let Some(value) = client_secret {
+                fields.push(("client_secret".to_owned(), value.to_owned()));
+            }
+            let body: serde_json::Map<String, serde_json::Value> = fields
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::Value::String(value)))
+                .collect();
+            Ok(request.json(&body))
+        }
+        TokenRequestEncoding::PublicClient => {
+            if client_secret.is_some() {
+                return Err(
+                    "Public-client token authentication cannot use a client secret".to_owned(),
+                );
+            }
+            let client_id = client_id
+                .ok_or("OAuth client ID is required for public-client token authentication")?;
+            fields.push(("client_id".to_owned(), client_id.to_owned()));
+            Ok(request.form(&fields))
+        }
+    }
+}
+
+fn form_encode_component(value: &str) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("v", value)
+        .finish()
+        .strip_prefix("v=")
+        .unwrap_or_default()
+        .to_owned()
 }
 
 pub fn validate_endpoint(value: &str) -> Result<Url, String> {
@@ -220,6 +381,208 @@ pub fn parse_callback_query(raw: Option<&str>) -> Result<CallbackParams, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_request(config: &OAuthConfig, fields: Vec<(String, String)>) -> reqwest::Request {
+        token_request(
+            reqwest::Client::new().post("https://auth.example.test/token"),
+            config,
+            fields,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+    }
+
+    fn token_fields(request: &reqwest::Request) -> HashSet<(String, String)> {
+        let body = request.body().and_then(reqwest::Body::as_bytes).unwrap();
+        url::form_urlencoded::parse(body)
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn refresh_error_classifier_separates_terminal_tokens_from_retryable_transport() {
+        for (body, reason) in [
+            (r#"{"error":"invalid_grant"}"#, "invalid_grant"),
+            (
+                r#"{"error_code":"refresh_token_reused"}"#,
+                "refresh_token_reused",
+            ),
+            (
+                r#"{"code":"refresh_token_expired"}"#,
+                "refresh_token_expired",
+            ),
+            (r#"{"error":"invalid_token"}"#, "refresh_token_invalidated"),
+        ] {
+            assert_eq!(
+                classify_refresh_failure(Some(400), body.as_bytes()),
+                RefreshFailureClassification {
+                    disposition: RefreshDisposition::Terminal,
+                    reason_code: reason,
+                }
+            );
+        }
+        for (status, reason) in [
+            (None, "transport_error"),
+            (Some(408), "timeout"),
+            (Some(429), "rate_limited"),
+            (Some(503), "upstream_unavailable"),
+        ] {
+            let result = classify_refresh_failure(status, b"not-json");
+            assert_eq!(result.disposition, RefreshDisposition::Transient);
+            assert_eq!(result.reason_code, reason);
+        }
+        assert_eq!(
+            classify_refresh_failure(Some(401), br#"{"error":"invalid_client"}"#).disposition,
+            RefreshDisposition::Other
+        );
+    }
+
+    #[test]
+    fn refresh_error_classifier_ignores_oversized_bodies_and_noncanonical_descriptions() {
+        let oversized = format!(
+            r#"{{"error":"invalid_grant","padding":"{}"}}"#,
+            "x".repeat(20_000)
+        );
+        assert_eq!(
+            classify_refresh_failure(Some(400), oversized.as_bytes()).disposition,
+            RefreshDisposition::Other
+        );
+        assert_eq!(
+            classify_refresh_failure(
+                Some(400),
+                br#"{"error":"temporarily_unavailable","error_description":"invalid_grant secret=do-not-leak"}"#,
+            )
+            .reason_code,
+            "unclassified_oauth_error"
+        );
+    }
+
+    #[test]
+    fn token_request_defaults_to_legacy_form_client_secret_post() {
+        let config: OAuthConfig = serde_json::from_value(serde_json::json!({
+            "client_id":"client-id",
+            "client_secret":"client-secret"
+        }))
+        .unwrap();
+        assert_eq!(config.token_request_encoding, TokenRequestEncoding::Form);
+
+        let request = build_request(
+            &config,
+            vec![("grant_type".to_owned(), "refresh_token".to_owned())],
+        );
+        let fields = token_fields(&request);
+        assert!(fields.contains(&("grant_type".to_owned(), "refresh_token".to_owned())));
+        assert!(fields.contains(&("client_id".to_owned(), "client-id".to_owned())));
+        assert!(fields.contains(&("client_secret".to_owned(), "client-secret".to_owned())));
+        assert!(
+            request
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn basic_token_auth_uses_oauth_form_encoded_credentials_only_in_header() {
+        let config = OAuthConfig {
+            client_id: Some("client: id".to_owned()),
+            client_secret: Some("secret+value".to_owned()),
+            token_request_encoding: TokenRequestEncoding::Basic,
+            ..OAuthConfig::default()
+        };
+        let request = build_request(
+            &config,
+            vec![("grant_type".to_owned(), "refresh_token".to_owned())],
+        );
+        let authorization = request
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let encoded = authorization.strip_prefix("Basic ").unwrap();
+        assert_eq!(
+            String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap(),
+            "client%3A+id:secret%2Bvalue"
+        );
+        let fields = token_fields(&request);
+        assert_eq!(fields.len(), 1);
+        assert!(fields.contains(&("grant_type".to_owned(), "refresh_token".to_owned())));
+    }
+
+    #[test]
+    fn json_token_auth_and_public_client_keep_credentials_in_the_declared_shape() {
+        let json_config = OAuthConfig {
+            client_id: Some("client-id".to_owned()),
+            client_secret: Some("client-secret".to_owned()),
+            token_request_encoding: TokenRequestEncoding::Json,
+            ..OAuthConfig::default()
+        };
+        let json_request = build_request(
+            &json_config,
+            vec![("grant_type".to_owned(), "authorization_code".to_owned())],
+        );
+        assert_eq!(
+            json_request.headers()[reqwest::header::CONTENT_TYPE],
+            "application/json"
+        );
+        let json_body: serde_json::Value = serde_json::from_slice(
+            json_request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json_body["client_secret"], "client-secret");
+        assert_eq!(json_body["client_id"], "client-id");
+
+        let public_config = OAuthConfig {
+            client_id: Some("public-client".to_owned()),
+            token_request_encoding: TokenRequestEncoding::PublicClient,
+            ..OAuthConfig::default()
+        };
+        let public_request = build_request(
+            &public_config,
+            vec![("grant_type".to_owned(), "refresh_token".to_owned())],
+        );
+        let public_fields = token_fields(&public_request);
+        assert!(public_fields.contains(&("client_id".to_owned(), "public-client".to_owned())));
+        assert!(!public_fields.iter().any(|(key, _)| key == "client_secret"));
+        assert!(
+            token_request(
+                reqwest::Client::new().post("https://auth.example.test/token"),
+                &OAuthConfig {
+                    client_secret: Some("must-not-be-ignored".to_owned()),
+                    ..public_config
+                },
+                Vec::new(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn token_request_rejects_duplicate_reserved_or_control_character_fields() {
+        let config = OAuthConfig::default();
+        for fields in [
+            vec![
+                ("grant_type".to_owned(), "first".to_owned()),
+                ("grant_type".to_owned(), "second".to_owned()),
+            ],
+            vec![("client_secret".to_owned(), "caller-controlled".to_owned())],
+            vec![("grant_type".to_owned(), "refresh\ntoken".to_owned())],
+        ] {
+            assert!(
+                token_request(
+                    reqwest::Client::new().post("https://auth.example.test/token"),
+                    &config,
+                    fields,
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn endpoint_urls_require_https_or_loopback_without_embedded_credentials() {

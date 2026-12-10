@@ -80,6 +80,32 @@ pub struct ComboInput {
     pub targets: Vec<ComboTarget>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenRequestEncoding {
+    #[default]
+    Form,
+    Basic,
+    Json,
+    PublicClient,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum OAuthRefreshStatus {
+    Transient {
+        failures: u8,
+        next_retry_at: DateTime<Utc>,
+        reason_code: String,
+        classifier_version: u8,
+    },
+    ReauthRequired {
+        failed_at: DateTime<Utc>,
+        reason_code: String,
+        classifier_version: u8,
+    },
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct OAuthConfig {
@@ -92,6 +118,8 @@ pub struct OAuthConfig {
     pub redirect_uri: Option<String>,
     pub scope: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub token_request_encoding: TokenRequestEncoding,
+    pub refresh_status: Option<OAuthRefreshStatus>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -3,12 +3,14 @@ use crate::{
         AccountInput, AccountSelectionInput, AccountSummary, ApiFormat, AppConfig, BudgetInput,
         ClientApiAccountRef, ClientApiEndpoint, ClientApiKey, ComboInput, ComboStrategy,
         ComboTarget, CredentialAccount, ModelCapability, ModelCombo, ModelMapping, OAuthConfig,
-        Provider, ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput, Tier,
+        OAuthRefreshStatus, Provider, ProviderBudgetInput, ProviderInput, ProviderSummary,
+        SettingsInput, Tier, TokenRequestEncoding,
     },
     images, json_schema, network,
     oauth::{
-        CALLBACK_PATH, FLOW_TTL, PendingOAuth, build_authorization_url, parse_callback_query,
-        pkce_challenge, validate_callback_host, validate_endpoint, validate_redirect_uri,
+        CALLBACK_PATH, FLOW_TTL, PendingOAuth, RefreshDisposition, RefreshFailureClassification,
+        build_authorization_url, classify_refresh_failure, parse_callback_query, pkce_challenge,
+        validate_callback_host, validate_endpoint, validate_redirect_uri,
     },
     quota::retry_after_delay,
     store::{ApiRequestAccess, AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
@@ -42,6 +44,32 @@ use uuid::Uuid;
 
 const MAX_STRUCTURED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_TIMEOUT_SECONDS: u64 = 1_800;
+const OAUTH_REFRESH_CLASSIFIER_VERSION: u8 = 1;
+
+#[derive(Debug)]
+struct OAuthRefreshError {
+    message: String,
+    classification: Option<RefreshFailureClassification>,
+}
+
+impl OAuthRefreshError {
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            classification: None,
+        }
+    }
+
+    fn classified(
+        message: impl Into<String>,
+        classification: RefreshFailureClassification,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            classification: Some(classification),
+        }
+    }
+}
 
 pub fn app(state: AppState) -> Router {
     Router::new()
@@ -1709,6 +1737,25 @@ fn validate_oauth_config(config: Option<&OAuthConfig>) -> Result<(), String> {
                 "{label} is too long or contains control characters"
             ));
         }
+    }
+    match config.token_request_encoding {
+        TokenRequestEncoding::Basic
+            if config.client_id.as_deref().is_none_or(str::is_empty)
+                || config.client_secret.as_deref().is_none_or(str::is_empty) =>
+        {
+            return Err(
+                "OAuth Basic token authentication requires a client ID and secret".to_owned(),
+            );
+        }
+        TokenRequestEncoding::PublicClient
+            if config
+                .client_secret
+                .as_deref()
+                .is_some_and(|value| !value.is_empty()) =>
+        {
+            return Err("Public-client OAuth cannot include a client secret".to_owned());
+        }
+        _ => {}
     }
     let flow_started = config.authorization_url.is_some()
         || config.redirect_uri.is_some()
@@ -4672,7 +4719,21 @@ async fn credential_for_account(
         credential_provider.api_key = account.api_key.clone();
         credential_provider.oauth = account.oauth.clone();
     }
-    let (credential_provider, token) = credential_for_single(credential_provider).await?;
+    let (credential_provider, token) = match credential_for_single(credential_provider).await {
+        Ok(result) => result,
+        Err(failure) => {
+            if failure.classification.is_some_and(|classification| {
+                matches!(
+                    classification.disposition,
+                    RefreshDisposition::Terminal | RefreshDisposition::Transient
+                )
+            }) {
+                persist_oauth_refresh_failure(state, &provider.id, account.clone(), &failure)
+                    .await?;
+            }
+            return Err(failure.message);
+        }
+    };
     let changed = account.api_key != credential_provider.api_key
         || account
             .oauth
@@ -4694,7 +4755,15 @@ async fn credential_for_account(
             != credential_provider
                 .oauth
                 .as_ref()
-                .and_then(|o| o.expires_at);
+                .and_then(|o| o.expires_at)
+        || account
+            .oauth
+            .as_ref()
+            .and_then(|o| o.refresh_status.as_ref())
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|o| o.refresh_status.as_ref());
     if changed {
         account.api_key = credential_provider.api_key;
         account.oauth = credential_provider.oauth;
@@ -4711,6 +4780,17 @@ async fn credential_for_account(
 
 fn oauth_needs_refresh(oauth: Option<&OAuthConfig>) -> bool {
     oauth.is_some_and(|oauth| {
+        if let Some(status) = oauth.refresh_status.as_ref() {
+            match status {
+                OAuthRefreshStatus::ReauthRequired { .. } => return false,
+                OAuthRefreshStatus::Transient { next_retry_at, .. }
+                    if *next_retry_at > Utc::now() =>
+                {
+                    return false;
+                }
+                OAuthRefreshStatus::Transient { .. } => {}
+            }
+        }
         oauth
             .refresh_token
             .as_deref()
@@ -4739,44 +4819,51 @@ async fn latest_credential_account(
     Some((provider, account))
 }
 
-async fn refresh_oauth(oauth: OAuthConfig) -> Result<OAuthConfig, String> {
+async fn refresh_oauth(oauth: OAuthConfig) -> Result<OAuthConfig, OAuthRefreshError> {
     let token_url = oauth
         .token_url
         .as_deref()
-        .ok_or("OAuth token URL is not configured")?;
-    let parsed_token_url =
-        validate_endpoint(token_url).map_err(|_| "OAuth token URL must use HTTPS or localhost")?;
+        .ok_or_else(|| OAuthRefreshError::other("OAuth token URL is not configured"))?;
+    let parsed_token_url = validate_endpoint(token_url)
+        .map_err(|_| OAuthRefreshError::other("OAuth token URL must use HTTPS or localhost"))?;
     if parsed_token_url.query().is_some() {
-        return Err("OAuth token URL must not contain a query string".to_owned());
+        return Err(OAuthRefreshError::other(
+            "OAuth token URL must not contain a query string",
+        ));
     }
     let refresh_token = oauth
         .refresh_token
         .as_deref()
-        .ok_or("OAuth refresh token is missing")?;
-    let mut form = vec![
-        ("grant_type", "refresh_token".to_owned()),
-        ("refresh_token", refresh_token.to_owned()),
-    ];
-    if let Some(value) = oauth.client_id.as_deref() {
-        form.push(("client_id", value.to_owned()));
-    }
-    if let Some(value) = oauth.client_secret.as_deref() {
-        form.push(("client_secret", value.to_owned()));
-    }
+        .ok_or_else(|| OAuthRefreshError::other("OAuth refresh token is missing"))?;
     let (client, parsed_token_url) =
         network::prepare_client(parsed_token_url.as_str(), Duration::from_secs(15))
             .await
-            .map_err(|_| "OAuth token endpoint is blocked or unavailable".to_owned())?;
-    let response = client
-        .post(parsed_token_url)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|_| "OAuth token refresh request failed".to_owned())?;
+            .map_err(|_| {
+                OAuthRefreshError::other("OAuth token endpoint is blocked or unavailable")
+            })?;
+    let request = crate::oauth::token_request(
+        client.post(parsed_token_url),
+        &oauth,
+        vec![
+            ("grant_type".to_owned(), "refresh_token".to_owned()),
+            ("refresh_token".to_owned(), refresh_token.to_owned()),
+        ],
+    )
+    .map_err(OAuthRefreshError::other)?;
+    let response = request.send().await.map_err(|_| {
+        OAuthRefreshError::classified(
+            "OAuth token refresh request failed",
+            classify_refresh_failure(None, &[]),
+        )
+    })?;
     if !response.status().is_success() {
-        return Err(format!(
-            "OAuth token refresh returned HTTP {}",
-            response.status().as_u16()
+        let status = response.status().as_u16();
+        let body = bounded_oauth_error_body(response, 16 * 1024).await;
+        let classification =
+            classify_refresh_failure(Some(status), body.as_deref().unwrap_or_default());
+        return Err(OAuthRefreshError::classified(
+            format!("OAuth token refresh returned HTTP {status}"),
+            classification,
         ));
     }
     const TOKEN_RESPONSE_LIMIT: usize = 1_048_576;
@@ -4784,27 +4871,37 @@ async fn refresh_oauth(oauth: OAuthConfig) -> Result<OAuthConfig, String> {
         .content_length()
         .is_some_and(|length| length > TOKEN_RESPONSE_LIMIT as u64)
     {
-        return Err("OAuth token refresh response is too large".to_owned());
+        return Err(OAuthRefreshError::other(
+            "OAuth token refresh response is too large",
+        ));
     }
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|_| "OAuth token refresh response could not be read".to_owned())?;
+        let chunk = chunk.map_err(|_| {
+            OAuthRefreshError::classified(
+                "OAuth token refresh response could not be read",
+                classify_refresh_failure(None, &[]),
+            )
+        })?;
         if bytes.len().saturating_add(chunk.len()) > TOKEN_RESPONSE_LIMIT {
-            return Err("OAuth token refresh response is too large".to_owned());
+            return Err(OAuthRefreshError::other(
+                "OAuth token refresh response is too large",
+            ));
         }
         bytes.extend_from_slice(&chunk);
     }
     let body: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "OAuth token refresh returned invalid JSON".to_owned())?;
+        .map_err(|_| OAuthRefreshError::other("OAuth token refresh returned invalid JSON"))?;
     let access = body
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| {
             !token.is_empty() && token.len() <= 16_384 && !token.chars().any(char::is_control)
         })
-        .ok_or("OAuth refresh response has no valid access_token")?
+        .ok_or_else(|| {
+            OAuthRefreshError::other("OAuth refresh response has no valid access_token")
+        })?
         .to_owned();
     let expires_at = body
         .get("expires_in")
@@ -4814,12 +4911,86 @@ async fn refresh_oauth(oauth: OAuthConfig) -> Result<OAuthConfig, String> {
     updated.access_token = Some(access);
     if let Some(token) = body.get("refresh_token").and_then(Value::as_str) {
         if token.is_empty() || token.len() > 16_384 || token.chars().any(char::is_control) {
-            return Err("OAuth refresh response has an invalid refresh_token".to_owned());
+            return Err(OAuthRefreshError::other(
+                "OAuth refresh response has an invalid refresh_token",
+            ));
         }
         updated.refresh_token = Some(token.to_owned());
     }
     updated.expires_at = expires_at;
+    updated.refresh_status = None;
     Ok(updated)
+}
+
+async fn bounded_oauth_error_body(response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return None;
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
+
+async fn persist_oauth_refresh_failure(
+    state: &AppState,
+    provider_id: &str,
+    mut account: CredentialAccount,
+    failure: &OAuthRefreshError,
+) -> Result<(), String> {
+    let Some(classification) = failure.classification else {
+        return Ok(());
+    };
+    let Some(oauth) = account.oauth.as_mut() else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    oauth.refresh_status = match classification.disposition {
+        RefreshDisposition::Terminal => {
+            oauth.access_token = None;
+            oauth.refresh_token = None;
+            oauth.expires_at = None;
+            Some(OAuthRefreshStatus::ReauthRequired {
+                failed_at: now,
+                reason_code: classification.reason_code.to_owned(),
+                classifier_version: OAUTH_REFRESH_CLASSIFIER_VERSION,
+            })
+        }
+        RefreshDisposition::Transient => {
+            let previous_failures = match oauth.refresh_status.as_ref() {
+                Some(OAuthRefreshStatus::Transient { failures, .. }) => *failures,
+                _ => 0,
+            };
+            let failures = previous_failures.saturating_add(1).min(16);
+            let delay_seconds = 2_u64
+                .saturating_pow(u32::from(failures.saturating_sub(1)))
+                .min(300);
+            Some(OAuthRefreshStatus::Transient {
+                failures,
+                next_retry_at: now + ChronoDuration::seconds(delay_seconds as i64),
+                reason_code: classification.reason_code.to_owned(),
+                classifier_version: OAUTH_REFRESH_CLASSIFIER_VERSION,
+            })
+        }
+        RefreshDisposition::Other => return Ok(()),
+    };
+    let replaced = state
+        .replace_account(provider_id, account)
+        .await
+        .map_err(|_| "Could not persist OAuth refresh status".to_owned())?;
+    if !replaced {
+        return Err("Could not persist OAuth refresh status".to_owned());
+    }
+    Ok(())
 }
 
 async fn refresh_account_after_rejection(
@@ -4855,10 +5026,33 @@ async fn refresh_account_after_rejection(
         {
             return Err("OAuth refresh token is missing".to_owned());
         }
-        oauth.expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        let expired_at = Utc::now() - ChronoDuration::seconds(1);
+        oauth.expires_at = Some(expired_at);
+        if let Some(oauth) = current_account.oauth.as_mut() {
+            oauth.expires_at = Some(expired_at);
+        }
     }
 
-    let (credential_provider, token) = credential_for_single(credential_provider).await?;
+    let (credential_provider, token) = match credential_for_single(credential_provider).await {
+        Ok(result) => result,
+        Err(failure) => {
+            if failure.classification.is_some_and(|classification| {
+                matches!(
+                    classification.disposition,
+                    RefreshDisposition::Terminal | RefreshDisposition::Transient
+                )
+            }) {
+                persist_oauth_refresh_failure(
+                    state,
+                    &provider.id,
+                    current_account.clone(),
+                    &failure,
+                )
+                .await?;
+            }
+            return Err(failure.message);
+        }
+    };
     let changed = current_account.api_key != credential_provider.api_key
         || current_account
             .oauth
@@ -4883,7 +5077,15 @@ async fn refresh_account_after_rejection(
             != credential_provider
                 .oauth
                 .as_ref()
-                .and_then(|oauth| oauth.expires_at);
+                .and_then(|oauth| oauth.expires_at)
+        || current_account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.refresh_status.as_ref())
+            != credential_provider
+                .oauth
+                .as_ref()
+                .and_then(|oauth| oauth.refresh_status.as_ref());
     if changed {
         current_account.api_key = credential_provider.api_key;
         current_account.oauth = credential_provider.oauth;
@@ -4898,12 +5100,14 @@ async fn refresh_account_after_rejection(
     Ok((current_account, token))
 }
 
-async fn credential_for_single(mut provider: Provider) -> Result<(Provider, String), String> {
+async fn credential_for_single(
+    mut provider: Provider,
+) -> Result<(Provider, String), OAuthRefreshError> {
     if oauth_needs_refresh(provider.oauth.as_ref()) {
         let oauth = provider
             .oauth
             .clone()
-            .ok_or("OAuth credentials are missing")?;
+            .ok_or_else(|| OAuthRefreshError::other("OAuth credentials are missing"))?;
         provider.oauth = Some(refresh_oauth(oauth).await?);
     }
     let token = provider
@@ -4919,6 +5123,25 @@ async fn credential_for_single(mut provider: Provider) -> Result<(Provider, Stri
         .or_else(|| provider.api_key.clone())
         .unwrap_or_default();
     if token.is_empty()
+        && let Some(status) = provider
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.refresh_status.as_ref())
+    {
+        match status {
+            OAuthRefreshStatus::ReauthRequired { .. } => {
+                return Err(OAuthRefreshError::other(
+                    "OAuth account requires re-authentication",
+                ));
+            }
+            OAuthRefreshStatus::Transient { .. } => {
+                return Err(OAuthRefreshError::other(
+                    "OAuth refresh is temporarily unavailable; retry later",
+                ));
+            }
+        }
+    }
+    if token.is_empty()
         && provider.oauth.as_ref().is_some_and(|oauth| {
             oauth
                 .access_token
@@ -4929,7 +5152,9 @@ async fn credential_for_single(mut provider: Provider) -> Result<(Provider, Stri
                     .is_some_and(|expiry| expiry <= Utc::now() + ChronoDuration::seconds(60))
         })
     {
-        return Err("OAuth access token expired and no refresh token is available".to_owned());
+        return Err(OAuthRefreshError::other(
+            "OAuth access token expired and no refresh token is available",
+        ));
     }
     if token.is_empty()
         && provider.oauth.as_ref().is_some_and(|oauth| {
@@ -4939,9 +5164,9 @@ async fn credential_for_single(mut provider: Provider) -> Result<(Provider, Stri
                 .is_some_and(|value| !value.is_empty())
         })
     {
-        return Err(
-            "OAuth authorization has not been completed or the access token expired".to_owned(),
-        );
+        return Err(OAuthRefreshError::other(
+            "OAuth authorization has not been completed or the access token expired",
+        ));
     }
     Ok((provider, token))
 }
@@ -5616,6 +5841,10 @@ async fn oauth_callback(
     let Some(code) = params.code else {
         return oauth_callback_error(StatusCode::BAD_REQUEST);
     };
+    let refresh_lock = state
+        .oauth_refresh_lock(&pending_flow.provider_id, &pending_flow.account_id)
+        .await;
+    let _refresh_guard = refresh_lock.lock().await;
     let Some(mut provider) = state.find_provider(&pending_flow.provider_id).await else {
         return oauth_callback_error(StatusCode::BAD_REQUEST);
     };
@@ -5644,23 +5873,23 @@ async fn oauth_callback(
         .redirect_uri
         .as_deref()
         .unwrap_or_default();
-    let client_id = pending_flow.config.client_id.as_deref().unwrap_or_default();
-    let mut form = vec![
-        ("grant_type", "authorization_code".to_owned()),
-        ("code", code),
-        ("redirect_uri", redirect_uri.to_owned()),
-        ("client_id", client_id.to_owned()),
-        ("code_verifier", pending_flow.code_verifier),
+    let fields = vec![
+        ("grant_type".to_owned(), "authorization_code".to_owned()),
+        ("code".to_owned(), code),
+        ("redirect_uri".to_owned(), redirect_uri.to_owned()),
+        ("code_verifier".to_owned(), pending_flow.code_verifier),
     ];
-    if let Some(client_secret) = pending_flow.config.client_secret.as_deref() {
-        form.push(("client_secret", client_secret.to_owned()));
-    }
     let (client, token_url) =
         match network::prepare_client(token_url.as_str(), Duration::from_secs(15)).await {
             Ok(prepared) => prepared,
             Err(_) => return oauth_callback_error(StatusCode::BAD_GATEWAY),
         };
-    let response = match client.post(token_url).form(&form).send().await {
+    let request =
+        match crate::oauth::token_request(client.post(token_url), &pending_flow.config, fields) {
+            Ok(request) => request,
+            Err(_) => return oauth_callback_error(StatusCode::BAD_REQUEST),
+        };
+    let response = match request.send().await {
         Ok(response) if response.status().is_success() => response,
         _ => return oauth_callback_error(StatusCode::BAD_GATEWAY),
     };
@@ -5705,6 +5934,7 @@ async fn oauth_callback(
     } else {
         updated.expires_at = None;
     }
+    updated.refresh_status = None;
     account.oauth = Some(updated);
     provider.materialize_legacy_account();
     let Some(stored) = provider
@@ -5728,6 +5958,7 @@ fn same_oauth_setup(current: &OAuthConfig, pending: &OAuthConfig) -> bool {
         && current.client_secret == pending.client_secret
         && current.redirect_uri == pending.redirect_uri
         && current.scope == pending.scope
+        && current.token_request_encoding == pending.token_request_encoding
 }
 
 fn oauth_callback_success() -> Response {
@@ -5785,7 +6016,7 @@ mod tests {
     use super::*;
     use crate::config::{
         ApiFormat, AppConfig, ComboStrategy, ComboTarget, ModelCombo, ModelMapping, OAuthConfig,
-        Provider, Tier,
+        Provider, Tier, TokenRequestEncoding,
     };
     use axum::extract::Form;
     use std::time::Duration;
@@ -6000,6 +6231,62 @@ mod tests {
         }))
     }
 
+    #[derive(Clone, Debug)]
+    struct CapturedOAuthTokenRequest {
+        content_type: Option<String>,
+        authorization: Option<String>,
+        body: String,
+    }
+
+    #[derive(Clone)]
+    struct OAuthTokenCaptureState {
+        requests: Arc<Mutex<Vec<CapturedOAuthTokenRequest>>>,
+    }
+
+    async fn capture_oauth_token_request(
+        State(mock): State<OAuthTokenCaptureState>,
+        headers: HeaderMap,
+        body: bytes::Bytes,
+    ) -> Response {
+        let request = CapturedOAuthTokenRequest {
+            content_type: headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            authorization: headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            body: String::from_utf8_lossy(&body).into_owned(),
+        };
+        let response_index = {
+            let mut requests = mock.requests.lock().unwrap();
+            requests.push(request);
+            requests.len()
+        };
+        Json(json!({
+            "access_token":format!("captured-access-{response_index}"),
+            "refresh_token":format!("captured-refresh-{response_index}"),
+            "expires_in":3600,
+            "token_type":"Bearer"
+        }))
+        .into_response()
+    }
+
+    fn captured_oauth_fields(request: &CapturedOAuthTokenRequest) -> HashMap<String, String> {
+        if request
+            .content_type
+            .as_deref()
+            .is_some_and(|value| value.starts_with("application/json"))
+        {
+            serde_json::from_str(&request.body).unwrap()
+        } else {
+            url::form_urlencoded::parse(request.body.as_bytes())
+                .into_owned()
+                .collect()
+        }
+    }
+
     #[derive(Clone)]
     struct ModelsMockState {
         authorization: Arc<Mutex<Option<String>>>,
@@ -6192,11 +6479,12 @@ mod tests {
         tokio::time::sleep(mock.refresh_delay).await;
         let status = *mock.refresh_status.lock().unwrap();
         if !status.is_success() {
-            return (
-                status,
-                Json(json!({"error":{"message":"refresh rejected"}})),
-            )
-                .into_response();
+            let error = if status == StatusCode::BAD_REQUEST {
+                json!({"error":"invalid_grant"})
+            } else {
+                json!({"error":{"message":"refresh rejected"}})
+            };
+            return (status, Json(error)).into_response();
         }
         Json(json!({
             "access_token":"rotated-access-token",
@@ -8895,10 +9183,19 @@ mod tests {
         let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
         let config_path =
             std::env::temp_dir().join(format!("d-router-oauth-{}.json", Uuid::new_v4()));
-        let state = AppState::test_with_config(
-            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token")),
-            config_path.clone(),
-        );
+        let mut config =
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token"));
+        config.providers[0].accounts[0]
+            .oauth
+            .as_mut()
+            .unwrap()
+            .refresh_status = Some(crate::config::OAuthRefreshStatus::Transient {
+            failures: 1,
+            next_retry_at: Utc::now() - ChronoDuration::seconds(1),
+            reason_code: "upstream_unavailable".to_owned(),
+            classifier_version: 1,
+        });
+        let state = AppState::test_with_config(config, config_path.clone());
         let response = app(state.clone())
             .oneshot(json_request(
                 "POST",
@@ -8928,6 +9225,7 @@ mod tests {
         let config = state.config_snapshot().await;
         let oauth = config.providers[0].accounts[0].oauth.as_ref().unwrap();
         assert_eq!(oauth.access_token.as_deref(), Some("rotated-access-token"));
+        assert!(oauth.refresh_status.is_none());
         assert_eq!(
             oauth.refresh_token.as_deref(),
             Some("rotated-refresh-token")
@@ -8943,6 +9241,7 @@ mod tests {
             persisted_oauth.refresh_token.as_deref(),
             Some("rotated-refresh-token")
         );
+        assert!(persisted_oauth.refresh_status.is_none());
         std::fs::remove_file(config_path).unwrap();
         upstream.abort();
     }
@@ -13257,6 +13556,409 @@ mod tests {
         mock_server.abort();
         let _ = std::fs::remove_file(config_path);
     }
+
+    #[tokio::test]
+    async fn oauth_token_encodings_work_for_callback_and_refresh() {
+        let capture = OAuthTokenCaptureState {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_state = capture.clone();
+        let mock_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/token", post(capture_oauth_token_request))
+                    .with_state(mock_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let modes = [
+            (
+                TokenRequestEncoding::Form,
+                "client-test",
+                Some("client-secret"),
+            ),
+            (
+                TokenRequestEncoding::Basic,
+                "client-test",
+                Some("client-secret"),
+            ),
+            (
+                TokenRequestEncoding::Json,
+                "client-test",
+                Some("client-secret"),
+            ),
+            (TokenRequestEncoding::PublicClient, "public-client", None),
+        ];
+        for (index, (encoding, client_id, client_secret)) in modes.into_iter().enumerate() {
+            let provider_id = format!("oauth-encoding-{index}");
+            let provider = Provider {
+                id: provider_id.clone(),
+                name: "OAuth encoding mock".to_owned(),
+                base_url: "http://127.0.0.1:1/v1".to_owned(),
+                format: ApiFormat::OpenAi,
+                tier: Tier::Subscription,
+                priority: 0,
+                enabled: true,
+                models: Vec::new(),
+                api_key: None,
+                oauth: Some(OAuthConfig {
+                    authorization_url: Some(format!("http://{mock_addr}/authorize")),
+                    token_url: Some(format!("http://{mock_addr}/token")),
+                    client_id: Some(client_id.to_owned()),
+                    client_secret: client_secret.map(str::to_owned),
+                    redirect_uri: Some("http://127.0.0.1:20128/oauth/callback".to_owned()),
+                    token_request_encoding: encoding,
+                    ..OAuthConfig::default()
+                }),
+                accounts: Vec::new(),
+                account_selection: crate::config::AccountSelection::RoundRobin,
+                monthly_budget_usd: None,
+            };
+            let config_path = std::env::temp_dir().join(format!(
+                "d-router-oauth-encoding-{index}-{}.json",
+                Uuid::new_v4()
+            ));
+            let state = AppState::test_with_config(
+                AppConfig {
+                    providers: vec![provider],
+                    ..AppConfig::default()
+                },
+                config_path.clone(),
+            );
+            let start = app(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start.status(), StatusCode::OK);
+            let start_json = response_json(start).await;
+            let authorization_url =
+                Url::parse(start_json["authorization_url"].as_str().unwrap()).unwrap();
+            let state_value = authorization_url
+                .query_pairs()
+                .find(|(key, _)| key == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            let challenge = authorization_url
+                .query_pairs()
+                .find(|(key, _)| key == "code_challenge")
+                .unwrap()
+                .1
+                .into_owned();
+            let callback_uri = format!("/oauth/callback?code=mock-code&state={state_value}");
+            let callback = app(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(&callback_uri)
+                        .header(header::HOST, "127.0.0.1:20128")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+
+            let callback_request = capture.requests.lock().unwrap()[index * 2].clone();
+            let callback_fields = captured_oauth_fields(&callback_request);
+            assert_eq!(
+                callback_fields.get("grant_type").map(String::as_str),
+                Some("authorization_code")
+            );
+            assert_eq!(
+                callback_fields.get("code").map(String::as_str),
+                Some("mock-code")
+            );
+            let verifier = callback_fields.get("code_verifier").unwrap();
+            assert_eq!(pkce_challenge(verifier), challenge);
+            assert_eq!(
+                callback_fields.get("redirect_uri").map(String::as_str),
+                Some("http://127.0.0.1:20128/oauth/callback")
+            );
+            assert_captured_oauth_encoding(
+                &callback_request,
+                &callback_fields,
+                encoding,
+                client_id,
+                client_secret,
+            );
+
+            let stored_provider = state.find_provider(&provider_id).await.unwrap();
+            let mut account = stored_provider.credential_accounts().remove(0);
+            account.oauth.as_mut().unwrap().expires_at =
+                Some(Utc::now() - ChronoDuration::seconds(1));
+            assert!(
+                state
+                    .replace_account(&provider_id, account.clone())
+                    .await
+                    .unwrap()
+            );
+            let stored_provider = state.find_provider(&provider_id).await.unwrap();
+            let account = stored_provider.credential_accounts().remove(0);
+            let (_, _, access_token) = credential_for_account(&state, stored_provider, account)
+                .await
+                .unwrap();
+            assert_eq!(access_token, format!("captured-access-{}", index * 2 + 2));
+
+            let requests = capture.requests.lock().unwrap().clone();
+            let refresh_request = &requests[index * 2 + 1];
+            let refresh_fields = captured_oauth_fields(refresh_request);
+            assert_eq!(
+                refresh_fields.get("grant_type").map(String::as_str),
+                Some("refresh_token")
+            );
+            let expected_refresh_token = format!("captured-refresh-{}", index * 2 + 1);
+            assert_eq!(
+                refresh_fields.get("refresh_token").map(String::as_str),
+                Some(expected_refresh_token.as_str())
+            );
+            assert_captured_oauth_encoding(
+                refresh_request,
+                &refresh_fields,
+                encoding,
+                client_id,
+                client_secret,
+            );
+            let _ = std::fs::remove_file(config_path);
+        }
+        mock_server.abort();
+    }
+
+    fn assert_captured_oauth_encoding(
+        request: &CapturedOAuthTokenRequest,
+        fields: &HashMap<String, String>,
+        encoding: TokenRequestEncoding,
+        client_id: &str,
+        client_secret: Option<&str>,
+    ) {
+        let content_type = request.content_type.as_deref().unwrap_or_default();
+        match encoding {
+            TokenRequestEncoding::Form => {
+                assert!(content_type.starts_with("application/x-www-form-urlencoded"));
+                assert_eq!(request.authorization, None);
+                assert_eq!(fields.get("client_id").map(String::as_str), Some(client_id));
+                assert_eq!(
+                    fields.get("client_secret").map(String::as_str),
+                    client_secret
+                );
+            }
+            TokenRequestEncoding::Basic => {
+                use base64::Engine;
+                assert!(content_type.starts_with("application/x-www-form-urlencoded"));
+                let credentials = format!("{client_id}:{}", client_secret.unwrap());
+                let expected = format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(credentials)
+                );
+                assert_eq!(request.authorization.as_deref(), Some(expected.as_str()));
+                assert!(!fields.contains_key("client_id"));
+                assert!(!fields.contains_key("client_secret"));
+            }
+            TokenRequestEncoding::Json => {
+                assert!(content_type.starts_with("application/json"));
+                assert_eq!(request.authorization, None);
+                assert_eq!(fields.get("client_id").map(String::as_str), Some(client_id));
+                assert_eq!(
+                    fields.get("client_secret").map(String::as_str),
+                    client_secret
+                );
+            }
+            TokenRequestEncoding::PublicClient => {
+                assert!(content_type.starts_with("application/x-www-form-urlencoded"));
+                assert_eq!(request.authorization, None);
+                assert_eq!(fields.get("client_id").map(String::as_str), Some(client_id));
+                assert!(!fields.contains_key("client_secret"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_oauth_refresh_failure_persists_reauth_state_across_reload() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::BAD_REQUEST)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let mut config =
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token"));
+        config.providers[0].accounts[0]
+            .oauth
+            .as_mut()
+            .unwrap()
+            .expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-terminal-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(config, config_path.clone());
+        let provider = state.find_provider("oauth-provider").await.unwrap();
+        let account = provider.credential_accounts().remove(0);
+        assert!(
+            credential_for_account(&state, provider, account)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let stored_oauth = persisted.providers[0].credential_accounts()[0]
+            .oauth
+            .clone()
+            .unwrap();
+        assert!(stored_oauth.access_token.is_none());
+        assert!(stored_oauth.refresh_token.is_none());
+        assert!(matches!(
+            stored_oauth.refresh_status,
+            Some(crate::config::OAuthRefreshStatus::ReauthRequired {
+                ref reason_code,
+                ..
+            }) if reason_code == "invalid_grant"
+        ));
+
+        let reloaded_state = AppState::test_with_config(persisted, config_path.clone());
+        let provider = reloaded_state
+            .find_provider("oauth-provider")
+            .await
+            .unwrap();
+        let account = provider.credential_accounts().remove(0);
+        assert!(
+            credential_for_account(&reloaded_state, provider, account)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let _ = std::fs::remove_file(config_path);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn transient_oauth_refresh_failure_persists_cooldown_and_bounded_backoff() {
+        let mock = OAuthRefreshMockState {
+            access_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_tokens: Arc::new(Mutex::new(Vec::new())),
+            refresh_status: Arc::new(Mutex::new(StatusCode::SERVICE_UNAVAILABLE)),
+            refresh_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            refresh_delay: Duration::ZERO,
+            reject_rotated_access: false,
+        };
+        let (base_url, upstream) = serve_oauth_refresh_mock(mock.clone()).await;
+        let mut config =
+            oauth_refresh_config(&format!("{base_url}/v1"), &format!("{base_url}/token"));
+        config.providers[0].accounts[0]
+            .oauth
+            .as_mut()
+            .unwrap()
+            .expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-oauth-transient-{}.json", Uuid::new_v4()));
+        let state = AppState::test_with_config(config, config_path.clone());
+        let provider = state.find_provider("oauth-provider").await.unwrap();
+        let account = provider.credential_accounts().remove(0);
+        let (first, concurrent) = tokio::join!(
+            credential_for_account(&state, provider.clone(), account.clone()),
+            credential_for_account(&state, provider, account)
+        );
+        assert!(first.is_err());
+        assert!(concurrent.is_err());
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let reloaded_state = AppState::test_with_config(persisted, config_path.clone());
+        let provider = reloaded_state
+            .find_provider("oauth-provider")
+            .await
+            .unwrap();
+        let mut account = provider.credential_accounts().remove(0);
+        let oauth = account.oauth.as_mut().unwrap();
+        assert!(oauth.access_token.is_some());
+        assert!(oauth.refresh_token.is_some());
+        assert!(matches!(
+            oauth.refresh_status.as_ref(),
+            Some(crate::config::OAuthRefreshStatus::Transient { failures: 1, .. })
+        ));
+        assert!(
+            credential_for_account(&reloaded_state, provider, account.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        if let Some(crate::config::OAuthRefreshStatus::Transient { next_retry_at, .. }) = account
+            .oauth
+            .as_mut()
+            .and_then(|oauth| oauth.refresh_status.as_mut())
+        {
+            *next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        } else {
+            panic!("transient refresh cooldown was not stored");
+        }
+        assert!(
+            reloaded_state
+                .replace_account("oauth-provider", account)
+                .await
+                .unwrap()
+        );
+        let provider = reloaded_state
+            .find_provider("oauth-provider")
+            .await
+            .unwrap();
+        let account = provider.credential_accounts().remove(0);
+        assert!(
+            credential_for_account(&reloaded_state, provider, account)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            mock.refresh_count.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+
+        let persisted: AppConfig =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let persisted_provider = &persisted.providers[0];
+        let persisted_account = persisted_provider.credential_accounts().remove(0);
+        let status = persisted_account
+            .oauth
+            .as_ref()
+            .and_then(|oauth| oauth.refresh_status.as_ref());
+        assert!(matches!(
+            status,
+            Some(crate::config::OAuthRefreshStatus::Transient {
+                failures: 2,
+                next_retry_at,
+                ..
+            }) if *next_retry_at > Utc::now() + ChronoDuration::seconds(1)
+        ));
+        let _ = std::fs::remove_file(config_path);
+        upstream.abort();
+    }
+
     #[tokio::test]
     async fn endpoint_scopes_deny_unlisted_routes_before_upstream_calls() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
