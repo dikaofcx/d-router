@@ -349,6 +349,66 @@ fn openai_tool_choice_to_anthropic(choice: &Value) -> Result<Value, String> {
     }
 }
 
+fn anthropic_message_has_tool_boundary(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("tool_use" | "tool_result")
+                )
+            })
+        })
+}
+
+fn anthropic_content_blocks(content: &Value) -> Option<Vec<Value>> {
+    match content {
+        Value::Array(blocks) => Some(blocks.clone()),
+        Value::String(text) => Some(vec![json!({"type":"text","text":text})]),
+        _ => None,
+    }
+}
+
+fn merge_consecutive_anthropic_messages(messages: Vec<Value>) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let current_has_tool_result = message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            });
+        let can_merge = matches!(role.as_str(), "user" | "assistant")
+            && !current_has_tool_result
+            && merged.last().is_some_and(|previous| {
+                previous.get("role").and_then(Value::as_str) == Some(role.as_str())
+                    && !anthropic_message_has_tool_boundary(previous)
+            });
+        if can_merge
+            && let Some(previous) = merged.last_mut()
+            && let (Some(mut previous_blocks), Some(current_blocks)) = (
+                previous.get("content").and_then(anthropic_content_blocks),
+                message.get("content").and_then(anthropic_content_blocks),
+            )
+        {
+            previous_blocks.extend(current_blocks);
+            previous["content"] = json!(previous_blocks);
+            continue;
+        }
+        merged.push(message);
+    }
+    merged
+}
+
 pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, String> {
     let mut system = Vec::<String>::new();
     let mut messages = Vec::<Value>::new();
@@ -407,6 +467,7 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, 
             }
         }
     }
+    let messages = merge_consecutive_anthropic_messages(messages);
     let tools = input.get("tools").and_then(Value::as_array).map(|tools| tools.iter().filter_map(|tool| {
         let function = tool.get("function")?;
         Some(json!({
@@ -1235,6 +1296,60 @@ mod tests {
         let source = json!({"messages":[{"role":"user","content":"hello"}],"stream":true});
         let converted = openai_to_anthropic_request(&source, "upstream-model").unwrap();
         assert!(converted["stream"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn openai_anthropic_request_merges_adjacent_turns_but_keeps_tool_boundaries() {
+        let converted = openai_to_anthropic_request(
+            &json!({
+                "messages":[
+                    {"role":"user","content":"First part"},
+                    {"role":"user","content":[{"type":"text","text":"Second part"}]},
+                    {"role":"assistant","content":"Searching"},
+                    {"role":"assistant","content":"","tool_calls":[{
+                        "id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}
+                    }]},
+                    {"role":"tool","tool_call_id":"call-1","content":"Found it"},
+                    {"role":"user","content":"Continue"}
+                ]
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"][0]["text"], "First part");
+        assert_eq!(messages[0]["content"][1]["text"], "Second part");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["text"], "Searching");
+        assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+        assert_eq!(messages[3], json!({"role":"user","content":"Continue"}));
+    }
+
+    #[test]
+    fn openai_anthropic_request_does_not_merge_across_an_assistant_tool_use() {
+        let converted = openai_to_anthropic_request(
+            &json!({
+                "messages":[
+                    {"role":"assistant","content":"Calling tool"},
+                    {"role":"assistant","content":"After tool", "tool_calls":[{
+                        "id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}
+                    }]},
+                    {"role":"assistant","content":"Next assistant turn"}
+                ]
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["content"][0]["text"], "Calling tool");
+        assert_eq!(messages[0]["content"][1]["text"], "After tool");
+        assert_eq!(messages[0]["content"][2]["type"], "tool_use");
+        assert_eq!(messages[1]["content"][0]["text"], "Next assistant turn");
     }
 
     #[test]

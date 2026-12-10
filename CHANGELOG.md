@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.13
+
+- Coalesce adjacent same-role user/assistant turns into ordered Anthropic content blocks during OpenAI→Anthropic request translation.
+- Preserve `tool_use` and `tool_result` message boundaries; verified with offline translator unit tests. No provider-live request was made.
+
 ## v0.1.12
 
 - Added strict OpenAI Chat/Responses `tool_choice` translation to Anthropic Messages: `auto`, `none`, `required`, and named function choices map to Anthropic equivalents; allowlisted Anthropic-native choices pass through.
