@@ -226,6 +226,28 @@ impl LocalAdmissionLimiter {
         None
     }
 
+    fn preview_delay(
+        &self,
+        key: &(String, String, String),
+        requests_per_minute: u32,
+        burst: u32,
+        now: Instant,
+    ) -> Option<u64> {
+        if requests_per_minute == 0 {
+            return Some(60);
+        }
+        let limit = requests_per_minute.min(LOCAL_ADMISSION_MAX_RPM);
+        let burst = burst.clamp(1, LOCAL_ADMISSION_MAX_BURST);
+        let interval = Duration::from_nanos(60_000_000_000 / u64::from(limit));
+        let burst_tolerance = interval.saturating_mul(burst.saturating_sub(1));
+        let allow_at = self
+            .buckets
+            .get(key)
+            .and_then(|state| state.theoretical_arrival.checked_sub(burst_tolerance))
+            .unwrap_or(now);
+        (now < allow_at).then(|| ceil_seconds(allow_at.saturating_duration_since(now)).max(1))
+    }
+
     fn remove_account(&mut self, provider_id: &str, account_id: &str) {
         self.buckets
             .retain(|(provider, account, _), _| provider != provider_id || account != account_id);
@@ -750,6 +772,25 @@ impl AppState {
         let requests_per_minute = account.admission_requests_per_minute?;
         self.0.local_admission_limiter.lock().await.admit(
             (
+                provider_id.to_owned(),
+                account.id.clone(),
+                model_alias.to_owned(),
+            ),
+            requests_per_minute,
+            account.admission_burst.unwrap_or(1),
+            Instant::now(),
+        )
+    }
+
+    pub async fn local_admission_delay_preview(
+        &self,
+        provider_id: &str,
+        account: &CredentialAccount,
+        model_alias: &str,
+    ) -> Option<u64> {
+        let requests_per_minute = account.admission_requests_per_minute?;
+        self.0.local_admission_limiter.lock().await.preview_delay(
+            &(
                 provider_id.to_owned(),
                 account.id.clone(),
                 model_alias.to_owned(),
@@ -3142,6 +3183,22 @@ mod tests {
             limiter.admit(("p".into(), "a".into(), "m".into()), 0, 1, start),
             Some(60)
         );
+    }
+
+    #[test]
+    fn local_admission_preview_does_not_consume_a_token() {
+        let mut limiter = LocalAdmissionLimiter::default();
+        let start = Instant::now();
+        let key = (
+            "provider-a".to_owned(),
+            "account-a".to_owned(),
+            "model-a".to_owned(),
+        );
+        assert_eq!(limiter.preview_delay(&key, 60, 1, start), None);
+        assert_eq!(limiter.admit(key.clone(), 60, 1, start), None);
+        assert_eq!(limiter.preview_delay(&key, 60, 1, start), Some(1));
+        assert_eq!(limiter.preview_delay(&key, 60, 1, start), Some(1));
+        assert_eq!(limiter.admit(key, 60, 1, start), Some(1));
     }
 
     #[test]

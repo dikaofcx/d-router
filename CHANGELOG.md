@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.19
+
+- Added combo-only fallback for successful `application/json` Chat responses with no usable completion. OpenAI content/tool/reasoning results and `stop`, `length`, `tool_calls`, or `function_call` finish reasons remain intact; Anthropic uses its text/tool-use and incomplete-stop rules, while Ollama is checked after normalization.
+- Continue only to a distinct, unblocked target when `max_attempts` leaves a slot and a read-only local-admission preview says the next lane is eligible. Otherwise, return the empty success unchanged. Discarded attempts record `empty_response` and reported usage without applying provider/account cooldown; SSE remains on the existing streaming fallback path.
+
 ## v0.1.18
 
 - Added bounded OpenAI Chat/Responses reasoning normalization for Anthropic Messages. Explicit `reasoning_effort` / `reasoning.effort` maps to adaptive thinking and Anthropic effort; `minimal` maps to `low`, `auto` selects adaptive mode, and `none`/`off` request disabled thinking. Explicit Anthropic `thinking` and `output_config.effort` are validated before forwarding; omitted intent leaves requests unchanged.

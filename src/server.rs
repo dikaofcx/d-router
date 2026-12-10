@@ -5836,7 +5836,7 @@ async fn execute_chat_inner(
     let mut blocked_providers = std::collections::HashSet::new();
     let mut blocked_members = std::collections::HashSet::new();
 
-    for (provider, mapping, account) in candidates {
+    for (candidate_index, (provider, mapping, account)) in candidates.iter().cloned().enumerate() {
         if tried >= attempts {
             break;
         }
@@ -6284,6 +6284,11 @@ async fn execute_chat_inner(
                 });
         }
 
+        let application_json_response = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"));
         let parsed: Value = if !stream
             && provider.format == ApiFormat::OpenAi
             && upstream
@@ -6430,6 +6435,13 @@ async fn execute_chat_inner(
             }
         };
         let usage = crate::native_usage::parse_reported_usage(&parsed);
+        let raw_empty_content = application_json_response
+            && is_combo
+            && match provider.format {
+                ApiFormat::OpenAi => zero_usable_openai_chat_response(&parsed),
+                ApiFormat::Anthropic => zero_usable_anthropic_message_response(&parsed),
+                ApiFormat::Ollama => false,
+            };
         let openai_response = match normalize_chat_response_with_tool_limit(
             provider.format,
             parsed,
@@ -6463,6 +6475,63 @@ async fn execute_chat_inner(
         } else {
             openai_response.clone()
         };
+        let empty_content_response = raw_empty_content
+            || (application_json_response
+                && is_combo
+                && provider.format == ApiFormat::Ollama
+                && zero_usable_openai_chat_response(&openai_response));
+        let mut fallback_available = false;
+        if empty_content_response && tried < attempts {
+            let current_member = (provider.id.clone(), mapping.alias.clone());
+            for (next_provider, next_mapping, next_account) in
+                candidates.iter().skip(candidate_index.saturating_add(1))
+            {
+                let next_member = (next_provider.id.clone(), next_mapping.alias.clone());
+                if next_member == current_member
+                    || blocked_providers.contains(&next_provider.id)
+                    || blocked_members.contains(&next_member)
+                {
+                    continue;
+                }
+                if state
+                    .local_admission_delay_preview(
+                        &next_provider.id,
+                        next_account,
+                        &next_mapping.alias,
+                    )
+                    .await
+                    .is_none()
+                {
+                    fallback_available = true;
+                    break;
+                }
+            }
+            if fallback_available {
+                blocked_members.insert(current_member);
+                last_error = format!(
+                    "Provider '{}' returned HTTP {} without usable completion content",
+                    provider.name,
+                    status.as_u16()
+                );
+                last_status = StatusCode::BAD_GATEWAY;
+                last_retry_after_seconds = None;
+                state
+                    .record(event_with_usage(
+                        event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (usage.input_tokens, usage.output_tokens),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("empty_response"),
+                        ),
+                        usage,
+                    ))
+                    .await;
+                continue;
+            }
+        }
         state.mark_account_success(&provider.id, &account.id).await;
         state
             .mark_account_model_success(&provider.id, &account.id, &mapping.alias)
@@ -6843,6 +6912,72 @@ fn normalize_chat_response_with_tool_limit(
             body["model"] = json!(requested_model);
             Ok(body)
         }
+    }
+}
+
+fn zero_usable_openai_chat_response(data: &Value) -> bool {
+    let Some(choices) = data.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(choice) = choices.first().filter(|choice| !choice.is_null()) else {
+        return true;
+    };
+    let message = choice
+        .get("message")
+        .filter(|message| json_value_truthy(message))
+        .or_else(|| choice.get("delta"))
+        .unwrap_or(&Value::Null);
+    let content = message.get("content");
+    let has_content = content.is_some_and(|content| match content {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => false,
+    });
+    let has_tool_calls = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+        || message.get("function_call").is_some_and(json_value_truthy);
+    let has_reasoning = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .is_some_and(|reasoning| !reasoning.trim().is_empty());
+    let normal_finish = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|finish| matches!(finish, "stop" | "length" | "tool_calls" | "function_call"));
+    !has_content && !has_tool_calls && !has_reasoning && !normal_finish
+}
+
+fn zero_usable_anthropic_message_response(data: &Value) -> bool {
+    let Some(content) = data.get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    let has_content = content
+        .iter()
+        .any(|block| match block.get("type").and_then(Value::as_str) {
+            Some("text") => block
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty()),
+            Some("tool_use") => true,
+            _ => false,
+        });
+    let stop_reason = data.get("stop_reason");
+    let stop_reason_empty = stop_reason.is_none_or(|reason| !json_value_truthy(reason));
+    let stop_reason_incomplete = stop_reason
+        .and_then(Value::as_str)
+        .is_some_and(|reason| matches!(reason, "in_progress" | "incomplete"));
+    !has_content && (stop_reason_empty || stop_reason_incomplete)
+}
+
+fn json_value_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
     }
 }
 
@@ -10331,6 +10466,11 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct EmptyJsonMockState {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone)]
     struct FusionMockState {
         calls: Arc<Mutex<Vec<String>>>,
         active: Arc<std::sync::atomic::AtomicUsize>,
@@ -10986,11 +11126,66 @@ mod tests {
             );
         }
         mock_sse_response(
-            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n\
-             data: {\"choices\":[{\"delta\":{\"content\":\"fallback-stream-canary\"},\"finish_reason\":null}]}\n\n\
-             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"fallback-stream-canary\"},\"finish_reason\":null}]\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]\n\n\
              data: [DONE]\n\n",
         )
+    }
+
+    async fn mock_empty_json_provider(
+        State(mock): State<EmptyJsonMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        let prompt = body
+            .pointer("/messages/0/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        mock.calls.lock().unwrap().push(model.clone());
+        let empty = (model == "first-upstream"
+            && matches!(
+                prompt,
+                "fallback"
+                    | "all-empty"
+                    | "normal-empty"
+                    | "reasoning-only"
+                    | "tool-only"
+                    | "direct-empty"
+            ))
+            || (model == "backup-upstream" && prompt == "all-empty");
+        if empty {
+            let (message, finish_reason) = match prompt {
+                "normal-empty" => (json!({"role":"assistant","content":""}), "stop"),
+                "reasoning-only" => (
+                    json!({"role":"assistant","content":"","reasoning_content":"reasoning canary"}),
+                    "incomplete",
+                ),
+                "tool-only" => (
+                    json!({"role":"assistant","content":"","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+                    "incomplete",
+                ),
+                _ => (json!({"role":"assistant","content":""}), "incomplete"),
+            };
+            return Json(json!({
+                "id":"chatcmpl-empty",
+                "object":"chat.completion",
+                "created":1,
+                "model":model,
+                "choices":[{"index":0,"message":message,"finish_reason":finish_reason}],
+                "usage":{"prompt_tokens":2,"completion_tokens":0,"total_tokens":2}
+            }))
+            .into_response();
+        }
+        Json(json!({
+            "id":"chatcmpl-usable",
+            "object":"chat.completion",
+            "created":1,
+            "model":model,
+            "choices":[{"index":0,"message":{"role":"assistant","content":"backup response"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
+        }))
+        .into_response()
     }
 
     async fn mock_fusion_openai(
@@ -16117,6 +16312,252 @@ mod tests {
         assert_eq!(events.len(), 5);
         assert_eq!(events[0].provider, "Streaming primary");
         assert_eq!(events[0].failure_kind, None);
+        upstream.abort();
+    }
+
+    #[test]
+    fn empty_completion_detectors_preserve_normal_finishes_tools_and_reasoning() {
+        assert!(zero_usable_openai_chat_response(&json!({"choices":[]})));
+        assert!(zero_usable_openai_chat_response(&json!({
+            "choices":[{"message":{"content":"  "},"finish_reason":"incomplete"}]
+        })));
+        assert!(!zero_usable_openai_chat_response(&json!({
+            "choices":[{"message":{"content":""},"finish_reason":"stop"}]
+        })));
+        assert!(!zero_usable_openai_chat_response(&json!({
+            "choices":[{"message":{"content":[]},"finish_reason":"length"}]
+        })));
+        assert!(!zero_usable_openai_chat_response(&json!({
+            "choices":[{"message":{"content":"","tool_calls":[{"id":"call-1"}]},"finish_reason":"incomplete"}]
+        })));
+        assert!(!zero_usable_openai_chat_response(&json!({
+            "choices":[{"message":{"content":"","function_call":{}},"finish_reason":"incomplete"}]
+        })));
+        assert!(!zero_usable_openai_chat_response(&json!({
+            "choices":[{"message":{"content":"","reasoning_content":"think"},"finish_reason":"incomplete"}]
+        })));
+
+        assert!(zero_usable_anthropic_message_response(&json!({
+            "content":[],"stop_reason":"incomplete"
+        })));
+        assert!(!zero_usable_anthropic_message_response(&json!({
+            "content":[{"type":"text","text":"hello"}],"stop_reason":"incomplete"
+        })));
+        assert!(!zero_usable_anthropic_message_response(&json!({
+            "content":[{"type":"tool_use","id":"call-1","name":"lookup","input":{}}],"stop_reason":"incomplete"
+        })));
+        assert!(!zero_usable_anthropic_message_response(&json!({
+            "content":[],"stop_reason":"end_turn"
+        })));
+    }
+
+    #[tokio::test]
+    async fn combo_empty_json_falls_back_only_when_a_distinct_target_is_eligible() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn({
+            let calls = calls.clone();
+            async move {
+                axum::serve(
+                    listener,
+                    Router::new()
+                        .route("/v1/chat/completions", post(mock_empty_json_provider))
+                        .with_state(EmptyJsonMockState { calls }),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let base_url = format!("http://{address}/v1");
+        let config = AppConfig {
+            providers: vec![
+                combo_provider(
+                    "p-json-primary",
+                    "JSON primary",
+                    &base_url,
+                    ApiFormat::OpenAi,
+                    "primary",
+                    "first-upstream",
+                ),
+                combo_provider(
+                    "p-json-backup",
+                    "JSON backup",
+                    &base_url,
+                    ApiFormat::OpenAi,
+                    "backup",
+                    "backup-upstream",
+                ),
+            ],
+            combos: vec![ModelCombo {
+                id: "json-combo-id".to_owned(),
+                name: "json-combo".to_owned(),
+                strategy: ComboStrategy::Sequential,
+                targets: vec![
+                    ComboTarget {
+                        provider_id: "p-json-primary".to_owned(),
+                        model_alias: "primary".to_owned(),
+                    },
+                    ComboTarget {
+                        provider_id: "p-json-backup".to_owned(),
+                        model_alias: "backup".to_owned(),
+                    },
+                ],
+            }],
+            max_attempts: 4,
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config.clone(), std::path::PathBuf::new());
+
+        let fallback = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"json-combo","messages":[{"role":"user","content":"fallback"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(fallback).await["choices"][0]["message"]["content"],
+            "backup response"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["first-upstream", "backup-upstream"]
+        );
+        let events = state.recent_events().await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].provider, "JSON backup");
+        assert_eq!(events[0].outcome, "success");
+        assert_eq!(events[1].provider, "JSON primary");
+        assert_eq!(events[1].http_status, Some(StatusCode::OK.as_u16()));
+        assert_eq!(events[1].failure_kind.as_deref(), Some("empty_response"));
+        assert_eq!(events[1].input_tokens, 2);
+        assert!(events[1].input_tokens_reported);
+        assert_eq!(
+            state
+                .provider_runtime_status("p-json-primary")
+                .await
+                .cooldown_remaining_seconds,
+            None
+        );
+
+        calls.lock().unwrap().clear();
+        let all_empty = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"json-combo","messages":[{"role":"user","content":"all-empty"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(all_empty.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(all_empty).await["choices"][0]["message"]["content"],
+            ""
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["first-upstream", "backup-upstream"]
+        );
+        let events = state.recent_events().await;
+        assert_eq!(events[0].provider, "JSON backup");
+        assert_eq!(events[0].outcome, "success");
+        assert_eq!(events[0].failure_kind, None);
+        assert_eq!(events[1].failure_kind.as_deref(), Some("empty_response"));
+
+        for (prompt, expected_content) in [
+            ("normal-empty", ""),
+            ("reasoning-only", ""),
+            ("tool-only", ""),
+        ] {
+            calls.lock().unwrap().clear();
+            let response = app(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    &json!({"model":"json-combo","messages":[{"role":"user","content":prompt}]}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = response_json(response).await;
+            assert_eq!(
+                response["choices"][0]["message"]["content"],
+                expected_content
+            );
+            assert_eq!(*calls.lock().unwrap(), ["first-upstream"]);
+            if prompt == "reasoning-only" {
+                assert_eq!(
+                    response["choices"][0]["message"]["reasoning_content"],
+                    "reasoning canary"
+                );
+            }
+            if prompt == "tool-only" {
+                assert_eq!(
+                    response["choices"][0]["message"]["tool_calls"][0]["id"],
+                    "call-1"
+                );
+            }
+        }
+
+        calls.lock().unwrap().clear();
+        let direct = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"primary","messages":[{"role":"user","content":"direct-empty"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(direct.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(direct).await["choices"][0]["message"]["content"],
+            ""
+        );
+        assert_eq!(*calls.lock().unwrap(), ["first-upstream"]);
+
+        let mut rate_limited_config = config.clone();
+        rate_limited_config.providers[1].accounts = vec![CredentialAccount::legacy(None, None)];
+        rate_limited_config.providers[1].accounts[0].admission_requests_per_minute = Some(0);
+        let rate_limited_state =
+            AppState::test_with_config(rate_limited_config, std::path::PathBuf::new());
+        calls.lock().unwrap().clear();
+        let rate_limited_backup = app(rate_limited_state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"json-combo","messages":[{"role":"user","content":"fallback"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rate_limited_backup.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(rate_limited_backup).await["choices"][0]["message"]["content"],
+            ""
+        );
+        assert_eq!(*calls.lock().unwrap(), ["first-upstream"]);
+
+        let mut one_attempt_config = config;
+        one_attempt_config.max_attempts = 1;
+        let one_attempt_state =
+            AppState::test_with_config(one_attempt_config, std::path::PathBuf::new());
+        calls.lock().unwrap().clear();
+        let no_attempt_slot = app(one_attempt_state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"json-combo","messages":[{"role":"user","content":"fallback"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(no_attempt_slot.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(no_attempt_slot).await["choices"][0]["message"]["content"],
+            ""
+        );
+        assert_eq!(*calls.lock().unwrap(), ["first-upstream"]);
         upstream.abort();
     }
 
