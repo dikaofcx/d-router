@@ -1,8 +1,8 @@
-# Roadmap backlog dan ledger implementasi: 114 fitur D-router
+# Roadmap backlog dan ledger implementasi: 115 fitur D-router
 
 **Status dokumen:** backlog sintesis riset dan catatan implementasi. Entri **implemented in D-router** hanya ditandai setelah implementasi native Rust, tes, dan dokumentasi diverifikasi. Entri berstatus **implemented (upstream 9Router)** adalah perilaku/kontrak yang teramati atau terdokumentasi di upstream dan belum boleh dianggap tersedia di D-router. Entri **documented contract (upstream unwired)** hanya didefinisikan dalam skema upstream, belum terhubung ke runtime. Entri **proposal** adalah usulan/derived untuk D-router dan belum terverifikasi sebagai fitur upstream.
 
-**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 114 ID unik (`f001`–`f114`), P1 11, P2 54, P3 49. Saat ini 20 ID memiliki implementasi native D-router yang terverifikasi, termasuk bounded subsets; angka itu bukan klaim 100+ fitur native yang selesai.
+**Prioritas:** P1 = fondasi awal, P2 = penguatan inti, P3 = perluasan/operasional. **Hitungan saat ini:** 115 ID unik (`f001`–`f115`), P1 11, P2 54, P3 50. Saat ini 21 ID memiliki implementasi native D-router yang terverifikasi, termasuk bounded subsets; angka itu bukan klaim 100+ fitur native yang selesai.
 
 | ID | Fitur / inti | Fase | Status | Sumber primer |
 |---|---|---:|---|---|
@@ -120,6 +120,7 @@
 | f112 | **Known output-budget candidate filtering (rp006 subset)** — Skip a mapping only when its declared output-token cap is below a positive request budget; unknown capacity remains eligible and prompt/context estimation is not included. | P1 | implemented in D-router (Rust, bounded output-limit subset; offline/mock-tested) | [9Router changelog](https://raw.githubusercontent.com/decolua/9router/master/CHANGELOG.md) |
 | f113 | **Ordered generic auth-source descriptor (pa001 subset)** — Allow ordered API-key/OAuth sources, explicit no-auth, and typed header placement without claiming provider-specific OAuth flow or registry parity. | P1 | implemented in D-router (Rust, optional generic-auth subset; offline/mock-tested) | [9Router provider schema](https://raw.githubusercontent.com/decolua/9router/master/open-sse/providers/schema.js) |
 | f114 | **Anthropic Messages token-count estimate** — Expose `POST /v1/messages/count_tokens` with a bounded local character heuristic, existing Anthropic Messages key/model scopes and RPM limits, and CORS preflight; do not contact providers. | P2 | implemented in D-router (Rust, heuristic estimate) | [9Router count_tokens route](https://raw.githubusercontent.com/decolua/9router/master/src/app/api/v1/messages/count_tokens/route.js); [Anthropic API reference](https://platform.claude.com/docs/en/api/messages/count_tokens) |
+| f115 | **Combo fallback on empty streaming responses** — Before a successful response reaches the client, detect a completed HTTP-200 stream with only empty/control metadata and continue to the next combo target; preserve usage-only and unknown streams. | P3 | implemented in D-router (Rust, bounded SSE preflight; mock-tested) | [9Router changelog v0.5.109](https://raw.githubusercontent.com/decolua/9router/master/CHANGELOG.md) |
 
 ## Catatan penggunaan
 

@@ -16,8 +16,9 @@ use crate::{
     quota::retry_after_delay,
     store::{ApiRequestAccess, AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
     streaming::{
-        MAX_RESPONSES_JSON_STREAM_BYTES, StreamMode, relay, relay_legacy, relay_responses,
-        relay_responses_bounded, responses_json_from_sse, track_usage,
+        MAX_RESPONSES_JSON_STREAM_BYTES, SseContentDetector, SseContentSignal, StreamMode, relay,
+        relay_legacy, relay_responses, relay_responses_bounded, responses_json_from_sse,
+        track_usage,
     },
     tool_compaction::compact_tool_results,
     translate::{
@@ -36,19 +37,22 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     net::SocketAddr,
+    pin::Pin,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const MAX_STRUCTURED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_TIMEOUT_SECONDS: u64 = 1_800;
+const MAX_EMPTY_STREAM_PROBE_BYTES: usize = 64 * 1024;
+const EMPTY_STREAM_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const OAUTH_REFRESH_CLASSIFIER_VERSION: u8 = 1;
 
 #[derive(Debug)]
@@ -5806,6 +5810,37 @@ async fn execute_chat_inner(
         }
         if stream {
             let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+            let content_type = upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+            let upstream = match preflight_empty_stream(upstream).await {
+                StreamPreflight::Empty => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_error = format!(
+                        "Provider '{}' returned an empty content stream",
+                        provider.name
+                    );
+                    last_retry_after_seconds = None;
+                    if is_combo {
+                        blocked_members.insert((provider.id.clone(), mapping.alias.clone()));
+                    }
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("empty_stream"),
+                        ))
+                        .await;
+                    continue;
+                }
+                StreamPreflight::Relay(upstream) => upstream,
+            };
             state.mark_account_success(&provider.id, &account.id).await;
             state
                 .mark_account_model_success(&provider.id, &account.id, &mapping.alias)
@@ -5822,12 +5857,7 @@ async fn execute_chat_inner(
                     None,
                 ))
                 .await;
-            let content_type = upstream
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .cloned()
-                .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
-            let tracked = track_usage(upstream.bytes_stream(), {
+            let tracked = track_usage(upstream, {
                 let state = state.clone();
                 let request_id = request_id.clone();
                 let provider_name = provider.name.clone();
@@ -5993,6 +6023,59 @@ async fn execute_chat_inner(
         set_retry_after(&mut response, seconds);
     }
     response
+}
+
+type UpstreamByteStream = Pin<Box<dyn Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>;
+
+enum StreamPreflight {
+    Empty,
+    Relay(UpstreamByteStream),
+}
+
+fn relay_prefetched_stream(
+    prefetched: Vec<Result<bytes::Bytes, reqwest::Error>>,
+    remaining: UpstreamByteStream,
+) -> UpstreamByteStream {
+    Box::pin(futures_util::stream::iter(prefetched).chain(remaining))
+}
+
+async fn preflight_empty_stream(response: reqwest::Response) -> StreamPreflight {
+    let mut upstream: UpstreamByteStream = Box::pin(response.bytes_stream());
+    let mut prefetched = Vec::new();
+    let mut detector = SseContentDetector::default();
+    let mut prefetched_bytes = 0usize;
+    let started = Instant::now();
+
+    loop {
+        let remaining = EMPTY_STREAM_PROBE_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return StreamPreflight::Relay(relay_prefetched_stream(prefetched, upstream));
+        }
+        match tokio::time::timeout(remaining, upstream.next()).await {
+            Err(_) => return StreamPreflight::Relay(relay_prefetched_stream(prefetched, upstream)),
+            Ok(Some(Err(error))) => {
+                prefetched.push(Err(error));
+                return StreamPreflight::Relay(relay_prefetched_stream(prefetched, upstream));
+            }
+            Ok(Some(Ok(chunk))) => {
+                prefetched_bytes = prefetched_bytes.saturating_add(chunk.len());
+                prefetched.push(Ok(chunk.clone()));
+                if prefetched_bytes > MAX_EMPTY_STREAM_PROBE_BYTES {
+                    return StreamPreflight::Relay(relay_prefetched_stream(prefetched, upstream));
+                }
+                if detector.push(&chunk) != SseContentSignal::Empty {
+                    return StreamPreflight::Relay(relay_prefetched_stream(prefetched, upstream));
+                }
+            }
+            Ok(None) => {
+                return if detector.finish() == SseContentSignal::Empty {
+                    StreamPreflight::Empty
+                } else {
+                    StreamPreflight::Relay(relay_prefetched_stream(prefetched, upstream))
+                };
+            }
+        }
+    }
 }
 
 enum UpstreamBodyReadError {
@@ -8824,6 +8907,11 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct EmptyStreamMockState {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[derive(Clone)]
     struct FusionMockState {
         calls: Arc<Mutex<Vec<String>>>,
         active: Arc<std::sync::atomic::AtomicUsize>,
@@ -9309,6 +9397,37 @@ mod tests {
             "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
         }))
         .into_response()
+    }
+
+    async fn mock_empty_stream_provider(
+        State(mock): State<EmptyStreamMockState>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
+        let prompt = body
+            .pointer("/messages/0/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        mock.calls.lock().unwrap().push(model.clone());
+        if prompt == "usage-only" {
+            return mock_sse_response(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,\"total_tokens\":3}}\n\n\
+                 data: [DONE]\n\n",
+            );
+        }
+        if prompt == "empty-all" || model == "first-upstream" {
+            return mock_sse_response(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n",
+            );
+        }
+        mock_sse_response(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"fallback-stream-canary\"},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
     }
 
     async fn mock_fusion_openai(
@@ -12982,6 +13101,148 @@ mod tests {
             *calls.lock().unwrap(),
             ["openai:first-upstream", "anthropic:backup-upstream"]
         );
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_combo_falls_back_on_empty_content_but_preserves_usage_only() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock = EmptyStreamMockState {
+            calls: calls.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_empty_stream_provider))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let base_url = format!("http://{address}/v1");
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![
+                    combo_provider(
+                        "p-stream-primary",
+                        "Streaming primary",
+                        &base_url,
+                        ApiFormat::OpenAi,
+                        "primary",
+                        "first-upstream",
+                    ),
+                    combo_provider(
+                        "p-stream-backup",
+                        "Streaming backup",
+                        &base_url,
+                        ApiFormat::OpenAi,
+                        "backup",
+                        "backup-upstream",
+                    ),
+                ],
+                combos: vec![ModelCombo {
+                    id: "stream-combo-id".to_owned(),
+                    name: "stream-combo".to_owned(),
+                    strategy: ComboStrategy::Sequential,
+                    targets: vec![
+                        ComboTarget {
+                            provider_id: "p-stream-primary".to_owned(),
+                            model_alias: "primary".to_owned(),
+                        },
+                        ComboTarget {
+                            provider_id: "p-stream-backup".to_owned(),
+                            model_alias: "backup".to_owned(),
+                        },
+                    ],
+                }],
+                max_attempts: 4,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let fallback = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"stream-combo",
+                    "stream":true,
+                    "messages":[{"role":"user","content":"hello"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        let fallback_body = axum::body::to_bytes(fallback.into_body(), 32_768)
+            .await
+            .unwrap();
+        let fallback_body = String::from_utf8(fallback_body.to_vec()).unwrap();
+        assert!(fallback_body.contains("fallback-stream-canary"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["first-upstream", "backup-upstream"]
+        );
+        let events = state.recent_events().await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].provider, "Streaming backup");
+        assert_eq!(events[0].failure_kind, None);
+        assert_eq!(events[1].provider, "Streaming primary");
+        assert_eq!(events[1].failure_kind.as_deref(), Some("empty_stream"));
+
+        calls.lock().unwrap().clear();
+        let all_empty = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"stream-combo",
+                    "stream":true,
+                    "messages":[{"role":"user","content":"empty-all"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(all_empty.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["first-upstream", "backup-upstream"]
+        );
+        let events = state.recent_events().await;
+        assert_eq!(events.len(), 4);
+        assert!(
+            events[..2]
+                .iter()
+                .all(|event| event.failure_kind.as_deref() == Some("empty_stream"))
+        );
+
+        calls.lock().unwrap().clear();
+        let usage_only = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"stream-combo",
+                    "stream":true,
+                    "messages":[{"role":"user","content":"usage-only"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(usage_only.status(), StatusCode::OK);
+        let usage_body = axum::body::to_bytes(usage_only.into_body(), 32_768)
+            .await
+            .unwrap();
+        let usage_body = String::from_utf8(usage_body.to_vec()).unwrap();
+        assert!(usage_body.contains("\"prompt_tokens\":3"));
+        assert_eq!(*calls.lock().unwrap(), ["first-upstream"]);
+        let events = state.recent_events().await;
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].provider, "Streaming primary");
+        assert_eq!(events[0].failure_kind, None);
         upstream.abort();
     }
 

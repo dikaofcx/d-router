@@ -468,6 +468,178 @@ fn parse_frame(raw: &[u8]) -> Option<SseFrame> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SseContentSignal {
+    #[default]
+    Empty,
+    Content,
+    Opaque,
+}
+
+#[derive(Default)]
+pub struct SseContentDetector {
+    pending: Vec<u8>,
+    signal: SseContentSignal,
+    saw_input: bool,
+    saw_frame: bool,
+}
+
+impl SseContentDetector {
+    pub fn push(&mut self, bytes: &[u8]) -> SseContentSignal {
+        if self.signal != SseContentSignal::Empty {
+            return self.signal;
+        }
+        self.saw_input |= !bytes.is_empty();
+        self.pending.extend_from_slice(bytes);
+        while let Some((position, delimiter_len)) = find_frame_end(&self.pending) {
+            self.saw_frame = true;
+            self.signal = classify_sse_frame(&self.pending[..position]);
+            if self.signal != SseContentSignal::Empty {
+                return self.signal;
+            }
+            self.pending.drain(..position + delimiter_len);
+        }
+        self.signal
+    }
+
+    pub fn finish(&mut self) -> SseContentSignal {
+        if self.signal != SseContentSignal::Empty {
+            return self.signal;
+        }
+        if !self.pending.is_empty() {
+            self.signal = classify_sse_frame(&self.pending);
+        } else if self.saw_input && !self.saw_frame {
+            self.signal = SseContentSignal::Opaque;
+        }
+        self.signal
+    }
+}
+
+fn classify_sse_frame(raw: &[u8]) -> SseContentSignal {
+    let text = String::from_utf8_lossy(raw);
+    let Some(frame) = parse_frame(raw) else {
+        let recognized_control_only = text.lines().all(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            line.is_empty()
+                || line.starts_with(':')
+                || line.starts_with("event:")
+                || line.starts_with("id:")
+                || line.starts_with("retry:")
+        });
+        return if recognized_control_only {
+            SseContentSignal::Empty
+        } else {
+            SseContentSignal::Opaque
+        };
+    };
+    if frame.data.trim() == "[DONE]" {
+        return SseContentSignal::Empty;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
+        return SseContentSignal::Opaque;
+    };
+    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+        if choices.is_empty() {
+            return if value.get("usage").is_some() {
+                SseContentSignal::Opaque
+            } else {
+                SseContentSignal::Empty
+            };
+        }
+        for choice in choices {
+            if let Some(delta) = choice.get("delta") {
+                let Some(fields) = delta.as_object() else {
+                    return SseContentSignal::Opaque;
+                };
+                for (key, field) in fields {
+                    if key == "role" || field.is_null() {
+                        continue;
+                    }
+                    match key.as_str() {
+                        "content" | "refusal" | "reasoning" | "reasoning_content" => {
+                            if field.as_str().is_some_and(|text| !text.is_empty())
+                                || field.is_array() && !field.as_array().unwrap().is_empty()
+                            {
+                                return SseContentSignal::Content;
+                            }
+                        }
+                        "tool_calls" | "function_call" | "audio" | "annotations" => {
+                            if !field.as_object().is_some_and(serde_json::Map::is_empty)
+                                && !field.as_array().is_some_and(Vec::is_empty)
+                            {
+                                return SseContentSignal::Content;
+                            }
+                        }
+                        _ => return SseContentSignal::Opaque,
+                    }
+                }
+            } else if choice.get("message").is_some_and(|message| {
+                message.get("content").is_some_and(|content| {
+                    content.as_str().is_some_and(|text| !text.is_empty())
+                        || content.as_array().is_some_and(|items| !items.is_empty())
+                }) || message
+                    .get("tool_calls")
+                    .is_some_and(|calls| calls.as_array().is_some_and(|items| !items.is_empty()))
+            }) {
+                return SseContentSignal::Content;
+            } else if choice.get("delta").is_none()
+                && choice.get("finish_reason").is_none_or(Value::is_null)
+            {
+                return SseContentSignal::Opaque;
+            }
+        }
+        return SseContentSignal::Empty;
+    }
+
+    match event_name(&frame, &value).as_str() {
+        "ping" | "content_block_stop" | "message_stop" => SseContentSignal::Empty,
+        "message_start" | "message_delta" => {
+            if value.get("usage").is_some() || value.pointer("/message/usage").is_some() {
+                SseContentSignal::Opaque
+            } else {
+                SseContentSignal::Empty
+            }
+        }
+        "content_block_start" => {
+            let block = value.get("content_block").unwrap_or(&Value::Null);
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                    {
+                        SseContentSignal::Content
+                    } else {
+                        SseContentSignal::Empty
+                    }
+                }
+                Some("tool_use") => SseContentSignal::Content,
+                Some(_) => SseContentSignal::Content,
+                None => SseContentSignal::Opaque,
+            }
+        }
+        "content_block_delta" => {
+            let delta = value.get("delta").unwrap_or(&Value::Null);
+            let delta_type = delta.get("type").and_then(Value::as_str);
+            let text = match delta_type {
+                Some("text_delta") => delta.get("text").and_then(Value::as_str),
+                Some("input_json_delta") => delta.get("partial_json").and_then(Value::as_str),
+                Some("thinking_delta") => delta.get("thinking").and_then(Value::as_str),
+                Some("signature_delta") => delta.get("signature").and_then(Value::as_str),
+                _ => return SseContentSignal::Opaque,
+            };
+            if text.is_some_and(|text| !text.is_empty()) {
+                SseContentSignal::Content
+            } else {
+                SseContentSignal::Empty
+            }
+        }
+        "error" => SseContentSignal::Opaque,
+        _ => SseContentSignal::Opaque,
+    }
+}
+
 fn event_name(frame: &SseFrame, value: &Value) -> String {
     frame
         .event
@@ -1808,6 +1980,48 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn sse_content_detector_distinguishes_empty_content_and_usage_streams() {
+        let mut empty = SseContentDetector::default();
+        for chunk in [
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n".as_slice(),
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            b"data: [DONE]\n\n",
+        ] {
+            assert_eq!(empty.push(chunk), SseContentSignal::Empty);
+        }
+        assert_eq!(empty.finish(), SseContentSignal::Empty);
+
+        let mut content = SseContentDetector::default();
+        let frame =
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n";
+        for chunk in frame.chunks(3) {
+            content.push(chunk);
+        }
+        assert_eq!(content.finish(), SseContentSignal::Content);
+
+        let mut usage = SseContentDetector::default();
+        usage.push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3}}\n\n");
+        assert_eq!(usage.finish(), SseContentSignal::Opaque);
+    }
+
+    #[test]
+    fn sse_content_detector_handles_anthropic_tool_use_and_preserves_unknown_streams() {
+        let mut empty = SseContentDetector::default();
+        empty.push(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n");
+        empty.push(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+        empty.push(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        assert_eq!(empty.finish(), SseContentSignal::Empty);
+
+        let mut tool = SseContentDetector::default();
+        tool.push(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"lookup\",\"input\":{}}}\n\n");
+        assert_eq!(tool.finish(), SseContentSignal::Content);
+
+        let mut unknown = SseContentDetector::default();
+        unknown.push(b"data: provider-specific frame\n\n");
+        assert_eq!(unknown.finish(), SseContentSignal::Opaque);
     }
 
     #[test]
