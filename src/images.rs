@@ -523,11 +523,23 @@ mod tests {
     async fn mock_response(raw_response: Vec<u8>) -> Result<InlineImage, String> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let may_close_early = raw_response.len() > MAX_INLINE_IMAGE_BYTES;
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0_u8; 2_048];
             let _ = stream.read(&mut request).await.unwrap();
-            stream.write_all(&raw_response).await.unwrap();
+            if let Err(error) = stream.write_all(&raw_response).await {
+                assert!(
+                    may_close_early
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ),
+                    "unexpected mock response write failure: {error}"
+                );
+            }
         });
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
