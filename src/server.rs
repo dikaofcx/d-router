@@ -6153,68 +6153,149 @@ async fn execute_chat_inner(
                 });
         }
 
-        let bytes = match read_upstream_body(upstream, max_response_bytes).await {
-            Ok(bytes) => bytes,
-            Err(UpstreamBodyReadError::TooLarge) => {
-                state
-                    .record(event(
-                        &provider.name,
-                        "failure",
-                        Some(status.as_u16()),
-                        (None, None),
-                        attempt_started.elapsed().as_millis() as u64,
-                        &trace,
-                        Some("structured_output_too_large"),
-                    ))
-                    .await;
-                return error(
-                    StatusCode::BAD_GATEWAY,
-                    "Provider response exceeded the 8 MiB JSON Schema validation limit",
-                    "structured_output_too_large",
-                );
+        let parsed: Value = if !stream
+            && provider.format == ApiFormat::OpenAi
+            && upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
+        {
+            let max_sse_bytes = max_response_bytes
+                .unwrap_or(crate::streaming::MAX_CHAT_JSON_STREAM_BYTES)
+                .min(crate::streaming::MAX_CHAT_JSON_STREAM_BYTES);
+            let bytes = match read_upstream_body(upstream, Some(max_sse_bytes)).await {
+                Ok(bytes) => bytes,
+                Err(UpstreamBodyReadError::TooLarge) => {
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("chat_sse_too_large"),
+                        ))
+                        .await;
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        "Provider SSE response exceeded the JSON aggregation input limit",
+                        "response_too_large",
+                    );
+                }
+                Err(UpstreamBodyReadError::Read(e)) => {
+                    state.mark_provider_failure(&provider.id, None).await;
+                    last_retry_after_seconds = state
+                        .provider_runtime_status(&provider.id)
+                        .await
+                        .cooldown_remaining_seconds;
+                    last_error = format!(
+                        "Provider '{}' returned an unreadable response: {}",
+                        provider.name,
+                        safe_text(&e.to_string(), 200)
+                    );
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("response_read_error"),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+            match crate::streaming::chat_completion_json_from_sse(&bytes, &requested_model) {
+                Ok(value) => value,
+                Err(message) => {
+                    last_retry_after_seconds = None;
+                    last_error = format!(
+                        "Provider '{}' returned invalid Chat SSE: {message}",
+                        provider.name
+                    );
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("invalid_chat_sse"),
+                        ))
+                        .await;
+                    continue;
+                }
             }
-            Err(UpstreamBodyReadError::Read(e)) => {
-                state.mark_provider_failure(&provider.id, None).await;
-                last_retry_after_seconds = state
-                    .provider_runtime_status(&provider.id)
-                    .await
-                    .cooldown_remaining_seconds;
-                last_error = format!(
-                    "Provider '{}' returned an unreadable response: {}",
-                    provider.name,
-                    safe_text(&e.to_string(), 200)
-                );
-                state
-                    .record(event(
-                        &provider.name,
-                        "failure",
-                        Some(status.as_u16()),
-                        (None, None),
-                        attempt_started.elapsed().as_millis() as u64,
-                        &trace,
-                        Some("response_read_error"),
-                    ))
-                    .await;
-                continue;
-            }
-        };
-        let parsed: Value = match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
-            Err(_) => {
-                last_retry_after_seconds = None;
-                last_error = format!("Provider '{}' returned a non-JSON response", provider.name);
-                state
-                    .record(event(
-                        &provider.name,
-                        "failure",
-                        Some(status.as_u16()),
-                        (None, None),
-                        attempt_started.elapsed().as_millis() as u64,
-                        &trace,
-                        Some("invalid_json"),
-                    ))
-                    .await;
-                continue;
+        } else {
+            let bytes = match read_upstream_body(upstream, max_response_bytes).await {
+                Ok(bytes) => bytes,
+                Err(UpstreamBodyReadError::TooLarge) => {
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("structured_output_too_large"),
+                        ))
+                        .await;
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        "Provider response exceeded the 8 MiB JSON Schema validation limit",
+                        "structured_output_too_large",
+                    );
+                }
+                Err(UpstreamBodyReadError::Read(e)) => {
+                    state.mark_provider_failure(&provider.id, None).await;
+                    last_retry_after_seconds = state
+                        .provider_runtime_status(&provider.id)
+                        .await
+                        .cooldown_remaining_seconds;
+                    last_error = format!(
+                        "Provider '{}' returned an unreadable response: {}",
+                        provider.name,
+                        safe_text(&e.to_string(), 200)
+                    );
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("response_read_error"),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+            match serde_json::from_slice(&bytes) {
+                Ok(value) => value,
+                Err(_) => {
+                    last_retry_after_seconds = None;
+                    last_error =
+                        format!("Provider '{}' returned a non-JSON response", provider.name);
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("invalid_json"),
+                        ))
+                        .await;
+                    continue;
+                }
             }
         };
         let usage = crate::native_usage::parse_reported_usage(&parsed);
@@ -10236,6 +10317,22 @@ mod tests {
             "usage":{"prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens":4,"completion_tokens_details":{"reasoning_tokens":1},"total_tokens":7}
         }))
         .into_response()
+    }
+
+    async fn mock_nonstreaming_sse_chat(
+        State(requests): State<Arc<Mutex<Vec<Value>>>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        requests.lock().unwrap().push(body);
+        mock_sse_response(
+            "data: {\"id\":\"chatcmpl-forced-sse\",\"created\":42,\"model\":\"upstream-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"forced \"},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SSE\",\"tool_calls\":[{\"index\":0,\"id\":\"call_probe\",\"type\":\"function\",\"function\":{\"name\":\"probe\",\"arguments\":\"{\\\"ok\\\":\"}}]},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"true}\"}}]},\"finish_reason\":null}]}\n\n\
+             data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
     }
 
     async fn mock_responses_chat(
@@ -17849,6 +17946,66 @@ mod tests {
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(limited.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(upstream_requests.lock().unwrap().len(), 6);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn nonstreaming_chat_request_accepts_forced_openai_sse_response() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_requests = Arc::new(Mutex::new(Vec::new()));
+        let captured_requests = upstream_requests.clone();
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_nonstreaming_sse_chat))
+                    .with_state(captured_requests),
+            )
+            .await
+            .unwrap();
+        });
+        let state = AppState::test_with_config(
+            combo_config(&format!("http://{upstream_address}/v1"), Vec::new()),
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"primary",
+                    "stream":false,
+                    "messages":[{"role":"user","content":"probe"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        let response = response_json(response).await;
+        assert_eq!(response["id"], "chatcmpl-forced-sse");
+        assert_eq!(response["model"], "primary");
+        assert_eq!(response["choices"][0]["message"]["content"], "forced SSE");
+        assert_eq!(
+            response["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_probe"
+        );
+        assert_eq!(
+            response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"ok\":true}"
+        );
+        assert_eq!(response["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(response["usage"]["total_tokens"], 5);
+        let captured = upstream_requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0]["stream"], false);
+        assert_eq!(captured[0]["messages"][0]["content"], "probe");
+        drop(captured);
         upstream.abort();
     }
 

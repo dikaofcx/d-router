@@ -647,6 +647,264 @@ fn event_name(frame: &SseFrame, value: &Value) -> String {
         .or_else(|| value.get("type").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default()
 }
+pub const MAX_CHAT_JSON_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct ChatJsonToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct ChatJsonChoice {
+    content: String,
+    reasoning: String,
+    finish_reason: Option<String>,
+    tool_calls: BTreeMap<u64, ChatJsonToolCall>,
+}
+
+pub fn chat_completion_json_from_sse(
+    input: &[u8],
+    fallback_model: &str,
+) -> Result<Value, &'static str> {
+    if input.len() > MAX_CHAT_JSON_STREAM_BYTES {
+        return Err("Chat stream exceeded the JSON aggregation limit");
+    }
+
+    let mut remaining = input;
+    let mut saw_json_chunk = false;
+    let mut response_id = None;
+    let mut created = None;
+    let mut model = None;
+    let mut usage = None;
+    let mut choices = BTreeMap::<u64, ChatJsonChoice>::new();
+
+    while let Some((position, delimiter_len)) = find_frame_end(remaining) {
+        process_chat_json_frame(
+            &remaining[..position],
+            &mut saw_json_chunk,
+            &mut response_id,
+            &mut created,
+            &mut model,
+            &mut usage,
+            &mut choices,
+        )?;
+        remaining = &remaining[position + delimiter_len..];
+    }
+    if !remaining.is_empty() {
+        process_chat_json_frame(
+            remaining,
+            &mut saw_json_chunk,
+            &mut response_id,
+            &mut created,
+            &mut model,
+            &mut usage,
+            &mut choices,
+        )?;
+    }
+    if !saw_json_chunk {
+        return Err("Chat stream ended without a JSON response chunk");
+    }
+
+    if choices.is_empty() {
+        choices.insert(0, ChatJsonChoice::default());
+    }
+    let output_choices = choices
+        .into_iter()
+        .map(|(choice_index, choice)| {
+            let has_tool_calls = !choice.tool_calls.is_empty();
+            let mut message = json!({
+                "role": "assistant",
+                "content": if choice.content.is_empty() && has_tool_calls {
+                    Value::Null
+                } else {
+                    json!(choice.content)
+                }
+            });
+            if !choice.reasoning.is_empty() {
+                message["reasoning_content"] = json!(choice.reasoning);
+            }
+            if has_tool_calls {
+                message["tool_calls"] = Value::Array(
+                    choice
+                        .tool_calls
+                        .into_iter()
+                        .map(|(tool_index, tool)| {
+                            let id = if tool.id.is_empty() {
+                                format!("call_{choice_index}_{tool_index}")
+                            } else {
+                                tool.id
+                            };
+                            json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": tool.name,
+                                    "arguments": tool.arguments
+                                }
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            json!({
+                "index": choice_index,
+                "message": message,
+                "finish_reason": choice.finish_reason.unwrap_or_else(|| "stop".to_owned())
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut response = json!({
+        "id": response_id.unwrap_or_else(|| format!("chatcmpl-{}", uuid::Uuid::new_v4())),
+        "object": "chat.completion",
+        "created": created.unwrap_or_else(|| json!(chrono::Utc::now().timestamp())),
+        "model": model.unwrap_or_else(|| fallback_model.to_owned()),
+        "choices": output_choices
+    });
+    if let Some(usage) = usage {
+        response["usage"] = usage;
+    }
+    Ok(response)
+}
+
+fn process_chat_json_frame(
+    raw: &[u8],
+    saw_json_chunk: &mut bool,
+    response_id: &mut Option<String>,
+    created: &mut Option<Value>,
+    model: &mut Option<String>,
+    usage: &mut Option<Value>,
+    choices: &mut BTreeMap<u64, ChatJsonChoice>,
+) -> Result<(), &'static str> {
+    let Some(frame) = parse_frame(raw) else {
+        return Ok(());
+    };
+    if frame.data.trim() == "[DONE]" {
+        return Ok(());
+    }
+    let value: Value =
+        serde_json::from_str(&frame.data).map_err(|_| "Chat stream contained malformed JSON")?;
+    if !value.is_object() {
+        return Err("Chat stream contained a non-object JSON chunk");
+    }
+    if frame.event.as_deref() == Some("error")
+        || value.get("error").is_some_and(|error| !error.is_null())
+    {
+        return Err("Provider returned an error event in the Chat stream");
+    }
+    *saw_json_chunk = true;
+    if response_id.is_none() {
+        *response_id = value.get("id").and_then(Value::as_str).map(str::to_owned);
+    }
+    if created.is_none() {
+        *created = value
+            .get("created")
+            .filter(|value| !value.is_null())
+            .cloned();
+    }
+    if model.is_none() {
+        *model = value
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    if value.get("usage").is_some_and(Value::is_object) {
+        *usage = value.get("usage").cloned();
+    }
+    if let Some(raw_choices) = value.get("choices") {
+        let raw_choices = raw_choices
+            .as_array()
+            .ok_or("Chat stream contained malformed choices")?;
+        for raw_choice in raw_choices {
+            let choice_index = raw_choice.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let choice = choices.entry(choice_index).or_default();
+            if let Some(reason) = raw_choice.get("finish_reason").and_then(Value::as_str) {
+                choice.finish_reason = Some(reason.to_owned());
+            }
+            let Some(delta) = raw_choice.get("delta").and_then(Value::as_object) else {
+                continue;
+            };
+            if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                choice.content.push_str(text);
+            } else if let Some(parts) = delta.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(text) = part.get("text").and_then(Value::as_str)
+                    {
+                        choice.content.push_str(text);
+                    } else if part.get("type").and_then(Value::as_str) == Some("thinking")
+                        && let Some(text) = part
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .or_else(|| part.get("text").and_then(Value::as_str))
+                    {
+                        choice.reasoning.push_str(text);
+                    }
+                }
+            }
+            if let Some(text) = delta
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                choice.reasoning.push_str(text);
+            } else if let Some(text) = delta
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                choice.reasoning.push_str(text);
+            } else if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+                for detail in details {
+                    if let Some(text) = detail
+                        .as_str()
+                        .or_else(|| detail.get("text").and_then(Value::as_str))
+                        .or_else(|| detail.get("content").and_then(Value::as_str))
+                    {
+                        choice.reasoning.push_str(text);
+                    }
+                }
+            }
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for raw_tool in tool_calls {
+                    let tool_index = raw_tool.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    let tool = choice.tool_calls.entry(tool_index).or_default();
+                    if let Some(id) = raw_tool.get("id").and_then(Value::as_str) {
+                        tool.id = id.to_owned();
+                    }
+                    if let Some(function) = raw_tool.get("function") {
+                        if let Some(name) = function.get("name").and_then(Value::as_str) {
+                            tool.name.push_str(name);
+                        }
+                        if let Some(arguments) = function.get("arguments") {
+                            if let Some(arguments) = arguments.as_str() {
+                                tool.arguments.push_str(arguments);
+                            } else if let Ok(arguments) = serde_json::to_string(arguments) {
+                                tool.arguments.push_str(&arguments);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(function) = delta.get("function_call") {
+                let tool = choice.tool_calls.entry(0).or_default();
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    tool.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments") {
+                    if let Some(arguments) = arguments.as_str() {
+                        tool.arguments.push_str(arguments);
+                    } else if let Ok(arguments) = serde_json::to_string(arguments) {
+                        tool.arguments.push_str(&arguments);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub const MAX_RESPONSES_JSON_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
@@ -2539,6 +2797,66 @@ mod tests {
         assert!(responses_json_from_sse(duplicate.as_bytes()).is_err());
         let failed_status = completed.replace("\"completed\"", "\"failed\"");
         assert!(responses_json_from_sse(failed_status.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn chat_json_reducer_aggregates_crlf_fragments_and_usage() {
+        let events = [
+            json!({"id":"chatcmpl-1","created":42,"model":"upstream","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"plan "},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"hello ","tool_calls":[{"index":0,"id":"call_weather","type":"function","function":{"name":"look","arguments":"{\"city\":"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"world","reasoning_details":[{"text":"done"}],"tool_calls":[{"index":0,"id":"call_weather","function":{"name":"up","arguments":"\"Paris\"}"}}]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}),
+        ];
+        let mut input = String::from(": keepalive\r\n\r\n");
+        for event in events {
+            input.push_str("data: ");
+            input.push_str(&event.to_string());
+            input.push_str("\r\n\r\n");
+        }
+        input.push_str("data: [DONE]");
+
+        let response = chat_completion_json_from_sse(input.as_bytes(), "public-model").unwrap();
+        assert_eq!(response["id"], "chatcmpl-1");
+        assert_eq!(response["created"], 42);
+        assert_eq!(response["model"], "upstream");
+        assert_eq!(response["object"], "chat.completion");
+        assert_eq!(response["choices"][0]["message"]["content"], "hello world");
+        assert_eq!(
+            response["choices"][0]["message"]["reasoning_content"],
+            "plan done"
+        );
+        assert_eq!(
+            response["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_weather"
+        );
+        assert_eq!(
+            response["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            response["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"city\":\"Paris\"}"
+        );
+        assert_eq!(response["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(response["usage"]["total_tokens"], 15);
+    }
+
+    #[test]
+    fn chat_json_reducer_rejects_empty_malformed_and_error_streams() {
+        for input in [
+            b"data: [DONE]\n\n".as_slice(),
+            b"data: {\n\n",
+            b"event: error\ndata: {\"error\":{\"message\":\"failed\"}}\n\n",
+        ] {
+            assert!(chat_completion_json_from_sse(input, "model").is_err());
+        }
+    }
+
+    #[test]
+    fn chat_json_reducer_rejects_streams_over_the_aggregation_limit() {
+        let input = vec![b'x'; MAX_CHAT_JSON_STREAM_BYTES + 1];
+        assert!(chat_completion_json_from_sse(&input, "model").is_err());
     }
 
     #[test]

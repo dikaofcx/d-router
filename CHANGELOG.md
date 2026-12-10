@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.15
+
+- For non-streaming Chat Completions requests, aggregate forced OpenAI-compatible SSE (`Content-Type: text/event-stream`) into one JSON response while retaining choices, text/reasoning, fragmented tool calls and IDs, finish reasons, and usage.
+- Bound response aggregation to 16 MiB while honoring stricter existing route limits; reject empty, malformed, and provider-error streams. Normal JSON responses, client-requested streaming, and Anthropic-format provider handling keep their existing paths.
+- Verified offline/mock: 101 library tests, 375 binary tests (including a local mock-provider request with `stream:false`), 63 frontend tests, formatting, strict Clippy, JavaScript syntax, and diff checks. A separate live Gemini 3.5 Flash Lite non-stream request through D-router v0.1.15 returned HTTP 200 and assistant text `OK`; this verifies basic provider routing, not forced-SSE aggregation, which remains mock-tested.
+
 ## v0.1.14
 
 - Hardened OpenAI→Anthropic tool-call translation: sanitize or deterministically generate collision-free Anthropic-compatible IDs, remap raw or uniquely sanitized result IDs, and reject orphan or ambiguous results.

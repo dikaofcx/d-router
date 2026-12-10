@@ -6,7 +6,7 @@
 
 ## Mulai
 
-Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.14 tersedia; perintah instalasi di bawah mengambil paket v0.1.14 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK; CI tidak menjalankan binary itu di perangkat Termux sungguhan.
+Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.15 tersedia; perintah instalasi di bawah mengambil paket v0.1.15 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK; CI tidak menjalankan binary itu di perangkat Termux sungguhan.
 
 Saat startup, konfigurasi yang dimuat diperiksa untuk konflik ID, alias model, capability duplikat, dan target combo yang bermasalah. Temuan dicatat sebagai warning berurutan; D-router tidak mengubah file config atau menghentikan startup, dan pemeriksaan ini tidak menghubungi provider.
 
@@ -23,43 +23,43 @@ Di Windows, jalankan `d-router.exe update`. Perintah ini tidak mengubah konfigur
 ### Termux ARM64 (aarch64)
 
 ```bash
-pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.14 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
+pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.15 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
 ```
 
 ### Linux x86_64
 
 ```bash
-v=0.1.14; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
+v=0.1.15; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
 ```
 
 ### Linux ARM64 (aarch64)
 
 ```bash
-v=0.1.14; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
+v=0.1.15; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
 ```
 
 ### Windows x86_64
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.14'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.15'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
 ```
 
 ### Windows ARM64 (aarch64)
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.14'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.15'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
 ```
 
 ### macOS Intel (x86_64)
 
 ```bash
-v=0.1.14; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
+v=0.1.15; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
 ```
 
 ### macOS Apple Silicon (aarch64)
 
 ```bash
-v=0.1.14; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
+v=0.1.15; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
 ```
 
 Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.
@@ -358,6 +358,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 - **Request playground** mengirim satu request Chat Completions melalui route aktif, dengan pesan user, system instruction opsional, dan client API key opsional. Key dihapus dari form saat request dimulai dan tidak disimpan; playground menampilkan status HTTP, latency, token usage yang dilaporkan, serta response/error. Mengirim request dapat memakai kuota atau menimbulkan biaya upstream; isi request/response tidak disimpan di request log.
 - **Latency Insights** membandingkan p50/p95 dan success rate per provider/model dari attempt upstream yang tersimpan; tidak melakukan probe atau panggilan provider.
 - Streaming passthrough untuk OpenAI-compatible, plus translasi SSE dasar dua arah untuk teks dan function/tool calls. Request OpenAI→Anthropic menggabungkan pesan user/assistant berurutan menjadi urutan content block yang valid, sambil mempertahankan `tool_use` dan `tool_result` sebagai batas turn. Tool-call ID dinormalisasi secara deterministik ke format Anthropic dan hasil yang cocok di-remap; `tool_result` kosong hanya ditambahkan untuk call ber-ID yang kehilangan hasil saat riwayat berlanjut, sedangkan argumen function dinormalisasi menjadi object JSON.
+- Untuk request Chat `stream:false`, bila provider OpenAI-compatible tetap membalas `text/event-stream`, D-router mengagregasikannya menjadi JSON non-streaming dengan batas 16 MiB (atau batas route yang lebih ketat), termasuk teks, reasoning, tool-call fragments, dan usage. Jalur ini tidak mencakup provider berformat Anthropic.
 - Cleanup tool-result opt-in (mati secara default) untuk string teks hasil tool minimal 1 KiB: OpenAI `role: "tool"` dan Anthropic `tool_result` setelah translasi request. Adaptor Anthropic yang sudah ada meratakan blok teks menjadi string sebelum tahap ini. Hanya run baris kosong persis (LF/CRLF) dipadatkan menjadi paling banyak satu baris kosong; baris berisi spasi, pesan non-tool, dan konten non-string OpenAI tidak dikompaksi. Dukungan konten tool nonteks/mixed Anthropic tidak ditambahkan. Hasil tool yang ditandai error atau memakai marker status yang tak dikenal dipertahankan mentah tanpa kompaksi; pada translasi Anthropic, penanda error dibawa secara internal lalu dibuang sebelum request dikirim ke provider. Jika cleanup aktif secara global, client dapat mengirim `X-D-Router-Tool-Cleanup: off` pada Chat Completions, Responses, Anthropic Messages, atau legacy Text Completions untuk melewatinya pada request itu saja; nilai `off` tidak peka huruf besar/kecil. Header ini tidak dapat menyalakan cleanup ketika toggle global mati dan tidak memengaruhi embeddings. Log mencatat jumlah hasil yang berubah serta byte UTF-8 sebelum/sesudah dan byte yang dihapus; angka byte bukan ukuran token atau jaminan penghematan token.
 - Output Cursor Glob dengan header `Result of search in '…' (total N files):` dapat dikelompokkan per direktori setelah seluruh daftar tervalidasi; maksimal 10 nama per direktori dan 20 direktori, sisanya dihitung. Format tidak lengkap/malformed tetap raw. Filter hanya berjalan dengan kedua toggle cleanup aktif.
 - Filter command-aware opt-in tambahan yang sangat terbatas: `cargo test` hanya menghilangkan baris tes yang lulus jika ada ringkasan sukses; `cargo build/check` hanya menggabungkan run progres berturut-turut `Compiling`, `Checking`, `Downloading`/`Downloaded`, atau `Fetching` (minimal dua baris), sementara konten non-progres termasuk warning/error tidak dipotong atau diringkas; output CRLF dibiarkan utuh. `pytest` hanya membuang output sebelum heading standar `FAILURES`/`ERRORS`, menghapus escape ANSI CSI, lalu mempertahankan seluruh bagian kegagalan dan output sesudahnya; `go test -json` langsung dengan kedua toggle aktif merangkum event tes untuk hasil 1 KiB–10 MiB dan menjaga output lengkap untuk tes gagal, error build, dan kegagalan paket; input malformed/tidak dikenal atau di atas 10 MiB tetap raw; `git status` hanya menghapus petunjuk bawaan pada status panjang yang dikenali; `git log` hanya menghapus indentasi tampilan empat spasi dari isi pesan pada log default; `git diff` hanya mengganti konteks unchanged yang tervalidasi pada unified diff standar dengan penanda jumlah baris, sambil mempertahankan header, penambahan, dan penghapusan. `grep -nH` mengelompokkan hasil bernomor yang tervalidasi (maksimal 10 kecocokan per berkas); `find` mengelompokkan path (maksimal 10 basename per direktori dan 20 direktori); `tree` hanya menghapus ringkasan jumlah direktori/file standar di bagian akhir. `ls -l` tanpa operand path merangkum listing panjang tervalidasi dengan tetap mempertahankan jenis entri, nama, ukuran, dan teks target symlink, tetapi menghapus permission, owner, jumlah hard link, serta waktu modifikasi; maksimal 20.000 entri, dan `.`/`..` diabaikan. Untuk pytest, hanya perintah langsung yang dikenali; tanpa heading kegagalan atau pada command berantai, output tetap mentah. Filter lain juga melewatkan format tak dikenal/malformed, tipe file khusus, line ending campuran, dan hasil yang tidak lebih pendek. Semua hasil berukuran minimal 1 KiB dan kedua toggle harus aktif. Ini subset terbatas, bukan dukungan RTK umum atau klaim dukungan 100+ command.
@@ -366,7 +367,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 
 ## Roadmap pengembangan
 
-[Roadmap 100+ fitur](docs/roadmap-100-features.md) mencatat 119 ID backlog (`f001`–`f119`) pada fase P1–P3 (15/54/50); 28 ID telah memiliki implementasi native D-router terverifikasi, termasuk subset terbatas. Jumlah itu bukan klaim bahwa 100+ fitur native sudah selesai. Label `implemented (upstream 9Router)` hanya menjelaskan bukti di proyek sumber; status implementasi D-router ditandai terpisah per entri.
+[Roadmap 100+ fitur](docs/roadmap-100-features.md) mencatat 120 ID backlog (`f001`–`f120`) pada fase P1–P3 (15/54/51); 29 ID telah memiliki implementasi native D-router terverifikasi, termasuk subset terbatas. Jumlah itu bukan klaim bahwa 100+ fitur native sudah selesai. Label `implemented (upstream 9Router)` hanya menjelaskan bukti di proyek sumber; status implementasi D-router ditandai terpisah per entri.
 
 ### Integritas tool-call OpenAI→Anthropic
 
