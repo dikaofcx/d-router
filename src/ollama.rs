@@ -406,6 +406,8 @@ mod tests {
             json!({"messages":[{"role":"tool","content":"result"}]}),
             json!({"messages":[{"role":"user","content":"x"}],"response_format":{"type":"json_object"}}),
             json!({"messages":[{"role":"user","content":"x"}],"n":2}),
+            json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"high"}),
+            json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"adaptive"}}),
         ] {
             assert!(openai_chat_request_to_ollama(&request, "model").is_err());
         }

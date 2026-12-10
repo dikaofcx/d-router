@@ -18312,6 +18312,22 @@ mod tests {
         assert_eq!(unsupported_input.status(), StatusCode::BAD_REQUEST);
         assert!(upstream_requests.lock().unwrap().is_empty());
 
+        let unsupported_reasoning = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/responses",
+                &json!({
+                    "model":"primary",
+                    "input":"probe",
+                    "reasoning":{"effort":"unbounded"}
+                }),
+                client_secret,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unsupported_reasoning.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream_requests.lock().unwrap().is_empty());
+
         let private_chat_image = app(state.clone())
             .oneshot(bearer_json_request(
                 "POST",
@@ -18417,6 +18433,9 @@ mod tests {
             assert_eq!(captured[0]["messages"][0]["content"], "Be concise");
             assert_eq!(captured[0]["messages"][1]["content"], "Look up Paris");
             assert_eq!(captured[0]["max_tokens"], 40);
+            assert!(captured[0].get("reasoning_effort").is_none());
+            assert!(captured[0].get("thinking").is_none());
+            assert!(captured[0].get("output_config").is_none());
             assert_eq!(captured[0]["tools"][0]["function"]["name"], "lookup");
             assert_eq!(captured[0]["tool_choice"]["function"]["name"], "lookup");
         }
@@ -18507,7 +18526,12 @@ mod tests {
             .oneshot(bearer_json_request(
                 "POST",
                 "/v1/responses",
-                &json!({"model":"backup","input":"Anthropic adapter","max_output_tokens":24}),
+                &json!({
+                    "model":"backup",
+                    "input":"Anthropic adapter",
+                    "max_output_tokens":24,
+                    "reasoning":{"effort":"high"}
+                }),
                 client_secret,
             ))
             .await
@@ -18543,7 +18567,11 @@ mod tests {
             assert_eq!(captured.len(), 5);
             assert_eq!(captured[3]["model"], "backup-upstream");
             assert_eq!(captured[3]["max_tokens"], 24);
+            assert_eq!(captured[3]["thinking"], json!({"type":"adaptive"}));
+            assert_eq!(captured[3]["output_config"], json!({"effort":"high"}));
             assert_eq!(captured[4]["stream"], true);
+            assert!(captured[4].get("thinking").is_none());
+            assert!(captured[4].get("output_config").is_none());
         }
 
         let anthropic_image = app(state.clone())

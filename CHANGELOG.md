@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.18
+
+- Added bounded OpenAI Chat/Responses reasoning normalization for Anthropic Messages. Explicit `reasoning_effort` / `reasoning.effort` maps to adaptive thinking and Anthropic effort; `minimal` maps to `low`, `auto` selects adaptive mode, and `none`/`off` request disabled thinking. Explicit Anthropic `thinking` and `output_config.effort` are validated before forwarding; omitted intent leaves requests unchanged.
+- Reject malformed, conflicting, or unsupported options before upstream dispatch. Legacy `thinking.type="enabled"` is accepted only with integer `budget_tokens >= 1024` and below `max_tokens` (default 4096); this legacy mode is rejected by Claude 4.7+ and model-specific support for effort/adaptive/disabled varies. D-router does not infer model capability, so compatible-looking settings may still be rejected by the upstream model. Ollama continues to reject these unsupported controls.
+- Verified offline/mock: 102 library tests, 408 binary tests, 63 frontend tests, formatting, strict all-target Clippy, JavaScript syntax and Python script syntax checks. No Anthropic live request was made; the adapter is covered by local translator and mock-route tests.
+
 ## v0.1.17
 
 - Added OpenAI-compatible function-tool mapping to native Ollama `/api/chat`: tool definitions, `tool_choice: auto/none`, assistant-call history and tool results, JSON responses, and streamed tool-call deltas. D-router forwards tool requests but does not execute functions; unsupported semantics are rejected.

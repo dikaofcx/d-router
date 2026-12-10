@@ -670,6 +670,12 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, 
         "messages":messages,
         "max_tokens":input.get("max_tokens").cloned().unwrap_or(json!(4096))
     });
+    let reasoning_fields = anthropic_reasoning_fields(input)?;
+    for field in ["thinking", "output_config"] {
+        if let Some(value) = reasoning_fields.get(field) {
+            output[field] = value.clone();
+        }
+    }
     if let Some(stream) = input.get("stream") {
         output["stream"] = stream.clone();
     }
@@ -689,6 +695,185 @@ pub fn openai_to_anthropic_request(input: &Value, model: &str) -> Result<Value, 
     }
     if let Some(tools) = tools {
         output["tools"] = json!(tools);
+    }
+    Ok(output)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AnthropicEffortIntent {
+    Disabled,
+    Adaptive(Option<String>),
+}
+
+fn normalize_anthropic_effort(
+    value: &Value,
+    source: &str,
+) -> Result<AnthropicEffortIntent, String> {
+    let value = value
+        .as_str()
+        .ok_or_else(|| format!("{source} must be a string"))?;
+    match value {
+        "none" | "off" => Ok(AnthropicEffortIntent::Disabled),
+        "auto" => Ok(AnthropicEffortIntent::Adaptive(None)),
+        "minimal" => Ok(AnthropicEffortIntent::Adaptive(Some("low".to_owned()))),
+        "low" | "medium" | "high" | "xhigh" | "max" => {
+            Ok(AnthropicEffortIntent::Adaptive(Some(value.to_owned())))
+        }
+        _ => Err(format!(
+            "Unsupported {source} '{value}'; expected none, off, auto, minimal, low, medium, high, xhigh, or max"
+        )),
+    }
+}
+
+fn validate_anthropic_thinking(input: &Value, max_tokens: Option<&Value>) -> Result<Value, String> {
+    let object = input
+        .as_object()
+        .ok_or_else(|| "thinking must be an object".to_owned())?;
+    if let Some(field) = object
+        .keys()
+        .find(|field| !matches!(field.as_str(), "type" | "budget_tokens" | "display"))
+    {
+        return Err(format!("thinking field '{field}' is not supported"));
+    }
+    let thinking_type = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "thinking.type must be a string".to_owned())?;
+    match thinking_type {
+        "adaptive" => {
+            if object.contains_key("budget_tokens") {
+                return Err("adaptive thinking must not set budget_tokens".to_owned());
+            }
+            if let Some(display) = object.get("display")
+                && !matches!(display.as_str(), Some("omitted" | "summarized"))
+            {
+                return Err("thinking.display must be omitted or summarized".to_owned());
+            }
+        }
+        "disabled" => {
+            if object.len() != 1 {
+                return Err("disabled thinking accepts only the type field".to_owned());
+            }
+        }
+        "enabled" => {
+            if object.contains_key("display") {
+                return Err("manual thinking does not support display".to_owned());
+            }
+            let budget = object
+                .get("budget_tokens")
+                .and_then(Value::as_u64)
+                .filter(|budget| *budget >= 1_024)
+                .ok_or_else(|| {
+                    "enabled thinking budget_tokens must be an integer of at least 1024".to_owned()
+                })?;
+            let max_tokens = match max_tokens {
+                Some(value) => value.as_u64().filter(|tokens| *tokens > 0).ok_or_else(|| {
+                    "max_tokens must be a positive integer for enabled thinking".to_owned()
+                })?,
+                None => 4_096,
+            };
+            if budget >= max_tokens {
+                return Err("thinking budget_tokens must be less than max_tokens".to_owned());
+            }
+        }
+        other => {
+            return Err(format!(
+                "Unsupported thinking.type '{other}'; expected adaptive, disabled, or enabled"
+            ));
+        }
+    }
+    Ok(input.clone())
+}
+
+fn anthropic_reasoning_fields(input: &Value) -> Result<Value, String> {
+    let mut intents = Vec::<AnthropicEffortIntent>::new();
+    if let Some(effort) = input.get("reasoning_effort") {
+        intents.push(normalize_anthropic_effort(effort, "reasoning_effort")?);
+    }
+    if let Some(reasoning) = input.get("reasoning") {
+        let reasoning = reasoning
+            .as_object()
+            .ok_or_else(|| "reasoning must be an object".to_owned())?;
+        if let Some(field) = reasoning.keys().find(|field| field.as_str() != "effort") {
+            return Err(format!("reasoning field '{field}' is not supported"));
+        }
+        if let Some(effort) = reasoning.get("effort") {
+            intents.push(normalize_anthropic_effort(effort, "reasoning.effort")?);
+        }
+    }
+
+    let mut direct_effort = None::<String>;
+    if let Some(output_config) = input.get("output_config") {
+        let output_config = output_config
+            .as_object()
+            .ok_or_else(|| "output_config must be an object".to_owned())?;
+        if let Some(field) = output_config
+            .keys()
+            .find(|field| field.as_str() != "effort")
+        {
+            return Err(format!("output_config field '{field}' is not supported"));
+        }
+        if let Some(effort) = output_config.get("effort") {
+            let effort = effort
+                .as_str()
+                .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "xhigh" | "max"))
+                .ok_or_else(|| {
+                    "output_config.effort must be low, medium, high, xhigh, or max".to_owned()
+                })?;
+            direct_effort = Some(effort.to_owned());
+        }
+    }
+
+    let mut output = json!({});
+    let explicit_thinking = input
+        .get("thinking")
+        .map(|thinking| validate_anthropic_thinking(thinking, input.get("max_tokens")))
+        .transpose()?;
+    if !intents.is_empty() && explicit_thinking.is_some() {
+        return Err(
+            "Use either reasoning_effort/reasoning.effort or thinking, not both".to_owned(),
+        );
+    }
+    if let Some(thinking) = explicit_thinking {
+        output["thinking"] = thinking;
+    }
+
+    let intent = intents.first().cloned();
+    if intents
+        .iter()
+        .any(|candidate| Some(candidate) != intent.as_ref())
+    {
+        return Err("reasoning_effort and reasoning.effort specify conflicting levels".to_owned());
+    }
+    if let Some(intent) = intent {
+        match intent {
+            AnthropicEffortIntent::Disabled => {
+                if direct_effort.is_some() {
+                    return Err("Disabled thinking conflicts with output_config.effort".to_owned());
+                }
+                output["thinking"] = json!({"type":"disabled"});
+            }
+            AnthropicEffortIntent::Adaptive(effort) => {
+                if let (Some(mapped), Some(direct)) = (effort.as_deref(), direct_effort.as_deref())
+                {
+                    if mapped != direct {
+                        return Err(
+                            "reasoning effort conflicts with output_config.effort".to_owned()
+                        );
+                    }
+                } else if effort.is_none() && direct_effort.is_some() {
+                    return Err(
+                        "reasoning effort 'auto' conflicts with output_config.effort".to_owned(),
+                    );
+                }
+                output["thinking"] = json!({"type":"adaptive"});
+                if let Some(effort) = effort.or(direct_effort) {
+                    output["output_config"] = json!({"effort":effort});
+                }
+            }
+        }
+    } else if let Some(effort) = direct_effort {
+        output["output_config"] = json!({"effort":effort});
     }
     Ok(output)
 }
@@ -904,6 +1089,7 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
         "model",
         "input",
         "instructions",
+        "reasoning",
         "tools",
         "tool_choice",
         "max_output_tokens",
@@ -1094,6 +1280,35 @@ pub fn responses_request_to_chat(input: &Value) -> Result<Value, String> {
             return Err("max_output_tokens must be a positive integer".to_owned());
         }
         output["max_tokens"] = max_output_tokens.clone();
+    }
+    if let Some(reasoning) = object.get("reasoning") {
+        let reasoning = reasoning
+            .as_object()
+            .ok_or_else(|| "reasoning must be an object".to_owned())?;
+        if let Some(field) = reasoning.keys().find(|field| field.as_str() != "effort") {
+            return Err(format!(
+                "reasoning field '{field}' is not supported on /v1/responses"
+            ));
+        }
+        if let Some(effort) = reasoning.get("effort") {
+            if !effort.as_str().is_some_and(|value| {
+                matches!(
+                    value,
+                    "none"
+                        | "off"
+                        | "auto"
+                        | "minimal"
+                        | "low"
+                        | "medium"
+                        | "high"
+                        | "xhigh"
+                        | "max"
+                )
+            }) {
+                return Err("reasoning.effort has an unsupported value".to_owned());
+            }
+            output["reasoning_effort"] = effort.clone();
+        }
     }
     for field in ["temperature", "top_p", "parallel_tool_calls", "user"] {
         if let Some(value) = object.get(field) {
@@ -1881,6 +2096,134 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_reasoning_is_mapped_only_when_explicit() {
+        let unchanged = openai_to_anthropic_request(
+            &json!({"messages":[{"role":"user","content":"hello"}]}),
+            "claude-model",
+        )
+        .unwrap();
+        assert!(unchanged.get("thinking").is_none());
+        assert!(unchanged.get("output_config").is_none());
+
+        for (source, expected_thinking, expected_effort) in [
+            (
+                json!({"reasoning_effort":"low"}),
+                json!({"type":"adaptive"}),
+                Some("low"),
+            ),
+            (
+                json!({"reasoning":{"effort":"max"}}),
+                json!({"type":"adaptive"}),
+                Some("max"),
+            ),
+            (
+                json!({"reasoning_effort":"minimal"}),
+                json!({"type":"adaptive"}),
+                Some("low"),
+            ),
+            (
+                json!({"reasoning_effort":"auto"}),
+                json!({"type":"adaptive"}),
+                None,
+            ),
+            (
+                json!({"reasoning_effort":"none"}),
+                json!({"type":"disabled"}),
+                None,
+            ),
+        ] {
+            let mut request = json!({"messages":[{"role":"user","content":"hello"}]});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(source.as_object().unwrap().clone());
+            let converted = openai_to_anthropic_request(&request, "claude-model").unwrap();
+            assert_eq!(converted["thinking"], expected_thinking, "source={source}");
+            if let Some(effort) = expected_effort {
+                assert_eq!(converted["output_config"], json!({"effort":effort}));
+            } else {
+                assert!(converted.get("output_config").is_none(), "source={source}");
+            }
+        }
+
+        let native_effort = openai_to_anthropic_request(
+            &json!({
+                "messages":[{"role":"user","content":"hello"}],
+                "output_config":{"effort":"high"}
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        assert_eq!(native_effort["output_config"], json!({"effort":"high"}));
+        assert!(native_effort.get("thinking").is_none());
+    }
+
+    #[test]
+    fn anthropic_thinking_validates_modes_and_legacy_budget_boundaries() {
+        let adaptive = openai_to_anthropic_request(
+            &json!({
+                "messages":[{"role":"user","content":"hello"}],
+                "thinking":{"type":"adaptive","display":"summarized"}
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        assert_eq!(
+            adaptive["thinking"],
+            json!({"type":"adaptive","display":"summarized"})
+        );
+
+        let manual = openai_to_anthropic_request(
+            &json!({
+                "messages":[{"role":"user","content":"hello"}],
+                "max_tokens":2048,
+                "thinking":{"type":"enabled","budget_tokens":1024}
+            }),
+            "claude-model",
+        )
+        .unwrap();
+        assert_eq!(
+            manual["thinking"],
+            json!({"type":"enabled","budget_tokens":1024})
+        );
+
+        for request in [
+            json!({"messages":[],"thinking":{"type":"enabled","budget_tokens":1024},"max_tokens":1024}),
+            json!({"messages":[],"thinking":{"type":"enabled","budget_tokens":1000},"max_tokens":2048}),
+            json!({"messages":[],"thinking":{"type":"enabled","budget_tokens":1024},"max_tokens":"2048"}),
+            json!({"messages":[],"thinking":{"type":"adaptive","budget_tokens":1024}}),
+            json!({"messages":[],"thinking":{"type":"adaptive","display":"updates"}}),
+            json!({"messages":[],"thinking":{"type":"disabled","display":"omitted"}}),
+            json!({"messages":[],"thinking":{"type":"between_tools"}}),
+            json!({"messages":[],"thinking":"adaptive"}),
+        ] {
+            assert!(
+                openai_to_anthropic_request(&request, "claude-model").is_err(),
+                "accepted malformed thinking request: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_reasoning_rejects_unknown_values_and_conflicts() {
+        for request in [
+            json!({"messages":[],"reasoning_effort":1}),
+            json!({"messages":[],"reasoning_effort":"unbounded"}),
+            json!({"messages":[],"reasoning":{"effort":"low","summary":"auto"}}),
+            json!({"messages":[],"reasoning_effort":"low","reasoning":{"effort":"high"}}),
+            json!({"messages":[],"reasoning_effort":"none","output_config":{"effort":"low"}}),
+            json!({"messages":[],"reasoning_effort":"low","thinking":{"type":"adaptive"}}),
+            json!({"messages":[],"output_config":{"effort":"adaptive"}}),
+            json!({"messages":[],"output_config":{"effort":"low","format":{"type":"json_schema"}}}),
+        ] {
+            assert!(
+                openai_to_anthropic_request(&request, "claude-model").is_err(),
+                "accepted malformed reasoning request: {request}"
+            );
+        }
+    }
+
+    #[test]
     fn converts_inline_images_in_both_chat_directions_without_losing_order() {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let openai = json!({
@@ -1958,6 +2301,36 @@ mod tests {
             "input":[{"role":"user","content":[{"type":"input_image","image_url":"ftp://example.test/image.png"}]}]
         }))
         .is_err());
+    }
+
+    #[test]
+    fn responses_adapter_preserves_only_supported_reasoning_effort() {
+        let converted = responses_request_to_chat(&json!({
+            "model":"alias",
+            "input":"think carefully",
+            "reasoning":{"effort":"high"}
+        }))
+        .unwrap();
+        assert_eq!(converted["reasoning_effort"], "high");
+        let anthropic = openai_to_anthropic_request(&converted, "claude-model").unwrap();
+        assert_eq!(anthropic["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(anthropic["output_config"], json!({"effort":"high"}));
+
+        for reasoning in [
+            json!("high"),
+            json!({"effort":"unbounded"}),
+            json!({"summary":"auto"}),
+        ] {
+            assert!(
+                responses_request_to_chat(&json!({
+                    "model":"alias",
+                    "input":"hello",
+                    "reasoning":reasoning
+                }))
+                .is_err(),
+                "accepted reasoning={reasoning}"
+            );
+        }
     }
 
     #[test]
