@@ -2,6 +2,7 @@
   const $ = (selector) => document.querySelector(selector);
   const dialog = $('#provider-dialog');
   const form = $('#provider-form');
+  const deviceOAuthDialog = $('#oauth-device-dialog');
   const modelDialog = $('#model-dialog');
   const modelForm = $('#model-form');
   const comboDialog = $('#combo-dialog');
@@ -9,6 +10,7 @@
   const comboTargetEditor = $('#combo-target-editor');
   const accountDialog = $('#account-dialog');
   const accountForm = $('#account-form');
+  let activeDeviceOAuthFlow = null;
   const toastEl = $('#toast');
   let toastTimer;
   let adminTokenPrompt = null;
@@ -1609,7 +1611,7 @@
     }
     if (!isEditing) {
       const expiresValue = String(data.get('expires_at') || '').trim();
-      const oauthValues = ['authorization_url','access_token','refresh_token','token_url','client_id','client_secret','redirect_uri','scope'].map((key) => optional(data.get(key)));
+      const oauthValues = ['authorization_url','device_authorization_url','access_token','refresh_token','token_url','client_id','client_secret','redirect_uri','scope'].map((key) => optional(data.get(key)));
       const scopePolicyEnabled = form.elements.policy_scopes_enabled.checked;
       const grantPolicyEnabled = form.elements.policy_grants_enabled.checked;
       const oauthUsed = oauthValues.some(Boolean) || expiresValue || scopePolicyEnabled || grantPolicyEnabled;
@@ -1621,12 +1623,14 @@
       if (grantPolicyEnabled) {
         oauthPolicy.allowed_grants = [
           ...(form.elements.policy_authorization_code.checked ? ['authorization_code'] : []),
+          ...(form.elements.policy_device_code.checked ? ['device_code'] : []),
           ...(form.elements.policy_refresh_token.checked ? ['refresh_token'] : []),
         ];
       }
       payload.api_key = optional(data.get('api_key'));
       payload.oauth = oauthUsed ? {
         authorization_url: optional(data.get('authorization_url')),
+        device_authorization_url: optional(data.get('device_authorization_url')),
         access_token: optional(data.get('access_token')),
         refresh_token: optional(data.get('refresh_token')),
         token_url: optional(data.get('token_url')),
@@ -1695,11 +1699,90 @@
     } catch (error) { toast(error.message); }
     finally { button.textContent = old; button.disabled = false; }
   }
+  function updateDeviceOAuthStatus(message, state = 'pending') {
+    const status = $('#oauth-device-status');
+    status.textContent = message;
+    status.dataset.state = state;
+  }
+
+  function scheduleDeviceOAuthPoll(flow, seconds) {
+    if (activeDeviceOAuthFlow !== flow) return;
+    clearTimeout(flow.timer);
+    flow.timer = window.setTimeout(() => pollDeviceOAuth(flow), Math.max(1, seconds) * 1000);
+  }
+
+  function finishDeviceOAuth(status, state) {
+    activeDeviceOAuthFlow = null;
+    $('#oauth-device-cancel').textContent = 'Done';
+    updateDeviceOAuthStatus(status, state);
+  }
+
+  function openDeviceOAuth(result, providerId) {
+    const flow = {
+      providerId,
+      flowId: result.flow_id,
+      timer: null,
+      failures: 0,
+    };
+    activeDeviceOAuthFlow = flow;
+    const verificationUrl = result.verification_uri_complete || result.verification_uri;
+    const openLink = $('#oauth-device-open');
+    openLink.href = verificationUrl;
+    $('#oauth-device-user-code').textContent = result.user_code;
+    const expiresAt = new Date(Date.now() + Number(result.expires_in_seconds || 0) * 1000);
+    $('#oauth-device-expiry').textContent = `This code expires ${expiresAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. Keep D-router running until authorization finishes.`;
+    $('#oauth-device-cancel').textContent = 'Cancel';
+    updateDeviceOAuthStatus('Waiting for authorization…');
+    deviceOAuthDialog.showModal();
+    scheduleDeviceOAuthPoll(flow, Number(result.interval_seconds || 5));
+  }
+
+  async function pollDeviceOAuth(flow) {
+    if (activeDeviceOAuthFlow !== flow) return;
+    try {
+      const result = await api(`/api/providers/${encodeURIComponent(flow.providerId)}/oauth/device/${encodeURIComponent(flow.flowId)}/poll`, { method: 'POST' });
+      if (activeDeviceOAuthFlow !== flow) return;
+      flow.failures = 0;
+      if (result.status === 'authorized') {
+        finishDeviceOAuth('Authorization complete. The provider credentials were saved locally.', 'success');
+        await refresh();
+      } else if (result.status === 'denied') {
+        finishDeviceOAuth('Authorization was declined at the provider.', 'error');
+      } else if (result.status === 'expired') {
+        finishDeviceOAuth('This device code expired. Start authorization again to get a new code.', 'error');
+      } else if (result.status === 'failed') {
+        finishDeviceOAuth('The provider could not complete authorization. Check the OAuth settings and try again.', 'error');
+      } else {
+        const message = result.status === 'slow_down'
+          ? 'The provider asked D-router to slow down. Polling will continue at the longer interval.'
+          : result.status === 'temporarily_unavailable'
+            ? 'The provider is temporarily unavailable. D-router will retry.'
+            : 'Waiting for authorization…';
+        updateDeviceOAuthStatus(message);
+        scheduleDeviceOAuthPoll(flow, Number(result.poll_after_seconds || 5));
+      }
+    } catch {
+      if (activeDeviceOAuthFlow !== flow) return;
+      flow.failures += 1;
+      if (flow.failures >= 3) {
+        finishDeviceOAuth('Could not reach the local D-router endpoint. Close this dialog and start again.', 'error');
+        return;
+      }
+      updateDeviceOAuthStatus('Connection interrupted. Retrying the authorization check…');
+      scheduleDeviceOAuthPoll(flow, Math.min(15, 2 ** flow.failures));
+    }
+  }
+
   async function authorizeProvider(id, button) {
     const old = button.textContent; button.textContent = 'Starting…'; button.disabled = true;
     try {
       const result = await api(`/api/providers/${encodeURIComponent(id)}/oauth/start`, { method: 'POST' });
-      window.location.assign(result.authorization_url);
+      if (result.flow_id) {
+        openDeviceOAuth(result, id);
+        button.textContent = old; button.disabled = false;
+      } else {
+        window.location.assign(result.authorization_url);
+      }
     } catch (error) { toast(error.message); button.textContent = old; button.disabled = false; }
   }
   async function removeProvider(id) {
@@ -1850,6 +1933,23 @@
   $('#combo-strategy').addEventListener('change', renderComboPreview);
   document.querySelectorAll('.close-dialog').forEach((button) => button.addEventListener('click', () => dialog.close()));
   document.querySelectorAll('.close-account-dialog').forEach((button) => button.addEventListener('click', () => accountDialog.close()));
+  $('#oauth-device-close').addEventListener('click', () => deviceOAuthDialog.close());
+  $('#oauth-device-cancel').addEventListener('click', () => deviceOAuthDialog.close());
+  $('#oauth-device-copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('#oauth-device-user-code').textContent);
+      toast('Device user code copied.');
+    } catch {
+      toast('Clipboard unavailable. Select the code in the dialog to copy it.');
+    }
+  });
+  deviceOAuthDialog.addEventListener('close', () => {
+    const flow = activeDeviceOAuthFlow;
+    if (!flow) return;
+    activeDeviceOAuthFlow = null;
+    clearTimeout(flow.timer);
+    void api(`/api/providers/${encodeURIComponent(flow.providerId)}/oauth/device/${encodeURIComponent(flow.flowId)}`, { method: 'DELETE' }).catch(() => {});
+  });
   $('#cancel-account-edit').addEventListener('click', resetAccountForm);
   $('#account-selection').addEventListener('change', saveAccountSelection);
   accountForm.addEventListener('submit', saveAccount);

@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod db_backup;
+mod device_oauth;
 mod diagnostics;
 mod images;
 mod native_prompt;

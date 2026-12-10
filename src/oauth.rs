@@ -120,6 +120,7 @@ pub fn token_request(
             .map(|(_, value)| value.as_str())
         {
             Some("authorization_code") => OAuthGrantType::AuthorizationCode,
+            Some("urn:ietf:params:oauth:grant-type:device_code") => OAuthGrantType::DeviceCode,
             Some("refresh_token") => OAuthGrantType::RefreshToken,
             _ => return Err("OAuth grant type is not supported by policy".to_owned()),
         };
@@ -620,6 +621,59 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn device_code_token_request_uses_standard_grant_and_policy_gate() {
+        let config = OAuthConfig {
+            client_id: Some("device-client".to_owned()),
+            policy: Some(crate::config::OAuthPolicy {
+                allowed_grants: Some(vec![OAuthGrantType::DeviceCode]),
+                ..crate::config::OAuthPolicy::default()
+            }),
+            ..OAuthConfig::default()
+        };
+        let request = token_request(
+            reqwest::Client::new().post("https://auth.example.test/token"),
+            &config,
+            vec![
+                (
+                    "grant_type".to_owned(),
+                    "urn:ietf:params:oauth:grant-type:device_code".to_owned(),
+                ),
+                ("device_code".to_owned(), "opaque-device-code".to_owned()),
+            ],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let fields = token_fields(&request);
+        assert!(fields.iter().any(|(key, value)| key == "grant_type"
+            && value == "urn:ietf:params:oauth:grant-type:device_code"));
+        assert!(
+            fields
+                .iter()
+                .any(|(key, value)| key == "device_code" && value == "opaque-device-code")
+        );
+
+        let disallowed = OAuthConfig {
+            policy: Some(crate::config::OAuthPolicy {
+                allowed_grants: Some(vec![OAuthGrantType::AuthorizationCode]),
+                ..crate::config::OAuthPolicy::default()
+            }),
+            ..config
+        };
+        assert!(
+            token_request(
+                reqwest::Client::new().post("https://auth.example.test/token"),
+                &disallowed,
+                vec![(
+                    "grant_type".to_owned(),
+                    "urn:ietf:params:oauth:grant-type:device_code".to_owned(),
+                )],
+            )
+            .is_err()
+        );
     }
 
     #[test]

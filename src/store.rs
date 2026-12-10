@@ -1,8 +1,9 @@
 use crate::config::{
     AccountSelection, AppConfig, ClientApiAccountRef, ClientApiEndpoint, ClientApiKey,
-    ComboStrategy, CredentialAccount, ModelCapability, ModelCombo, ModelMapping, Provider,
-    SettingsInput,
+    ComboStrategy, CredentialAccount, ModelCapability, ModelCombo, ModelMapping, OAuthConfig,
+    Provider, SettingsInput,
 };
+use crate::device_oauth::PendingDeviceOAuth;
 use crate::oauth::PendingOAuth;
 use crate::quota::{QuotaStatus, QuotaStatusView, StoredQuotaStatus};
 use crate::streaming::TokenUsage;
@@ -331,6 +332,7 @@ pub struct InnerState {
     model_discovery_cache: Mutex<HashMap<String, ModelDiscoveryCacheEntry>>,
     oauth_refresh_locks: Mutex<OAuthRefreshLockMap>,
     pub oauth_pending: Mutex<HashMap<String, PendingOAuth>>,
+    pub oauth_device_pending: Mutex<HashMap<String, PendingDeviceOAuth>>,
     metrics: Mutex<UsageMetrics>,
     pub api_key: Option<String>,
     pub admin_token: Option<String>,
@@ -420,6 +422,7 @@ impl AppState {
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
+            oauth_device_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: env::var("D_ROUTER_API_KEY").ok().filter(|s| !s.is_empty()),
             admin_token: env::var("D_ROUTER_ADMIN_TOKEN")
@@ -446,6 +449,7 @@ impl AppState {
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
+            oauth_device_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: None,
             admin_token: None,
@@ -757,8 +761,9 @@ impl AppState {
     }
 
     pub async fn save_config(&self, config: AppConfig) -> anyhow::Result<()> {
+        let mut current = self.0.config.write().await;
         persist(&self.0.config_path, &config)?;
-        *self.0.config.write().await = config;
+        *current = config;
         Ok(())
     }
 
@@ -1442,6 +1447,86 @@ impl AppState {
             *existing = provider;
         }
         self.save_config(cfg).await
+    }
+
+    pub async fn update_provider_oauth_account_if_setup_matches(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_setup: &OAuthConfig,
+        mut updated_oauth: OAuthConfig,
+    ) -> anyhow::Result<bool> {
+        let mut current = self.0.config.write().await;
+        let mut next = current.clone();
+        let Some(provider) = next
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == provider_id)
+        else {
+            return Ok(false);
+        };
+        provider.materialize_legacy_account();
+        let Some(account) = provider
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+        else {
+            return Ok(false);
+        };
+        let Some(current_oauth) = account.oauth.as_ref() else {
+            return Ok(false);
+        };
+        if !current_oauth.same_setup(expected_setup) {
+            return Ok(false);
+        }
+        if updated_oauth.refresh_token == expected_setup.refresh_token {
+            updated_oauth.refresh_token = current_oauth.refresh_token.clone();
+        }
+        account.oauth = Some(updated_oauth);
+        persist(&self.0.config_path, &next)?;
+        *current = next;
+        Ok(true)
+    }
+
+    pub async fn update_provider_oauth_account_if_snapshot_matches(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_oauth: &OAuthConfig,
+        updated_oauth: OAuthConfig,
+    ) -> anyhow::Result<bool> {
+        let mut current = self.0.config.write().await;
+        let mut next = current.clone();
+        let Some(provider) = next
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == provider_id)
+        else {
+            return Ok(false);
+        };
+        provider.materialize_legacy_account();
+        let Some(account) = provider
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+        else {
+            return Ok(false);
+        };
+        let Some(current_oauth) = account.oauth.as_ref() else {
+            return Ok(false);
+        };
+        if !current_oauth.same_setup(expected_oauth)
+            || current_oauth.access_token != expected_oauth.access_token
+            || current_oauth.refresh_token != expected_oauth.refresh_token
+            || current_oauth.expires_at != expected_oauth.expires_at
+            || current_oauth.refresh_status != expected_oauth.refresh_status
+        {
+            return Ok(false);
+        }
+        account.oauth = Some(updated_oauth);
+        persist(&self.0.config_path, &next)?;
+        *current = next;
+        Ok(true)
     }
 
     pub async fn record(&self, event: UsageEvent) {
@@ -3080,6 +3165,7 @@ mod tests {
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
+            oauth_device_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: None,
             admin_token: None,
@@ -3109,6 +3195,7 @@ mod tests {
             model_discovery_cache: Mutex::new(HashMap::new()),
             oauth_refresh_locks: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
+            oauth_device_pending: Mutex::new(HashMap::new()),
             metrics: Mutex::new(UsageMetrics::default()),
             api_key: None,
             admin_token: None,
@@ -3124,6 +3211,105 @@ mod tests {
             .await
             .query_row("SELECT COUNT(*) FROM quota_snapshots", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oauth_snapshot_update_preserves_other_accounts_and_rejects_stale_tokens() {
+        let oauth = crate::config::OAuthConfig {
+            access_token: Some("target-access-old".to_owned()),
+            refresh_token: Some("target-refresh-old".to_owned()),
+            ..crate::config::OAuthConfig::default()
+        };
+        let mut target = crate::config::CredentialAccount::legacy(None, Some(oauth.clone()));
+        target.id = "target-account".to_owned();
+        target.name = "Target account name".to_owned();
+        let mut other_oauth = oauth.clone();
+        other_oauth.access_token = Some("other-access".to_owned());
+        other_oauth.refresh_token = Some("other-refresh".to_owned());
+        let mut other = crate::config::CredentialAccount::legacy(None, Some(other_oauth));
+        other.id = "other-account".to_owned();
+        let mut provider = test_provider("provider-a");
+        provider.accounts = vec![target, other];
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-oauth-snapshot-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            config_path.clone(),
+        );
+
+        let mut refreshed = oauth.clone();
+        refreshed.access_token = Some("target-access-new".to_owned());
+        assert!(
+            state
+                .update_provider_oauth_account_if_snapshot_matches(
+                    "provider-a",
+                    "target-account",
+                    &oauth,
+                    refreshed.clone(),
+                )
+                .await
+                .unwrap()
+        );
+        let stored = state.find_provider("provider-a").await.unwrap();
+        let accounts = stored.credential_accounts();
+        let target = accounts
+            .iter()
+            .find(|account| account.id == "target-account")
+            .unwrap();
+        assert_eq!(target.name, "Target account name");
+        assert_eq!(
+            target.oauth.as_ref().unwrap().access_token.as_deref(),
+            Some("target-access-new")
+        );
+        let other = accounts
+            .iter()
+            .find(|account| account.id == "other-account")
+            .unwrap();
+        assert_eq!(
+            other.oauth.as_ref().unwrap().access_token.as_deref(),
+            Some("other-access")
+        );
+        assert_eq!(
+            other.oauth.as_ref().unwrap().refresh_token.as_deref(),
+            Some("other-refresh")
+        );
+
+        let mut edited = state.config_snapshot().await;
+        edited.providers[0].accounts[0]
+            .oauth
+            .as_mut()
+            .unwrap()
+            .access_token = Some("manually-edited-access".to_owned());
+        state.save_config(edited).await.unwrap();
+        let mut stale_result = refreshed.clone();
+        stale_result.access_token = Some("stale-refresh-result".to_owned());
+        assert!(
+            !state
+                .update_provider_oauth_account_if_snapshot_matches(
+                    "provider-a",
+                    "target-account",
+                    &refreshed,
+                    stale_result.clone(),
+                )
+                .await
+                .unwrap()
+        );
+        let current = state.find_provider("provider-a").await.unwrap();
+        assert_eq!(
+            current.credential_accounts()[0]
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("manually-edited-access")
+        );
+        let _ = std::fs::remove_file(config_path);
     }
 
     #[tokio::test]

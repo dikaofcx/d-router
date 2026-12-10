@@ -769,6 +769,17 @@ tbody tr:hover:not(.trace-detail-row) { background: #111b23; }
 .dialog-head { display: flex; justify-content: space-between; gap: 18px; margin-bottom: 20px; }
 .dialog-head h2 { margin: 0 0 6px; color: var(--text); font-size: 22px; font-weight: 670; letter-spacing: -.03em; }
 .dialog-head p { margin: 0; color: var(--muted); font-size: 12px; }
+.device-oauth-dialog { width: min(500px, calc(100% - 28px)); }
+.device-oauth-body { padding: 24px; }
+.device-oauth-open { display: inline-flex; margin-bottom: 17px; text-decoration: none; }
+.device-oauth-code-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 15px; border: 1px solid #35526a; border-radius: 7px; background: #0a141d; }
+.device-oauth-code-row > div { display: grid; gap: 7px; min-width: 0; }
+.device-oauth-code-row code { overflow-wrap: anywhere; color: #cdeaff; font: 700 22px/1.25 var(--mono); letter-spacing: .08em; }
+.device-oauth-code-row .copy-button { flex: none; margin-left: 0; }
+.device-oauth-status { margin: 14px 0 5px; color: var(--blue-hover); font-size: 13px; line-height: 1.5; }
+.device-oauth-status[data-state="success"] { color: var(--mint); }
+.device-oauth-status[data-state="error"] { color: #ffadb3; }
+.device-oauth-expiry { margin: 0; }
 .close-dialog { flex: none; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 15px; }
 .form-grid label { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 12px; }

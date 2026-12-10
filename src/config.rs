@@ -181,6 +181,7 @@ pub enum OAuthRefreshStatus {
 #[serde(rename_all = "snake_case")]
 pub enum OAuthGrantType {
     AuthorizationCode,
+    DeviceCode,
     RefreshToken,
 }
 
@@ -309,6 +310,8 @@ fn parse_oauth_scopes(scope: Option<&str>) -> Result<std::collections::HashSet<S
 #[serde(default)]
 pub struct OAuthConfig {
     pub authorization_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_url: Option<String>,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub token_url: Option<String>,
@@ -337,6 +340,10 @@ impl OAuthConfig {
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
             || self
+                .device_authorization_url
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            || self
                 .token_url
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
@@ -357,6 +364,42 @@ impl OAuthConfig {
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
             || self.policy.is_some()
+    }
+
+    pub fn is_setup_configured(&self) -> bool {
+        let common = self
+            .token_url
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            && self
+                .client_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+        common
+            && ((self
+                .authorization_url
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                && self
+                    .redirect_uri
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()))
+                || self
+                    .device_authorization_url
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()))
+    }
+
+    pub fn same_setup(&self, other: &Self) -> bool {
+        self.authorization_url == other.authorization_url
+            && self.device_authorization_url == other.device_authorization_url
+            && self.token_url == other.token_url
+            && self.client_id == other.client_id
+            && self.client_secret == other.client_secret
+            && self.redirect_uri == other.redirect_uri
+            && self.scope == other.scope
+            && self.policy == other.policy
+            && self.token_request_encoding == other.token_request_encoding
     }
 
     pub fn validate_policy(&self) -> Result<(), String> {
@@ -430,6 +473,10 @@ impl CredentialAccount {
                         .is_some_and(|v| !v.is_empty())
                     || oauth
                         .authorization_url
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                    || oauth
+                        .device_authorization_url
                         .as_deref()
                         .is_some_and(|v| !v.trim().is_empty())
             })
@@ -639,24 +686,10 @@ impl From<&CredentialAccount> for AccountSummary {
                         .as_deref()
                         .is_some_and(|v| !v.is_empty())
             }),
-            oauth_configured: account.oauth.as_ref().is_some_and(|oauth| {
-                oauth
-                    .authorization_url
-                    .as_deref()
-                    .is_some_and(|v| !v.trim().is_empty())
-                    && oauth
-                        .token_url
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-                    && oauth
-                        .client_id
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-                    && oauth
-                        .redirect_uri
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-            }),
+            oauth_configured: account
+                .oauth
+                .as_ref()
+                .is_some_and(OAuthConfig::is_setup_configured),
             cooldown_remaining_seconds: None,
             consecutive_failures: 0,
             quota_status: None,
@@ -708,16 +741,10 @@ impl From<&Provider> for ProviderSummary {
                 })
             }),
             oauth_configured: credential_accounts.iter().any(|account| {
-                account.oauth.as_ref().is_some_and(|o| {
-                    o.authorization_url
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty())
-                        && o.token_url.as_deref().is_some_and(|v| !v.trim().is_empty())
-                        && o.client_id.as_deref().is_some_and(|v| !v.trim().is_empty())
-                        && o.redirect_uri
-                            .as_deref()
-                            .is_some_and(|v| !v.trim().is_empty())
-                })
+                account
+                    .oauth
+                    .as_ref()
+                    .is_some_and(OAuthConfig::is_setup_configured)
             }),
             accounts: credential_accounts
                 .iter()
@@ -988,9 +1015,7 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<OAuthPolicy>(r#"{"unexpected":true}"#).is_err());
-        assert!(
-            serde_json::from_str::<OAuthPolicy>(r#"{"allowed_grants":["device_code"]}"#).is_err()
-        );
+        assert!(serde_json::from_str::<OAuthPolicy>(r#"{"allowed_grants":["implicit"]}"#).is_err());
     }
 
     #[test]

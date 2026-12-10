@@ -48,10 +48,10 @@
           <a class="nav-link" href="/settings" aria-label="Settings" title="Settings"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1a1.8 1.8 0 1 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .9v.2a1.8 1.8 0 1 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.9l-.1.1a1.8 1.8 0 1 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.9-3h-.2a1.8 1.8 0 1 1 0-3.6h.2a1.8 1.8 0 0 0 .9-3l-.1-.1a1.8 1.8 0 1 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.9v-.2a1.8 1.8 0 1 1 3.6 0v.2a1.8 1.8 0 0 0 3 .9l.1-.1a1.8 1.8 0 1 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .9 3h.2a1.8 1.8 0 1 1 0 3.6h-.2a1.8 1.8 0 0 0-.9 3Z" transform="translate(0 1) scale(.92)"/></svg><span class="nav-text">Settings</span></a>
         </div>
       </nav>
-      <div class="rail-bottom">
-        <div class="rail-status"><span class="pulse"></span><span><strong>On this machine</strong><small>Local-first · Rust</small></span></div>
-        <div class="rail-version">D-ROUTER <span>0.1.1</span></div>
-      </div>
+        <div class="rail-bottom">
+          <div class="rail-status"><span class="pulse"></span><span><strong>On this machine</strong><small>Local-first · Rust</small></span></div>
+          <div class="rail-version">D-ROUTER <span>__D_ROUTER_VERSION__</span></div>
+        </div>
     </aside>
 
     <main class="main" id="main-content" tabindex="-1">
@@ -297,8 +297,9 @@
         </fieldset>
         <div id="provider-credential-fields" class="provider-credential-fields span-two">
           <label>API key <span class="optional">OPTIONAL</span><input name="api_key" type="password" autocomplete="off" placeholder="Stored locally; never shown back"></label>
-          <details class="advanced"><summary>OAuth Authorization Code + PKCE or refresh token (optional)</summary><div class="form-grid advanced-grid">
+          <details class="advanced"><summary>OAuth Authorization Code + PKCE, Device Code, or refresh token (optional)</summary><div class="form-grid advanced-grid">
             <label class="span-two">Authorization endpoint<input name="authorization_url" type="url" placeholder="https://auth.example.com/oauth/authorize"></label>
+            <label class="span-two">Device authorization endpoint <span class="optional">OPTIONAL</span><input name="device_authorization_url" type="url" placeholder="https://auth.example.com/oauth/device/code"><small>Set this instead of the authorization endpoint for OAuth 2.0 Device Authorization Grant.</small></label>
             <label class="span-two">Token endpoint<input name="token_url" type="url" placeholder="https://auth.example.com/oauth/token"></label>
             <label>Client ID<input name="client_id" autocomplete="off"></label><label>Client secret <span class="optional">OPTIONAL</span><input name="client_secret" type="password" autocomplete="off"></label>
             <label class="span-two">Registered callback URI<input name="redirect_uri" type="url" placeholder="http://127.0.0.1:20128/oauth/callback"><small>Register this exact URI with your OAuth server. HTTP is allowed only on loopback.</small></label>
@@ -307,18 +308,28 @@
               <label class="check-row"><input name="policy_scopes_enabled" type="checkbox"><span>Restrict requested and returned scopes</span></label>
               <label class="span-two">Allowed scopes<textarea name="allowed_scopes" rows="2" placeholder="read&#10;models:write"></textarea><small>One scope per line. When enabled, every requested or returned scope must be listed; an empty list denies all scopes.</small></label>
               <label class="check-row"><input name="policy_grants_enabled" type="checkbox"><span>Restrict OAuth grant types</span></label>
-              <div class="form-grid"><label class="check-row"><input name="policy_authorization_code" type="checkbox"><span>Authorization code</span></label><label class="check-row"><input name="policy_refresh_token" type="checkbox"><span>Refresh token</span></label></div>
-              <p class="helper-note span-two">When grant restriction is enabled, only selected grant types can be sent. An empty selection denies both.</p>
+              <div class="form-grid"><label class="check-row"><input name="policy_authorization_code" type="checkbox"><span>Authorization code</span></label><label class="check-row"><input name="policy_device_code" type="checkbox"><span>Device Code</span></label><label class="check-row"><input name="policy_refresh_token" type="checkbox"><span>Refresh token</span></label></div>
+              <p class="helper-note span-two">When grant restriction is enabled, only selected grant types can be sent. An empty selection denies all three.</p>
             </fieldset>
             <label class="span-two">Access token <span class="optional">OPTIONAL · MANUAL</span><input name="access_token" type="password" autocomplete="off"></label>
             <label class="span-two">Refresh token <span class="optional">OPTIONAL · MANUAL</span><input name="refresh_token" type="password" autocomplete="off"></label>
             <label class="span-two">Expires at<input name="expires_at" type="datetime-local"></label>
-          </div><p class="helper-note">Generic OAuth 2.0 only. Authorization Code uses state + PKCE S256; vendor-specific sign-in, device-code, and custom token formats are not included.</p></details>
+          </div><p class="helper-note">Generic OAuth 2.0 only. Authorization Code uses state + PKCE S256. Device Code keeps the device code in memory, polls on the provider interval, and never sends it to the browser.</p></details>
         </div>
       </div>
       <div id="form-error" class="form-error" role="alert"></div>
       <div class="dialog-actions"><button class="button button-quiet close-dialog" type="button">Cancel</button><button class="button button-primary" id="provider-form-submit" type="submit">Save provider</button></div>
     </form>
+  </dialog>
+  <dialog id="oauth-device-dialog" class="provider-dialog device-oauth-dialog" aria-labelledby="oauth-device-title">
+    <div class="device-oauth-body">
+      <div class="dialog-head"><div><h2 id="oauth-device-title">Authorize this provider</h2><p>Open the provider verification page and enter this one-time user code.</p></div><button class="icon-button" id="oauth-device-close" type="button" aria-label="Close authorization dialog">×</button></div>
+      <a id="oauth-device-open" class="button button-primary device-oauth-open" href="#" target="_blank" rel="noopener noreferrer">Open verification page ↗</a>
+      <div class="device-oauth-code-row"><div><span class="metric-label">ONE-TIME USER CODE</span><code id="oauth-device-user-code">—</code></div><button class="copy-button" id="oauth-device-copy" type="button">Copy code</button></div>
+      <p id="oauth-device-status" class="device-oauth-status" role="status" aria-live="polite">Waiting for authorization…</p>
+      <p id="oauth-device-expiry" class="helper-note device-oauth-expiry"></p>
+      <div class="dialog-actions"><button class="button button-quiet" id="oauth-device-cancel" type="button">Cancel</button></div>
+    </div>
   </dialog>
   <dialog id="account-dialog" class="provider-dialog account-dialog">
     <div class="account-dialog-body">

@@ -7,6 +7,11 @@ use crate::{
         ProviderBudgetInput, ProviderInput, ProviderSummary, SettingsInput, Tier,
         TokenRequestEncoding,
     },
+    device_oauth::{
+        DevicePollError, MAX_DEVICE_FLOW_POLLS, PendingDeviceOAuth,
+        build_device_authorization_request, classify_device_poll_error,
+        parse_device_authorization_response,
+    },
     images, json_schema, native_prompt, native_token_count, network,
     oauth::{
         CALLBACK_PATH, FLOW_TTL, PendingOAuth, RefreshDisposition, RefreshFailureClassification,
@@ -170,6 +175,14 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/api/providers/{id}/test", post(test_provider))
         .route("/api/providers/{id}/oauth/start", post(start_oauth))
+        .route(
+            "/api/providers/{id}/oauth/device/{flow_id}/poll",
+            post(poll_device_oauth),
+        )
+        .route(
+            "/api/providers/{id}/oauth/device/{flow_id}",
+            axum::routing::delete(cancel_device_oauth),
+        )
         .route(CALLBACK_PATH, get(oauth_callback))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/budget", get(get_budget).put(put_budget))
@@ -213,10 +226,9 @@ pub fn app(state: AppState) -> Router {
 }
 
 async fn index() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        include_str!("../web/index.html"),
-    )
+    let html = include_str!("../web/index.html")
+        .replace("__D_ROUTER_VERSION__", env!("CARGO_PKG_VERSION"));
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
 }
 async fn dashboard_page(Path(page): Path<String>) -> Response {
     if matches!(
@@ -1936,6 +1948,7 @@ fn validate_oauth_config(config: Option<&OAuthConfig>) -> Result<(), String> {
     if config.policy.is_some()
         && ![
             config.authorization_url.as_deref(),
+            config.device_authorization_url.as_deref(),
             config.access_token.as_deref(),
             config.refresh_token.as_deref(),
             config.token_url.as_deref(),
@@ -1992,39 +2005,65 @@ fn validate_oauth_config(config: Option<&OAuthConfig>) -> Result<(), String> {
         }
         _ => {}
     }
-    let flow_started = config.authorization_url.is_some()
+    let device_flow_started = config.device_authorization_url.is_some();
+    let code_flow_started = config.authorization_url.is_some()
         || config.redirect_uri.is_some()
-        || config.scope.is_some();
-    if !flow_started {
-        return Ok(());
+        || (config.scope.is_some() && !device_flow_started);
+    if code_flow_started {
+        let auth_url = config
+            .authorization_url
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("OAuth authorization endpoint is required for Authorization Code flow")?;
+        validate_endpoint(auth_url)?;
+        let token_url = config
+            .token_url
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("OAuth token endpoint is required for Authorization Code flow")?;
+        let parsed_token_url = validate_endpoint(token_url)?;
+        if parsed_token_url.query().is_some() {
+            return Err("OAuth token endpoint must not contain a query string".to_owned());
+        }
+        if config
+            .client_id
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err("OAuth client ID is required for Authorization Code flow".to_owned());
+        }
+        let redirect_uri = config
+            .redirect_uri
+            .as_deref()
+            .ok_or("OAuth redirect URI is required for Authorization Code flow")?;
+        validate_redirect_uri(redirect_uri)?;
     }
-    let auth_url = config
-        .authorization_url
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("OAuth authorization endpoint is required for Authorization Code flow")?;
-    validate_endpoint(auth_url)?;
-    let token_url = config
-        .token_url
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("OAuth token endpoint is required for Authorization Code flow")?;
-    let parsed_token_url = validate_endpoint(token_url)?;
-    if parsed_token_url.query().is_some() {
-        return Err("OAuth token endpoint must not contain a query string".to_owned());
+    if let Some(device_url) = config.device_authorization_url.as_deref() {
+        if device_url.trim().is_empty() {
+            return Err("OAuth device authorization endpoint is required".to_owned());
+        }
+        let parsed_device_url = validate_endpoint(device_url)?;
+        if parsed_device_url.query().is_some() {
+            return Err(
+                "OAuth device authorization endpoint must not contain a query string".to_owned(),
+            );
+        }
+        let token_url = config
+            .token_url
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("OAuth token endpoint is required for Device Code flow")?;
+        if validate_endpoint(token_url)?.query().is_some() {
+            return Err("OAuth token endpoint must not contain a query string".to_owned());
+        }
+        if config
+            .client_id
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err("OAuth client ID is required for Device Code flow".to_owned());
+        }
     }
-    if config
-        .client_id
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
-    {
-        return Err("OAuth client ID is required for Authorization Code flow".to_owned());
-    }
-    let redirect_uri = config
-        .redirect_uri
-        .as_deref()
-        .ok_or("OAuth redirect URI is required for Authorization Code flow")?;
-    validate_redirect_uri(redirect_uri)?;
     Ok(())
 }
 
@@ -6457,6 +6496,7 @@ async fn credential_for_account(
         credential_provider.api_key = account.api_key.clone();
         credential_provider.oauth = account.oauth.clone();
     }
+    let expected_oauth = account.oauth.clone();
     let (credential_provider, token) = match credential_for_single(credential_provider).await {
         Ok(result) => result,
         Err(failure) => {
@@ -6503,15 +6543,25 @@ async fn credential_for_account(
                 .as_ref()
                 .and_then(|o| o.refresh_status.as_ref());
     if changed {
-        account.api_key = credential_provider.api_key;
-        account.oauth = credential_provider.oauth;
-        let replaced = state
-            .replace_account(&provider.id, account.clone())
-            .await
-            .map_err(|_| "OAuth token refreshed but could not persist configuration".to_owned())?;
-        if !replaced {
+        let persisted = match (expected_oauth.as_ref(), credential_provider.oauth.as_ref()) {
+            (Some(expected), Some(updated)) => state
+                .update_provider_oauth_account_if_snapshot_matches(
+                    &provider.id,
+                    &account.id,
+                    expected,
+                    updated.clone(),
+                )
+                .await
+                .map_err(|_| {
+                    "OAuth token refreshed but could not persist configuration".to_owned()
+                })?,
+            _ => false,
+        };
+        if !persisted {
             return Err("OAuth token refreshed but could not persist configuration".to_owned());
         }
+        account.api_key = credential_provider.api_key;
+        account.oauth = credential_provider.oauth;
     }
     Ok((provider, account, token))
 }
@@ -6718,15 +6768,17 @@ async fn bounded_oauth_error_body(response: reqwest::Response, limit: usize) -> 
 async fn persist_oauth_refresh_failure(
     state: &AppState,
     provider_id: &str,
-    mut account: CredentialAccount,
+    account: CredentialAccount,
     failure: &OAuthRefreshError,
 ) -> Result<(), String> {
     let Some(classification) = failure.classification else {
         return Ok(());
     };
-    let Some(oauth) = account.oauth.as_mut() else {
+    let account_id = account.id.clone();
+    let Some(mut oauth) = account.oauth else {
         return Ok(());
     };
+    let expected_oauth = oauth.clone();
     let now = Utc::now();
     oauth.refresh_status = match classification.disposition {
         RefreshDisposition::Terminal => {
@@ -6757,11 +6809,16 @@ async fn persist_oauth_refresh_failure(
         }
         RefreshDisposition::Other => return Ok(()),
     };
-    let replaced = state
-        .replace_account(provider_id, account)
+    let persisted = state
+        .update_provider_oauth_account_if_snapshot_matches(
+            provider_id,
+            &account_id,
+            &expected_oauth,
+            oauth,
+        )
         .await
         .map_err(|_| "Could not persist OAuth refresh status".to_owned())?;
-    if !replaced {
+    if !persisted {
         return Err("Could not persist OAuth refresh status".to_owned());
     }
     Ok(())
@@ -6802,10 +6859,8 @@ async fn refresh_account_after_rejection(
         }
         let expired_at = Utc::now() - ChronoDuration::seconds(1);
         oauth.expires_at = Some(expired_at);
-        if let Some(oauth) = current_account.oauth.as_mut() {
-            oauth.expires_at = Some(expired_at);
-        }
     }
+    let expected_oauth = current_account.oauth.clone();
 
     let (credential_provider, token) = match credential_for_single(credential_provider).await {
         Ok(result) => result,
@@ -6861,15 +6916,25 @@ async fn refresh_account_after_rejection(
                 .as_ref()
                 .and_then(|oauth| oauth.refresh_status.as_ref());
     if changed {
-        current_account.api_key = credential_provider.api_key;
-        current_account.oauth = credential_provider.oauth;
-        let replaced = state
-            .replace_account(&provider.id, current_account.clone())
-            .await
-            .map_err(|_| "OAuth token refreshed but could not persist configuration".to_owned())?;
-        if !replaced {
+        let persisted = match (expected_oauth.as_ref(), credential_provider.oauth.as_ref()) {
+            (Some(expected), Some(updated)) => state
+                .update_provider_oauth_account_if_snapshot_matches(
+                    &provider.id,
+                    &current_account.id,
+                    expected,
+                    updated.clone(),
+                )
+                .await
+                .map_err(|_| {
+                    "OAuth token refreshed but could not persist configuration".to_owned()
+                })?,
+            _ => false,
+        };
+        if !persisted {
             return Err("OAuth token refreshed but could not persist configuration".to_owned());
         }
+        current_account.api_key = credential_provider.api_key;
+        current_account.oauth = credential_provider.oauth;
     }
     Ok((current_account, token))
 }
@@ -7849,6 +7914,9 @@ async fn start_oauth(
     if let Err(message) = validate_oauth_config(Some(&oauth)) {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
+    if oauth.device_authorization_url.is_some() {
+        return start_device_oauth(state, provider.id, account.id, oauth).await;
+    }
 
     let flow_state = Uuid::new_v4().simple().to_string();
     let code_verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -7880,6 +7948,422 @@ async fn start_oauth(
         },
     );
     let mut response = Json(json!({"authorization_url":authorization_url})).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn start_device_oauth(
+    state: AppState,
+    provider_id: String,
+    account_id: String,
+    oauth: OAuthConfig,
+) -> Response {
+    if let Err(message) = oauth.validate_grant(OAuthGrantType::DeviceCode) {
+        return device_oauth_error(StatusCode::BAD_REQUEST, &message, "invalid_request_error");
+    }
+    let device_url = match oauth.device_authorization_url.as_deref() {
+        Some(value) => match validate_endpoint(value) {
+            Ok(parsed) if parsed.query().is_none() => parsed,
+            _ => {
+                return device_oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "OAuth device authorization endpoint is invalid",
+                    "invalid_request_error",
+                );
+            }
+        },
+        None => {
+            return device_oauth_error(
+                StatusCode::BAD_REQUEST,
+                "OAuth device authorization endpoint is not configured",
+                "invalid_request_error",
+            );
+        }
+    };
+    let (client, device_url) =
+        match network::prepare_client(device_url.as_str(), Duration::from_secs(15)).await {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                return device_oauth_error(
+                    StatusCode::BAD_GATEWAY,
+                    "OAuth device authorization endpoint is blocked or unavailable",
+                    "upstream_error",
+                );
+            }
+        };
+    let request = match build_device_authorization_request(client.post(device_url), &oauth) {
+        Ok(request) => request,
+        Err(message) => {
+            return device_oauth_error(StatusCode::BAD_REQUEST, &message, "invalid_request_error");
+        }
+    };
+    let response = match request.send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(_) | Err(_) => {
+            return device_oauth_error(
+                StatusCode::BAD_GATEWAY,
+                "OAuth device authorization request failed",
+                "upstream_error",
+            );
+        }
+    };
+    let Some(bytes) = bounded_oauth_error_body(response, 1_048_576).await else {
+        return device_oauth_error(
+            StatusCode::BAD_GATEWAY,
+            "OAuth device authorization response is too large or unreadable",
+            "upstream_error",
+        );
+    };
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(_) => {
+            return device_oauth_error(
+                StatusCode::BAD_GATEWAY,
+                "OAuth device authorization response is invalid",
+                "upstream_error",
+            );
+        }
+    };
+    let authorization = match parse_device_authorization_response(&body) {
+        Ok(response) => response,
+        Err(message) => {
+            return device_oauth_error(StatusCode::BAD_GATEWAY, &message, "upstream_error");
+        }
+    };
+    let expires_in_seconds = authorization.expires_in.as_secs();
+    let interval_seconds = authorization.interval.as_secs();
+    let flow_id = Uuid::new_v4().simple().to_string();
+    let now = Instant::now();
+    let mut flows = state.0.oauth_device_pending.lock().await;
+    flows.retain(|_, flow| {
+        now < flow.expires_at && (flow.polling || flow.polls < MAX_DEVICE_FLOW_POLLS)
+    });
+    if flows.len() >= 64 {
+        return device_oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pending OAuth device flows; finish or cancel one and retry",
+            "rate_limit_error",
+        );
+    }
+    let pending =
+        PendingDeviceOAuth::from_authorization(provider_id, account_id, oauth, authorization, now);
+    let response_body = json!({
+        "flow_id": flow_id,
+        "user_code": pending.user_code,
+        "verification_uri": pending.verification_uri,
+        "verification_uri_complete": pending.verification_uri_complete,
+        "interval_seconds": interval_seconds,
+        "expires_in_seconds": expires_in_seconds,
+    });
+    flows.insert(flow_id, pending);
+    let mut response = Json(response_body).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn poll_device_oauth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((provider_id, flow_id)): Path<(String, String)>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return device_oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "Admin token required",
+            "authentication_error",
+        );
+    }
+    let now = Instant::now();
+    let flow = {
+        let mut flows = state.0.oauth_device_pending.lock().await;
+        let Some(existing) = flows.get(&flow_id) else {
+            return device_oauth_error(
+                StatusCode::NOT_FOUND,
+                "OAuth device flow not found",
+                "not_found_error",
+            );
+        };
+        if existing.provider_id != provider_id {
+            return device_oauth_error(
+                StatusCode::NOT_FOUND,
+                "OAuth device flow not found",
+                "not_found_error",
+            );
+        }
+        if now >= existing.expires_at {
+            flows.remove(&flow_id);
+            return device_oauth_reply("expired", None);
+        }
+        if existing.polling {
+            return device_oauth_reply("authorization_pending", Some(1));
+        }
+        if existing.polls >= MAX_DEVICE_FLOW_POLLS {
+            flows.remove(&flow_id);
+            return device_oauth_reply("expired", None);
+        }
+        if !existing.poll_due(now) {
+            return device_oauth_reply(
+                "authorization_pending",
+                Some(existing.seconds_until_poll(now).max(1)),
+            );
+        }
+        let Some(flow) = flows.get_mut(&flow_id) else {
+            return device_oauth_reply("cancelled", None);
+        };
+        if !flow.begin_poll(now) {
+            return device_oauth_reply("authorization_pending", Some(1));
+        }
+        flow.clone()
+    };
+    if flow
+        .config
+        .validate_grant(OAuthGrantType::DeviceCode)
+        .is_err()
+    {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    }
+    let Some((_, account)) =
+        latest_credential_account(&state, &provider_id, &flow.account_id).await
+    else {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    };
+    if account
+        .oauth
+        .as_ref()
+        .is_none_or(|current| !same_oauth_setup(current, &flow.config))
+    {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    }
+    let refresh_lock = state
+        .oauth_refresh_lock(&flow.provider_id, &flow.account_id)
+        .await;
+    let _refresh_guard = refresh_lock.lock().await;
+    let token_url = match flow.config.token_url.as_deref() {
+        Some(value) => match validate_endpoint(value) {
+            Ok(parsed) if parsed.query().is_none() => parsed,
+            _ => return finish_device_oauth(&state, &flow_id, "failed").await,
+        },
+        None => return finish_device_oauth(&state, &flow_id, "failed").await,
+    };
+    let (client, token_url) =
+        match network::prepare_client(token_url.as_str(), Duration::from_secs(15)).await {
+            Ok(prepared) => prepared,
+            Err(_) => return finish_device_oauth(&state, &flow_id, "failed").await,
+        };
+    let request = match crate::oauth::token_request(
+        client.post(token_url),
+        &flow.config,
+        vec![
+            (
+                "grant_type".to_owned(),
+                "urn:ietf:params:oauth:grant-type:device_code".to_owned(),
+            ),
+            ("device_code".to_owned(), flow.device_code.clone()),
+        ],
+    ) {
+        Ok(request) => request,
+        Err(_) => return finish_device_oauth(&state, &flow_id, "failed").await,
+    };
+    let token_response = match request.send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let body = bounded_oauth_error_body(response, 16 * 1024)
+                .await
+                .unwrap_or_default();
+            match classify_device_poll_error(status, &body) {
+                DevicePollError::AuthorizationPending => {
+                    return requeue_device_oauth(&state, &flow_id, false).await;
+                }
+                DevicePollError::SlowDown => {
+                    return requeue_device_oauth(&state, &flow_id, true).await;
+                }
+                DevicePollError::Transient => {
+                    return requeue_device_oauth(&state, &flow_id, false).await;
+                }
+                DevicePollError::AccessDenied => {
+                    return finish_device_oauth(&state, &flow_id, "denied").await;
+                }
+                DevicePollError::ExpiredToken => {
+                    return finish_device_oauth(&state, &flow_id, "expired").await;
+                }
+                DevicePollError::Terminal => {
+                    return finish_device_oauth(&state, &flow_id, "failed").await;
+                }
+            }
+        }
+        Err(_) => return requeue_device_oauth(&state, &flow_id, false).await,
+    };
+    let Some(bytes) = bounded_oauth_error_body(token_response, 1_048_576).await else {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    };
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(_) => return finish_device_oauth(&state, &flow_id, "failed").await,
+    };
+    if validate_oauth_response_scope(&flow.config, &body).is_err() {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    }
+    let Some(access_token) = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|token| {
+            !token.is_empty() && token.len() <= 16_384 && !token.chars().any(char::is_control)
+        })
+    else {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    };
+    let mut updated = flow.config.clone();
+    updated.access_token = Some(access_token.to_owned());
+    if let Some(refresh_token) = body.get("refresh_token").and_then(Value::as_str) {
+        if refresh_token.is_empty()
+            || refresh_token.len() > 16_384
+            || refresh_token.chars().any(char::is_control)
+        {
+            return finish_device_oauth(&state, &flow_id, "failed").await;
+        }
+        updated.refresh_token = Some(refresh_token.to_owned());
+    }
+    updated.expires_at = match parse_device_token_expiry(&body, Utc::now()) {
+        Ok(expires_at) => expires_at,
+        Err(_) => return finish_device_oauth(&state, &flow_id, "failed").await,
+    };
+    updated.refresh_status = None;
+    let Some(provider) = state.find_provider(&flow.provider_id).await else {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    };
+    let Some(account) = provider
+        .credential_accounts()
+        .into_iter()
+        .find(|account| account.id == flow.account_id)
+    else {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    };
+    if account
+        .oauth
+        .as_ref()
+        .is_none_or(|current| !same_oauth_setup(current, &flow.config))
+    {
+        return finish_device_oauth(&state, &flow_id, "failed").await;
+    }
+    let mut flows = state.0.oauth_device_pending.lock().await;
+    let Some(active) = flows.get(&flow_id) else {
+        return device_oauth_reply("cancelled", None);
+    };
+    if Instant::now() >= active.expires_at {
+        flows.remove(&flow_id);
+        return device_oauth_reply("expired", None);
+    }
+    let persisted = state
+        .update_provider_oauth_account_if_setup_matches(
+            &flow.provider_id,
+            &flow.account_id,
+            &flow.config,
+            updated,
+        )
+        .await
+        .unwrap_or(false);
+    flows.remove(&flow_id);
+    if !persisted {
+        return device_oauth_reply("failed", None);
+    }
+    device_oauth_reply("authorized", None)
+}
+
+async fn requeue_device_oauth(state: &AppState, flow_id: &str, slow_down: bool) -> Response {
+    let mut flows = state.0.oauth_device_pending.lock().await;
+    let Some(flow) = flows.get_mut(flow_id) else {
+        return device_oauth_reply("cancelled", None);
+    };
+    let Some(interval) = flow.schedule_next_poll(Instant::now(), slow_down) else {
+        flows.remove(flow_id);
+        return device_oauth_reply("expired", None);
+    };
+    let status = if slow_down {
+        "slow_down"
+    } else {
+        "authorization_pending"
+    };
+    device_oauth_reply(status, Some(interval))
+}
+
+async fn finish_device_oauth(state: &AppState, flow_id: &str, status: &str) -> Response {
+    let flow = state.0.oauth_device_pending.lock().await.remove(flow_id);
+    match flow {
+        Some(flow) if Instant::now() >= flow.expires_at => device_oauth_reply("expired", None),
+        Some(_) => device_oauth_reply(status, None),
+        None => device_oauth_reply("cancelled", None),
+    }
+}
+
+fn parse_device_token_expiry(
+    body: &Value,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, &'static str> {
+    let Some(value) = body.get("expires_in") else {
+        return Ok(None);
+    };
+    let Some(seconds) = value.as_u64().filter(|seconds| *seconds > 0) else {
+        return Err("expires_in must be a positive integer when present");
+    };
+    Ok(Some(
+        now + ChronoDuration::seconds(seconds.min(315_360_000) as i64),
+    ))
+}
+
+async fn cancel_device_oauth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((provider_id, flow_id)): Path<(String, String)>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return device_oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "Admin token required",
+            "authentication_error",
+        );
+    }
+    let removed = {
+        let mut flows = state.0.oauth_device_pending.lock().await;
+        if flows
+            .get(&flow_id)
+            .is_some_and(|flow| flow.provider_id == provider_id)
+        {
+            flows.remove(&flow_id);
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        device_oauth_reply("cancelled", None)
+    } else {
+        device_oauth_error(
+            StatusCode::NOT_FOUND,
+            "OAuth device flow not found",
+            "not_found_error",
+        )
+    }
+}
+
+fn device_oauth_reply(status: &str, poll_after_seconds: Option<u64>) -> Response {
+    let mut body = json!({"status": status});
+    if let Some(seconds) = poll_after_seconds {
+        body["poll_after_seconds"] = json!(seconds);
+    }
+    let mut response = Json(body).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn device_oauth_error(status: StatusCode, message: &str, code: &str) -> Response {
+    let mut response = error(status, message, code);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -7930,10 +8414,10 @@ async fn oauth_callback(
         .oauth_refresh_lock(&pending_flow.provider_id, &pending_flow.account_id)
         .await;
     let _refresh_guard = refresh_lock.lock().await;
-    let Some(mut provider) = state.find_provider(&pending_flow.provider_id).await else {
+    let Some(provider) = state.find_provider(&pending_flow.provider_id).await else {
         return oauth_callback_error(StatusCode::BAD_REQUEST);
     };
-    let Some(mut account) = provider
+    let Some(account) = provider
         .credential_accounts()
         .into_iter()
         .find(|account| account.id == pending_flow.account_id)
@@ -8012,7 +8496,7 @@ async fn oauth_callback(
     else {
         return oauth_callback_error(StatusCode::BAD_GATEWAY);
     };
-    let mut updated = pending_flow.config;
+    let mut updated = pending_flow.config.clone();
     updated.access_token = Some(access_token.to_owned());
     if let Some(refresh_token) = body.get("refresh_token").and_then(Value::as_str) {
         if refresh_token.is_empty()
@@ -8030,31 +8514,23 @@ async fn oauth_callback(
         updated.expires_at = None;
     }
     updated.refresh_status = None;
-    account.oauth = Some(updated);
-    provider.materialize_legacy_account();
-    let Some(stored) = provider
-        .accounts
-        .iter_mut()
-        .find(|stored| stored.id == account.id)
-    else {
-        return oauth_callback_error(StatusCode::BAD_REQUEST);
-    };
-    *stored = account;
-    if state.replace_provider(provider).await.is_err() {
-        return oauth_callback_error(StatusCode::INTERNAL_SERVER_ERROR);
+    match state
+        .update_provider_oauth_account_if_snapshot_matches(
+            &pending_flow.provider_id,
+            &pending_flow.account_id,
+            &pending_flow.config,
+            updated,
+        )
+        .await
+    {
+        Ok(true) => oauth_callback_success(),
+        Ok(false) => oauth_callback_error(StatusCode::BAD_REQUEST),
+        Err(_) => oauth_callback_error(StatusCode::INTERNAL_SERVER_ERROR),
     }
-    oauth_callback_success()
 }
 
 fn same_oauth_setup(current: &OAuthConfig, pending: &OAuthConfig) -> bool {
-    current.authorization_url == pending.authorization_url
-        && current.token_url == pending.token_url
-        && current.client_id == pending.client_id
-        && current.client_secret == pending.client_secret
-        && current.redirect_uri == pending.redirect_uri
-        && current.scope == pending.scope
-        && current.policy == pending.policy
-        && current.token_request_encoding == pending.token_request_encoding
+    current.same_setup(pending)
 }
 
 fn validate_oauth_response_scope(config: &OAuthConfig, body: &Value) -> Result<(), String> {
@@ -8138,6 +8614,43 @@ mod tests {
     };
     use tower::ServiceExt;
     use url::Url;
+
+    #[tokio::test]
+    async fn dashboard_embeds_current_package_version() {
+        let response = index().await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let expected = format!(
+            "<div class=\"rail-version\">D-ROUTER <span>{}</span>",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(body.contains(&expected));
+        assert!(!body.contains("__D_ROUTER_VERSION__"));
+    }
+
+    #[test]
+    fn device_token_expiry_rejects_malformed_present_values() {
+        let now = Utc::now();
+        let expiry = parse_device_token_expiry(&json!({"expires_in":60}), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(expiry.signed_duration_since(now).num_seconds(), 60);
+        assert_eq!(
+            parse_device_token_expiry(&json!({}), Utc::now()).unwrap(),
+            None
+        );
+        for invalid in [
+            json!({"expires_in":"60"}),
+            json!({"expires_in":0}),
+            json!({"expires_in":-1}),
+            json!({"expires_in":true}),
+            json!({"expires_in":null}),
+        ] {
+            assert!(parse_device_token_expiry(&invalid, Utc::now()).is_err());
+        }
+    }
 
     #[test]
     fn auth_placement_is_independent_of_credential_mode_and_legacy_headers_remain_defaulted() {
@@ -8695,9 +9208,90 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct DeviceTokenGate {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Clone)]
+    struct DeviceOAuthMockState {
+        device_requests: Arc<Mutex<Vec<HashMap<String, String>>>>,
+        token_grants: Arc<Mutex<Vec<String>>>,
+        token_calls: Arc<std::sync::atomic::AtomicUsize>,
+        token_gate: Arc<Mutex<Option<DeviceTokenGate>>>,
+    }
+
+    async fn mock_device_authorization(
+        State(mock): State<DeviceOAuthMockState>,
+        Form(fields): Form<HashMap<String, String>>,
+    ) -> Json<Value> {
+        mock.device_requests.lock().unwrap().push(fields);
+        Json(json!({
+            "device_code":"opaque-device-secret-do-not-return",
+            "user_code":"ABCD-EFGH",
+            "verification_uri":"https://verify.example.test/device",
+            "verification_uri_complete":"https://verify.example.test/device?user_code=ABCD-EFGH",
+            "expires_in":900,
+            "interval":1
+        }))
+    }
+
+    async fn mock_device_token(
+        State(mock): State<DeviceOAuthMockState>,
+        Form(fields): Form<HashMap<String, String>>,
+    ) -> Response {
+        mock.token_grants.lock().unwrap().push(
+            fields
+                .get("grant_type")
+                .cloned()
+                .unwrap_or_else(|| "missing".to_owned()),
+        );
+        assert_eq!(
+            fields.get("device_code").map(String::as_str),
+            Some("opaque-device-secret-do-not-return")
+        );
+        let call = mock
+            .token_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = mock.token_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+            return Json(json!({
+                "access_token":"late-device-access-token",
+                "refresh_token":"late-device-refresh-token",
+                "expires_in":3600,
+                "scope":"profile"
+            }))
+            .into_response();
+        }
+        match call {
+            0 => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"authorization_pending"})),
+            )
+                .into_response(),
+            1 => (StatusCode::BAD_REQUEST, Json(json!({"error":"slow_down"}))).into_response(),
+            _ => Json(json!({
+                "access_token":"device-access-token",
+                "refresh_token":"device-refresh-token",
+                "expires_in":3600,
+                "scope":"profile"
+            }))
+            .into_response(),
+        }
+    }
+
+    struct OAuthPolicyTokenGate {
+        started: tokio::sync::oneshot::Sender<()>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Clone)]
     struct OAuthPolicyTokenMockState {
         response_scope: Arc<Mutex<String>>,
         grants: Arc<Mutex<Vec<String>>>,
+        block_next_token: Arc<Mutex<Option<OAuthPolicyTokenGate>>>,
     }
 
     async fn mock_oauth_policy_token(
@@ -8710,6 +9304,11 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| "missing".to_owned()),
         );
+        let gate = mock.block_next_token.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.started.send(());
+            gate.release.notified().await;
+        }
         let scope = mock.response_scope.lock().unwrap().clone();
         Json(json!({
             "access_token":"policy-access-token",
@@ -17287,6 +17886,7 @@ mod tests {
         let mock_state = OAuthPolicyTokenMockState {
             response_scope: Arc::new(Mutex::new("read".to_owned())),
             grants: Arc::new(Mutex::new(Vec::new())),
+            block_next_token: Arc::new(Mutex::new(None)),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_addr = listener.local_addr().unwrap();
@@ -17496,22 +18096,57 @@ mod tests {
             .unwrap()
             .1
             .into_owned();
-        let callback = app(state.clone())
-            .layer(Extension(ConnectInfo(local_peer)))
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri(format!(
-                        "/oauth/callback?code=mock-code&state={state_value}"
-                    ))
-                    .header(header::HOST, "127.0.0.1:20128")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        let (token_started, token_started_rx) = tokio::sync::oneshot::channel();
+        let token_release = Arc::new(tokio::sync::Notify::new());
+        *mock_state.block_next_token.lock().unwrap() = Some(OAuthPolicyTokenGate {
+            started: token_started,
+            release: token_release.clone(),
+        });
+        let callback_state = state.clone();
+        let callback_task = tokio::spawn(async move {
+            app(callback_state)
+                .layer(Extension(ConnectInfo(local_peer)))
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!(
+                            "/oauth/callback?code=mock-code&state={state_value}"
+                        ))
+                        .header(header::HOST, "127.0.0.1:20128")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), token_started_rx)
             .await
+            .expect("OAuth token endpoint did not start")
+            .expect("OAuth token endpoint start signal was dropped");
+        let mut concurrently_edited = state
+            .find_provider(&provider_id)
+            .await
+            .unwrap()
+            .credential_accounts()
+            .remove(0);
+        concurrently_edited.name = "Renamed while OAuth exchange was pending".to_owned();
+        assert!(
+            state
+                .replace_account(&provider_id, concurrently_edited)
+                .await
+                .unwrap()
+        );
+        token_release.notify_one();
+        let callback = tokio::time::timeout(Duration::from_secs(3), callback_task)
+            .await
+            .expect("OAuth callback did not finish after token response")
             .unwrap();
         assert_eq!(callback.status(), StatusCode::SEE_OTHER);
         let stored_provider = state.find_provider(&provider_id).await.unwrap();
         let stored_account = stored_provider.credential_accounts().remove(0);
+        assert_eq!(
+            stored_account.name,
+            "Renamed while OAuth exchange was pending"
+        );
         let stored_oauth = stored_account.oauth.as_ref().unwrap();
         assert_eq!(
             stored_oauth.access_token.as_deref(),
@@ -17664,6 +18299,587 @@ mod tests {
             assert_eq!(invalid_start.status(), StatusCode::BAD_REQUEST);
             assert_eq!(mock_state.grants.lock().unwrap().len(), 3);
         }
+
+        let mut race_account = state
+            .find_provider(&provider_id)
+            .await
+            .unwrap()
+            .credential_accounts()
+            .remove(0);
+        let race_oauth = race_account.oauth.as_mut().unwrap();
+        race_oauth.policy.as_mut().unwrap().allowed_scopes = Some(vec!["read".to_owned()]);
+        race_oauth.policy.as_mut().unwrap().allowed_grants = Some(vec![
+            OAuthGrantType::AuthorizationCode,
+            OAuthGrantType::RefreshToken,
+        ]);
+        assert!(
+            state
+                .replace_account(&provider_id, race_account)
+                .await
+                .unwrap()
+        );
+        *mock_state.response_scope.lock().unwrap() = "read".to_owned();
+        let race_start = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(race_start.status(), StatusCode::OK);
+        let race_json = response_json(race_start).await;
+        let race_url = Url::parse(race_json["authorization_url"].as_str().unwrap()).unwrap();
+        let race_state = race_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let (race_started, race_started_rx) = tokio::sync::oneshot::channel();
+        let race_release = Arc::new(tokio::sync::Notify::new());
+        *mock_state.block_next_token.lock().unwrap() = Some(OAuthPolicyTokenGate {
+            started: race_started,
+            release: race_release.clone(),
+        });
+        let callback_state = state.clone();
+        let race_callback = tokio::spawn(async move {
+            app(callback_state)
+                .layer(Extension(ConnectInfo(local_peer)))
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/oauth/callback?code=mock-code&state={race_state}"))
+                        .header(header::HOST, "127.0.0.1:20128")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), race_started_rx)
+            .await
+            .expect("racing OAuth token exchange did not start")
+            .expect("racing OAuth token start signal was dropped");
+        let mut changed_setup = state
+            .find_provider(&provider_id)
+            .await
+            .unwrap()
+            .credential_accounts()
+            .remove(0);
+        changed_setup.oauth.as_mut().unwrap().client_secret =
+            Some("changed-during-token-exchange".to_owned());
+        assert!(
+            state
+                .replace_account(&provider_id, changed_setup)
+                .await
+                .unwrap()
+        );
+        race_release.notify_one();
+        let race_callback = tokio::time::timeout(Duration::from_secs(3), race_callback)
+            .await
+            .expect("racing OAuth callback did not finish after token response")
+            .unwrap();
+        assert_eq!(race_callback.status(), StatusCode::BAD_REQUEST);
+        let current_account = state
+            .find_provider(&provider_id)
+            .await
+            .unwrap()
+            .credential_accounts()
+            .remove(0);
+        assert_eq!(
+            current_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .client_secret
+                .as_deref(),
+            Some("changed-during-token-exchange")
+        );
+        assert_eq!(
+            current_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("policy-access-token")
+        );
+
+        mock_server.abort();
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn oauth_device_flow_polls_safely_and_persists_only_after_authorization() {
+        let mock = DeviceOAuthMockState {
+            device_requests: Arc::new(Mutex::new(Vec::new())),
+            token_grants: Arc::new(Mutex::new(Vec::new())),
+            token_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            token_gate: Arc::new(Mutex::new(None)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_state = mock.clone();
+        let mock_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/device", post(mock_device_authorization))
+                    .route("/token", post(mock_device_token))
+                    .with_state(mock_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let provider_id = "device-oauth-provider".to_owned();
+        let mut provider = combo_provider(
+            &provider_id,
+            "Mock device OAuth",
+            "https://api.example.test/v1",
+            ApiFormat::OpenAi,
+            "test-model",
+            "model-1",
+        );
+        let device_oauth = OAuthConfig {
+            device_authorization_url: Some(format!("http://{mock_addr}/device")),
+            token_url: Some(format!("http://{mock_addr}/token")),
+            client_id: Some("device-client".to_owned()),
+            client_secret: Some("device-client-secret".to_owned()),
+            scope: Some("profile".to_owned()),
+            policy: Some(crate::config::OAuthPolicy {
+                allowed_scopes: Some(vec!["profile".to_owned()]),
+                allowed_grants: Some(vec![
+                    OAuthGrantType::DeviceCode,
+                    OAuthGrantType::RefreshToken,
+                ]),
+            }),
+            ..OAuthConfig::default()
+        };
+        let mut untouched_oauth = device_oauth.clone();
+        untouched_oauth.access_token = Some("untouched-account-access".to_owned());
+        untouched_oauth.refresh_token = Some("untouched-account-refresh".to_owned());
+        let mut untouched_account =
+            crate::config::CredentialAccount::legacy(None, Some(untouched_oauth));
+        untouched_account.id = "other-device-account".to_owned();
+        untouched_account.name = "Other device account".to_owned();
+        provider.accounts = vec![
+            crate::config::CredentialAccount::legacy(None, Some(device_oauth)),
+            untouched_account,
+        ];
+        let config_path =
+            std::env::temp_dir().join(format!("d-router-device-oauth-{}.json", Uuid::new_v4()));
+        let mut state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            config_path.clone(),
+        );
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("device-admin-token".to_owned());
+
+        async fn start_device(state: &AppState, provider_id: &str) -> Value {
+            let response = app(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                        .header(header::AUTHORIZATION, "Bearer device-admin-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            response_json(response).await
+        }
+
+        async fn poll_device(state: &AppState, provider_id: &str, flow_id: &str) -> Value {
+            let response = app(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/api/providers/{provider_id}/oauth/device/{flow_id}/poll"
+                        ))
+                        .header(header::AUTHORIZATION, "Bearer device-admin-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response_json(response).await
+        }
+
+        let unauthorized_start = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/providers/{provider_id}/oauth/start"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_start.status(), StatusCode::UNAUTHORIZED);
+
+        let started = start_device(&state, &provider_id).await;
+        let flow_id = started["flow_id"].as_str().unwrap().to_owned();
+        let unauthorized_poll = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/providers/{provider_id}/oauth/device/{flow_id}/poll"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_poll.status(), StatusCode::UNAUTHORIZED);
+        let unauthorized_cancel = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/api/providers/{provider_id}/oauth/device/{flow_id}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_cancel.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            state
+                .0
+                .oauth_device_pending
+                .lock()
+                .await
+                .contains_key(&flow_id)
+        );
+        assert_eq!(started["user_code"], "ABCD-EFGH");
+        assert_eq!(
+            started["verification_uri_complete"],
+            "https://verify.example.test/device?user_code=ABCD-EFGH"
+        );
+        assert!(started.get("device_code").is_none());
+        assert!(
+            !serde_json::to_string(&started)
+                .unwrap()
+                .contains("opaque-device-secret-do-not-return")
+        );
+        let device_request = mock.device_requests.lock().unwrap()[0].clone();
+        assert_eq!(
+            device_request.get("client_id").map(String::as_str),
+            Some("device-client")
+        );
+        assert_eq!(
+            device_request.get("client_secret").map(String::as_str),
+            Some("device-client-secret")
+        );
+        assert_eq!(
+            device_request.get("scope").map(String::as_str),
+            Some("profile")
+        );
+        assert_eq!(
+            state
+                .0
+                .oauth_device_pending
+                .lock()
+                .await
+                .get(&flow_id)
+                .unwrap()
+                .device_code,
+            "opaque-device-secret-do-not-return"
+        );
+
+        let early = poll_device(&state, &provider_id, &flow_id).await;
+        assert_eq!(early["status"], "authorization_pending");
+        assert_eq!(early["poll_after_seconds"], 1);
+        assert_eq!(
+            mock.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        state
+            .0
+            .oauth_device_pending
+            .lock()
+            .await
+            .get_mut(&flow_id)
+            .unwrap()
+            .next_poll_at = Instant::now();
+        let pending = poll_device(&state, &provider_id, &flow_id).await;
+        assert_eq!(pending["status"], "authorization_pending");
+        assert_eq!(pending["poll_after_seconds"], 1);
+
+        state
+            .0
+            .oauth_device_pending
+            .lock()
+            .await
+            .get_mut(&flow_id)
+            .unwrap()
+            .next_poll_at = Instant::now();
+        let slowed = poll_device(&state, &provider_id, &flow_id).await;
+        assert_eq!(slowed["status"], "slow_down");
+        assert_eq!(slowed["poll_after_seconds"], 6);
+        assert_eq!(
+            state
+                .0
+                .oauth_device_pending
+                .lock()
+                .await
+                .get(&flow_id)
+                .unwrap()
+                .interval,
+            Duration::from_secs(6)
+        );
+
+        state
+            .0
+            .oauth_device_pending
+            .lock()
+            .await
+            .get_mut(&flow_id)
+            .unwrap()
+            .next_poll_at = Instant::now();
+        let authorized = poll_device(&state, &provider_id, &flow_id).await;
+        assert_eq!(authorized["status"], "authorized");
+        assert!(state.0.oauth_device_pending.lock().await.is_empty());
+        assert_eq!(
+            mock.token_grants.lock().unwrap().as_slice(),
+            [
+                "urn:ietf:params:oauth:grant-type:device_code",
+                "urn:ietf:params:oauth:grant-type:device_code",
+                "urn:ietf:params:oauth:grant-type:device_code"
+            ]
+        );
+        let stored_provider = state.find_provider(&provider_id).await.unwrap();
+        let stored_account = stored_provider.credential_accounts().remove(0);
+        let stored_oauth = stored_account.oauth.as_ref().unwrap();
+        assert_eq!(
+            stored_oauth.access_token.as_deref(),
+            Some("device-access-token")
+        );
+        assert_eq!(
+            stored_oauth.refresh_token.as_deref(),
+            Some("device-refresh-token")
+        );
+        assert_eq!(
+            stored_oauth
+                .policy
+                .as_ref()
+                .unwrap()
+                .allowed_grants
+                .as_ref()
+                .unwrap(),
+            &[OAuthGrantType::DeviceCode, OAuthGrantType::RefreshToken]
+        );
+
+        let cancelled_start = start_device(&state, &provider_id).await;
+        let cancelled_flow = cancelled_start["flow_id"].as_str().unwrap();
+        let cancelled = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/api/providers/{provider_id}/oauth/device/{cancelled_flow}"
+                    ))
+                    .header(header::AUTHORIZATION, "Bearer device-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        assert_eq!(response_json(cancelled).await["status"], "cancelled");
+        assert!(state.0.oauth_device_pending.lock().await.is_empty());
+
+        let race_start = start_device(&state, &provider_id).await;
+        let race_flow = race_start["flow_id"].as_str().unwrap().to_owned();
+        state
+            .0
+            .oauth_device_pending
+            .lock()
+            .await
+            .get_mut(&race_flow)
+            .unwrap()
+            .next_poll_at = Instant::now();
+        let token_started = Arc::new(tokio::sync::Notify::new());
+        let token_release = Arc::new(tokio::sync::Notify::new());
+        *mock.token_gate.lock().unwrap() = Some(DeviceTokenGate {
+            started: token_started.clone(),
+            release: token_release.clone(),
+        });
+        let poll_state = state.clone();
+        let poll_provider_id = provider_id.clone();
+        let poll_flow_id = race_flow.clone();
+        let poll_task = tokio::spawn(async move {
+            poll_device(&poll_state, &poll_provider_id, &poll_flow_id).await
+        });
+        token_started.notified().await;
+        let duplicate_poll = poll_device(&state, &provider_id, &race_flow).await;
+        assert_eq!(duplicate_poll["status"], "authorization_pending");
+        assert_eq!(
+            mock.token_calls.load(std::sync::atomic::Ordering::SeqCst),
+            4
+        );
+
+        let cancel_in_flight = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!(
+                        "/api/providers/{provider_id}/oauth/device/{race_flow}"
+                    ))
+                    .header(header::AUTHORIZATION, "Bearer device-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_in_flight.status(), StatusCode::OK);
+        assert_eq!(response_json(cancel_in_flight).await["status"], "cancelled");
+        token_release.notify_one();
+        assert_eq!(poll_task.await.unwrap()["status"], "cancelled");
+        assert!(state.0.oauth_device_pending.lock().await.is_empty());
+        let stored_provider = state.find_provider(&provider_id).await.unwrap();
+        let stored_account = stored_provider.credential_accounts().remove(0);
+        assert_eq!(
+            stored_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("device-access-token")
+        );
+        assert_ne!(
+            stored_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("late-device-access-token")
+        );
+
+        let expired_start = start_device(&state, &provider_id).await;
+        let expired_flow = expired_start["flow_id"].as_str().unwrap().to_owned();
+        state
+            .0
+            .oauth_device_pending
+            .lock()
+            .await
+            .get_mut(&expired_flow)
+            .unwrap()
+            .next_poll_at = Instant::now();
+        let expiry_started = Arc::new(tokio::sync::Notify::new());
+        let expiry_release = Arc::new(tokio::sync::Notify::new());
+        *mock.token_gate.lock().unwrap() = Some(DeviceTokenGate {
+            started: expiry_started.clone(),
+            release: expiry_release.clone(),
+        });
+        let poll_state = state.clone();
+        let poll_provider_id = provider_id.clone();
+        let poll_flow_id = expired_flow.clone();
+        let expired_poll_task = tokio::spawn(async move {
+            poll_device(&poll_state, &poll_provider_id, &poll_flow_id).await
+        });
+        expiry_started.notified().await;
+        state
+            .0
+            .oauth_device_pending
+            .lock()
+            .await
+            .get_mut(&expired_flow)
+            .unwrap()
+            .expires_at = Instant::now() - Duration::from_secs(1);
+        expiry_release.notify_one();
+        assert_eq!(expired_poll_task.await.unwrap()["status"], "expired");
+        assert!(state.0.oauth_device_pending.lock().await.is_empty());
+        let stored_provider = state.find_provider(&provider_id).await.unwrap();
+        let stored_account = stored_provider.credential_accounts().remove(0);
+        assert_eq!(
+            stored_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("device-access-token")
+        );
+
+        let concurrent_start = start_device(&state, &provider_id).await;
+        let concurrent_flow = concurrent_start["flow_id"].as_str().unwrap().to_owned();
+        state
+            .0
+            .oauth_device_pending
+            .lock()
+            .await
+            .get_mut(&concurrent_flow)
+            .unwrap()
+            .next_poll_at = Instant::now();
+        let edit_started = Arc::new(tokio::sync::Notify::new());
+        let edit_release = Arc::new(tokio::sync::Notify::new());
+        *mock.token_gate.lock().unwrap() = Some(DeviceTokenGate {
+            started: edit_started.clone(),
+            release: edit_release.clone(),
+        });
+        let poll_state = state.clone();
+        let poll_provider_id = provider_id.clone();
+        let poll_flow_id = concurrent_flow;
+        let concurrent_poll_task = tokio::spawn(async move {
+            poll_device(&poll_state, &poll_provider_id, &poll_flow_id).await
+        });
+        edit_started.notified().await;
+        let mut concurrently_edited = state.find_provider(&provider_id).await.unwrap();
+        concurrently_edited.name = "Provider edited during device OAuth".to_owned();
+        state.replace_provider(concurrently_edited).await.unwrap();
+        edit_release.notify_one();
+        assert_eq!(concurrent_poll_task.await.unwrap()["status"], "authorized");
+        let stored_provider = state.find_provider(&provider_id).await.unwrap();
+        assert_eq!(stored_provider.name, "Provider edited during device OAuth");
+        let stored_account = stored_provider.credential_accounts().remove(0);
+        assert_eq!(
+            stored_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("late-device-access-token")
+        );
+        let untouched_account = stored_provider
+            .credential_accounts()
+            .into_iter()
+            .find(|account| account.id == "other-device-account")
+            .unwrap();
+        assert_eq!(
+            untouched_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("untouched-account-access")
+        );
+        assert_eq!(
+            untouched_account
+                .oauth
+                .as_ref()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("untouched-account-refresh")
+        );
 
         mock_server.abort();
         let _ = std::fs::remove_file(config_path);
