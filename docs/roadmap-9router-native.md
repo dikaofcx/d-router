@@ -14,6 +14,8 @@ Terdapat **107 ID unik** di **7 domain**: enam domain (provider-auth, routing-po
 
 **Rilis v0.1.17:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.17) dari commit `f9b0b75beb6a9d6e9392456b506b33d2ddbc8ed4`; [tag workflow](https://github.com/dikaofcx/d-router/actions/runs/48633347144) sukses. Ollama function-call definitions, `tool_choice`, history/results, serta output JSON/SSE kini dipetakan dalam batas ketat; adapter meneruskan tool calls dan tidak mengeksekusi fungsi. Tally **31/121**. Enam target native lulus smoke test; Termux ARM64 hanya cross-build, dan tujuh arsip, tujuh sidecar serta seluruh 14 digest aset cocok. Gemini v0.1.17 live mengembalikan HTTP 200 (`OK`), tetapi uji Ollama tetap offline/mock karena runtime lokal tidak tersedia.
 
+**Rilis v0.1.18:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.18) dari commit `ca46ad46b44b907222dcf1a4a8389379ddac3505`; [tag workflow](https://github.com/dikaofcx/d-router/actions/runs/48639870181) sukses. F075 diimplementasikan sebagai subset bounded untuk reasoning Chat/Responses→Anthropic, dengan validasi budget manual; adapter tetap offline/mock-tested, tanpa klaim Anthropic live. Tally **32/121**. Enam target native lulus smoke test CI, Termux ARM64 hanya cross-build, dan tujuh arsip + tujuh sidecar cocok dengan seluruh 14 digest aset GitHub. Gemini live HTTP 200 (`OK`) hanya membuktikan routing umum.
+
 ## 1. Provider registry, adapters, credentials, OAuth
 
 | ID | Judul | Perilaku | Desain + tes | Pri | Bukti upstream |
