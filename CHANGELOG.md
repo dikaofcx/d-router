@@ -5,6 +5,7 @@
 - Added a bounded, text-only native Ollama `/api/chat` provider format with `/api/tags` connection preflight, explicit rejection of unsupported request/response semantics, NDJSON-to-OpenAI-SSE streaming, and preserved terminal-record text. Maps `max_completion_tokens` and Ollama prompt/completion/cached-token usage; absent counts stay unknown.
 - Ollama stream usage is committed only after a valid `done:true` record; malformed or truncated streams are reclassified as failed attempts without fabricating usage.
 - Verified offline/mock: 102 library tests, 392 binary tests (including Ollama route/adapter coverage), 63 frontend tests, formatting, locked all-target check, strict Clippy, JavaScript syntax, diff checks, and all inherited `dist/` hashes. The built v0.1.16 binary completed a live Gemini 3.5 Flash Lite request with HTTP 200 and assistant text `OK`; this verifies live provider routing, not Ollama compatibility. No Ollama binary/server was available, so Ollama remains mock-tested only.
+- Published at [GitHub Release v0.1.16](https://github.com/dikaofcx/d-router/releases/tag/v0.1.16); [tag workflow 48625701720](https://github.com/dikaofcx/d-router/actions/runs/48625701720) succeeded. Six native targets passed executable smoke tests; Termux ARM64 was cross-built, not run on-device. All seven package archives and seven `.sha256` sidecars were verified against their file contents and all 14 GitHub asset SHA-256 digests.
 
 ## v0.1.15
 

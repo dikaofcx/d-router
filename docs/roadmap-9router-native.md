@@ -10,6 +10,8 @@ Terdapat **107 ID unik** di **7 domain**: enam domain (provider-auth, routing-po
 
 **Rilis v0.1.15:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.15) dari commit `7d60a3c39b5e4feef6d3bfab3f07845a1895db9c`; [tag workflow](https://github.com/dikaofcx/d-router/actions/runs/48615542463) sukses. Enam target native lulus smoke test, Termux ARM64 hanya cross-build, dan tujuh paket plus tujuh sidecar diverifikasi terhadap semua 14 digest aset GitHub. Request live Gemini non-stream terpisah sukses HTTP 200 (`OK`), tetapi bukan uji forced-SSE. Ledger cross-inventory tetap **29/120**.
 
+**Rilis v0.1.16:** [GitHub Release](https://github.com/dikaofcx/d-router/releases/tag/v0.1.16) dari commit `9a7e0a23777b238dec59b1b17682c6f763599ca0`; [tag workflow](https://github.com/dikaofcx/d-router/actions/runs/48625701720) sukses. Enam target native lulus executable smoke test; Termux ARM64 hanya cross-build, bukan dijalankan pada perangkat. Tujuh paket dan tujuh sidecar SHA-256 diverifikasi terhadap isi unduhan serta seluruh 14 digest aset GitHub. Request live terpisah lewat binary v0.1.16 ke Gemini menghasilkan HTTP 200 (`OK`), membuktikan routing provider hidup tetapi bukan adapter Ollama; Ollama diuji offline/mock karena runtime server tidak tersedia. Ledger cross-inventory tetap **30/120**.
+
 ## 1. Provider registry, adapters, credentials, OAuth
 
 | ID | Judul | Perilaku | Desain + tes | Pri | Bukti upstream |
