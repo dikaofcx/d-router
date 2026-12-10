@@ -2,7 +2,7 @@
 
 **D-router** adalah gateway API AI lokal berbasis Rust. Satu endpoint menerima request OpenAI-compatible, lalu memilih provider sesuai alias model, tier fallback, dan prioritas. Dashboard lokal mengelola koneksi serta menampilkan ringkasan pemakaian.
 
-> Status: fondasi v0.1. Ini belum menyamai seluruh cakupan 9Router. Analytics penggunaan kini tersimpan di SQLite lokal dengan breakdown per model/provider/hari dan estimasi biaya memakai tarif USD yang kamu masukkan sendiri. Translasi streaming dasar OpenAI ↔ Anthropic, pelacakan header kuota generik, OAuth Authorization Code + PKCE generik, combo sequential, round-robin, dan smart berbasis riwayat performa tujuh hari, serta pengelolaan API key per-client di dashboard tersedia; key baru hanya ditampilkan sekali dan config menyimpan hash-nya. Integrasi login vendor, semantik kuota spesifik layanan, capability probing dan smart routing penuh, dukungan RTK luas, dan fitur cloud belum diimplementasikan. Routing capability deklaratif tersedia sebagai subset lokal yang dijelaskan di bawah.
+> Status: fondasi v0.1 dan belum menyamai seluruh cakupan 9Router. Selain gateway, tersedia search bridge SearXNG yang harus dikonfigurasi eksplisit, public-web fetch dengan SSRF/DNS guard dan batas body, serta modul native untuk katalog capability, estimasi quota/biaya, pemeriksaan payload optimizer, validasi media, dan MCP JSON-RPC. Modul baru itu memakai logic lokal; belum ada audio/video inference provider, MCP tool execution, remote prompt compression, live vendor quota/pricing sync, atau cloud sync. Analytics lokal memakai tarif USD dari pengguna; OAuth Authorization Code + PKCE tetap generik, bukan login vendor.
 
 ## Mulai
 
@@ -69,8 +69,10 @@ Saat dijalankan di terminal interaktif, D-router menampilkan menu CLI untuk meli
 Untuk mengganti port atau lokasi file, atur environment sebelum menjalankan launcher. Contoh shell Unix:
 
 ```bash
-D_ROUTER_PORT=20129 D_ROUTER_CONFIG="$HOME/d-router.json" D_ROUTER_USAGE_DB="$HOME/usage.sqlite" ./run.sh
+D_ROUTER_PORT=20129 D_ROUTER_CONFIG="$HOME/d-router.json" D_ROUTER_USAGE_DB="$HOME/usage.sqlite" D_ROUTER_SEARXNG_URL="http://127.0.0.1:8080" ./run.sh
 ```
+
+`D_ROUTER_SEARXNG_URL` opsional dan mengarah ke root instance SearXNG dengan format JSON diaktifkan. Tanpa variabel ini, `GET/POST /v1/search` mengembalikan `503`. Remote backend wajib HTTPS dan hanya dapat mengarah ke IP publik; HTTP hanya diizinkan untuk loopback. Search tidak meneruskan kredensial.
 
 Build macOS belum ditandatangani/notarized, jadi macOS dapat menampilkan peringatan saat pertama kali dijalankan. Windows juga dapat menampilkan peringatan SmartScreen karena binary belum code-signed; periksa sumber unduhan dan checksum sebelum memilih untuk melanjutkan.
 
@@ -203,6 +205,8 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `POST /v1/responses` | OpenAI Responses API stateless untuk teks, gambar inline/URL HTTPS terbatas, dan function tools; input `instructions`, message items, function calls/outputs, dan tool choice dipetakan ke chat. Mendukung JSON/text format dan validasi output `text.format.type=json_schema` non-streaming (schema maksimal 256 KiB, hanya `$ref` lokal, pola regex linear-time tanpa lookaround/backreference, output upstream maksimal 8 MiB). Streaming dengan JSON Schema ditolak; output provider yang tidak valid atau terlalu besar mengembalikan typed 502 tanpa retry/repair; output incomplete tetap berstatus incomplete dan respons function-call-only dilewati dari validasi teks. Stateful response chaining, stored responses, file ID, multimodal selain gambar, dan built-in tools ditolak |
 | `POST /v1/completions` | Legacy Text Completions; menerima satu prompt string (atau array berisi satu string) dan `max_tokens`, `temperature`, `top_p`, `stop`, dengan streaming teks melalui chunk `text_completion.chunk`. Banyak prompt/pilihan, tool call, `echo`, `logprobs`, `suffix`, serta parameter legacy yang tidak dipetakan ditolak, bukan diabaikan |
 | `POST /v1/embeddings` | Embeddings OpenAI-compatible; memakai alias model, akun/fallback, dan usage logging. Meneruskan `input`, `dimensions`, serta `encoding_format` (`float` atau `base64`); tidak mendukung streaming atau provider Anthropic |
+| `GET/POST /v1/search` | Pencarian web/news/images lewat SearXNG konfigurasi; menerima query, kategori, rentang waktu, page, batas hasil, dan filter domain include/exclude. Scope managed key: `web_search`. Nonzero `offset` ditolak karena SearXNG menyediakan page, bukan kontrak offset yang stabil; site operators dikirim ke backend dan hasil tetap diperiksa lokal |
+| `POST /v1/web/fetch` | Mengambil URL HTTP(S) publik tanpa redirect dengan DNS/IP pinning; hanya konten HTML/text-like, body maksimum 2 MiB dan output 200.000 karakter. Scope managed key: `web_fetch` |
 | `POST /v1/messages` | Anthropic Messages; image source `url` HTTPS terbatas dinormalisasi menjadi base64 sebelum diteruskan ke provider Anthropic atau diterjemahkan ke OpenAI-compatible |
 | `GET /api/settings` | Membaca pengaturan routing dan transformasi, termasuk `request_timeout_seconds`; admin token diperlukan |
 | `PUT /api/settings` | Memperbarui pengaturan dashboard; `request_timeout_seconds` opsional dan dibatasi 1–1.800 detik (default 300); admin token diperlukan |
@@ -224,7 +228,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `POST /api/client-keys` | Membuat key untuk satu client; menerima `allowed_models` opsional dan `requests_per_minute` opsional (1–100000; kosong berarti tanpa batas); nilai lengkap hanya muncul pada respons ini; admin token diperlukan |
 | `PUT /api/client-keys/{id}` | Mengaktifkan atau menonaktifkan key client; admin token diperlukan |
 | `PUT /api/client-keys/{id}/models` | Mengganti daftar `allowed_models`; daftar kosong mengizinkan semua model; admin token diperlukan |
-| `PUT /api/client-keys/{id}/access` | Mengganti `allowed_models` dan `requests_per_minute` sekaligus; `null`/kosong berarti tanpa batas; admin token diperlukan |
+| `PUT /api/client-keys/{id}/access` | Mengganti `allowed_models`, `requests_per_minute`, dan `allowed_endpoints` (`models_read`, `chat_completions`, `legacy_completions`, `responses`, `anthropic_messages`, `embeddings`, `web_search`, `web_fetch`) sekaligus; daftar endpoint kosong berarti tidak ada endpoint `/v1` yang diizinkan; admin token diperlukan |
 | `DELETE /api/client-keys/{id}` | Mencabut key client; admin token diperlukan |
 | `PUT /api/client-keys/settings` | Mengatur apakah endpoint `/v1` mewajibkan key terkelola; admin token diperlukan |
 | `GET /api/combos` | Daftar combo model; admin token diperlukan |
@@ -239,6 +243,11 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `POST /api/providers/{id}/oauth/start` | Memulai Authorization Code + PKCE untuk akun OAuth yang dikonfigurasi; admin token diperlukan |
 | `POST /api/providers/{id}/models/discover` | Mengambil ID dari `/models` provider OpenAI-compatible; respons sukses di-cache lokal 60 detik per provider/akun/credential. Tambahkan `?refresh=true` untuk melewati cache; admin token diperlukan |
 | `POST /api/providers/{id}/models/import` | Menambah atau memperbarui alias model provider; admin token diperlukan |
+| `GET /api/native/catalog` dan `POST /api/native/catalog/check` | Membaca capability yang berasal dari konfigurasi atau memeriksa kelayakan request, termasuk status provider aktif; tidak melakukan probing; admin token diperlukan |
+| `POST /api/native/optimizer/inspect` | Menampilkan ukuran payload dan path/panjang kandidat string hasil tool; isi prompt/hasil tidak dikembalikan dan belum ada kompresi otomatis; admin token diperlukan |
+| `POST /api/native/usage/normalize` dan `/api/native/usage/estimate` | Menormalkan snapshot quota dengan validasi tipe ketat atau menghitung biaya dari tarif/token yang dikirim pemanggil; tidak mengubah data tersimpan; admin token diperlukan |
+| `POST /api/native/media/inspect` | Memvalidasi MIME, sumber/ukuran/durasi body, speech/transcription, dan invariants job; tidak mengunggah media ke provider atau menjalankan inference; admin token diperlukan |
+| `POST /api/native/mcp/inspect` | Memeriksa envelope JSON-RPC/MCP dan tool arguments terhadap JSON Schema lokal; tidak menjalankan tool, command, stdio, atau network operation; admin token diperlukan |
 | `GET /oauth/callback` | Callback terdaftar; memvalidasi state/host, menukar code, lalu menyimpan token |
 | `/api/*` | Dashboard, konfigurasi provider, status cooldown, setting, dan log metadata |
 
@@ -316,7 +325,7 @@ Dengan kedua toggle cleanup aktif, perintah langsung `nl -ba` atau `nl --body-nu
 
 - Integrasi OAuth/device-login dan refresh-token khusus vendor, quota probe, penerapan semantik kuota vendor ke keputusan routing/cooldown (header reset vendor yang dikenali hanya ditampilkan), cooldown yang sadar kuota/vendor (cooldown transient generik sudah ada), capability-aware smart routing dan quota-aware routing di luar subset provider-generic pada combo Smart, combo fusion, live price-list sync, dan cloud sync.
 - Event streaming media/non-teks, blok konten vendor khusus, dan ekstensi event provider belum dinormalisasi. Tool call tidak dapat diwakili oleh Legacy Text Completions dan menjadi error SSE pada endpoint itu. Untuk streaming Chat Completions OpenAI ke Anthropic, usage chunk yang diteruskan ke client hanya disertakan bila `stream_options.include_usage=true`; endpoint Legacy Text Completions meminta usage secara internal. Bila upstream tidak mengirim usage, analytics tidak dapat menghitung token.
-- Dukungan RTK command-aware yang luas (saat ini hanya filter terbatas untuk `cargo test`, `cargo build/check`, `pytest`, `go test -json`, `git status`, `git log`, `git diff`, `grep -nH`, `find`, `tree`, `ls -l`, Cursor Glob search-list, `journalctl`, `docker logs`, `podman logs`, `docker-compose logs`, `kubectl logs`, serta pemangkasan eksplisit `nl -ba`), Headroom, Caveman/Ponytail, Responses statefulness/multimodal penuh, image URL fetching, audio/video, web tools, dan executor vendor khusus.
+- Dukungan RTK command-aware yang luas (saat ini hanya filter terbatas untuk `cargo test`, `cargo build/check`, `pytest`, `go test -json`, `git status`, `git log`, `git diff`, `grep -nH`, `find`, `tree`, `ls -l`, Cursor Glob search-list, `journalctl`, `docker logs`, `podman logs`, `docker-compose logs`, `kubectl logs`, serta pemangkasan eksplisit `nl -ba`), Headroom, Caveman/Ponytail, Responses statefulness/multimodal penuh, audio/video inference, built-in Responses web search, dan executor vendor khusus. Search bridge, URL fetch, dan media/MCP validators di atas bukan provider inference atau tool execution.
 - Riwayat analytics tersimpan di SQLite lokal; konfigurasi provider tetap JSON. Enkripsi secret-at-rest belum tersedia.
 
 Desain internal v0.1 menjaga provider dan model mapping sebagai record terpisah supaya registry, executor khusus, quota plugin, dan penyimpanan konfigurasi terstruktur bisa ditambahkan tanpa mengubah endpoint client.

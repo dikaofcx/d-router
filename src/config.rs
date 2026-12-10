@@ -643,6 +643,21 @@ pub enum ClientApiEndpoint {
     Responses,
     AnthropicMessages,
     Embeddings,
+    WebSearch,
+    WebFetch,
+}
+
+impl ClientApiEndpoint {
+    pub const ALL: [Self; 8] = [
+        Self::ModelsRead,
+        Self::ChatCompletions,
+        Self::LegacyCompletions,
+        Self::Responses,
+        Self::AnthropicMessages,
+        Self::Embeddings,
+        Self::WebSearch,
+        Self::WebFetch,
+    ];
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

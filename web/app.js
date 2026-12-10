@@ -50,6 +50,8 @@
     { value: 'responses', label: 'Responses · POST /v1/responses' },
     { value: 'anthropic_messages', label: 'Anthropic Messages · POST /v1/messages' },
     { value: 'embeddings', label: 'Embeddings · POST /v1/embeddings' },
+    { value: 'web_search', label: 'Web Search · POST /v1/search' },
+    { value: 'web_fetch', label: 'Web Fetch · POST /v1/web/fetch' },
   ];
 
   function readAlertPreferences() {

@@ -175,11 +175,23 @@ pub fn app(state: AppState) -> Router {
         .route("/api/logs", get(logs))
         .route("/v1/models", get(models))
         .route("/v1/models/{model}", get(model_details))
+        .route("/v1/search", get(search_get).post(search_post))
+        .route("/v1/web/fetch", post(web_fetch))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/api/native/catalog", get(native_catalog_list))
+        .route("/api/native/catalog/check", post(native_catalog_check))
+        .route("/api/native/media/inspect", post(native_media_inspect))
+        .route("/api/native/mcp/inspect", post(native_mcp_inspect))
+        .route(
+            "/api/native/optimizer/inspect",
+            post(native_optimizer_inspect),
+        )
+        .route("/api/native/usage/normalize", post(native_usage_normalize))
+        .route("/api/native/usage/estimate", post(native_usage_estimate))
         .with_state(state)
 }
 
@@ -534,8 +546,11 @@ fn validate_allowed_endpoints(
     let Some(endpoints) = endpoints else {
         return Ok(None);
     };
-    if endpoints.len() > 6 {
-        return Err("At most 6 API endpoint scopes can be selected".to_owned());
+    if endpoints.len() > ClientApiEndpoint::ALL.len() {
+        return Err(format!(
+            "At most {} API endpoint scopes can be selected",
+            ClientApiEndpoint::ALL.len()
+        ));
     }
     let mut seen = HashSet::new();
     if endpoints.iter().any(|endpoint| !seen.insert(*endpoint)) {
@@ -2386,6 +2401,970 @@ fn denied_client_endpoint(
             "permission_error",
         )
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchHttpQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default, rename = "type")]
+    search_type: Option<String>,
+    #[serde(default)]
+    time_range: Option<String>,
+    #[serde(default)]
+    page: Option<u32>,
+    #[serde(default)]
+    pageno: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
+    #[serde(default, alias = "domain")]
+    domains: Vec<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn search_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SearchHttpQuery>,
+) -> Response {
+    if query
+        .format
+        .as_deref()
+        .is_some_and(|format| !format.eq_ignore_ascii_case("json"))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Only JSON search responses are supported",
+            "invalid_request_error",
+        );
+    }
+    let search_type = match crate::native_search::SearchType::parse(
+        query.search_type.as_deref().unwrap_or("web"),
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
+    let time_range = match crate::native_search::TimeRange::parse(
+        query.time_range.as_deref().unwrap_or("any"),
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
+    let request = crate::native_search::SearchRequest {
+        query: query.q.or(query.query).unwrap_or_default(),
+        search_type,
+        time_range,
+        page: query.page.or(query.pageno).unwrap_or(1),
+        offset: query.offset.unwrap_or_default(),
+        domains: query.domains,
+        limit: query.limit,
+    };
+    execute_native_search(state, headers, request).await
+}
+
+async fn search_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<crate::native_search::SearchRequest>,
+) -> Response {
+    execute_native_search(state, headers, request).await
+}
+
+async fn execute_native_search(
+    state: AppState,
+    headers: HeaderMap,
+    request: crate::native_search::SearchRequest,
+) -> Response {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::WebSearch) {
+        return response;
+    }
+    let request = match request.validate() {
+        Ok(request) => request,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
+    let Some(base_url) = std::env::var("D_ROUTER_SEARXNG_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Set D_ROUTER_SEARXNG_URL to an authorized SearXNG instance to enable search",
+            "search_unavailable",
+        );
+    };
+    let (client, mut url) = match network::prepare_client(&base_url, Duration::from_secs(15)).await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                format!("Configured SearXNG endpoint is unavailable or unsafe: {e:?}"),
+                "search_backend_error",
+            );
+        }
+    };
+    url.set_path("/search");
+    url.set_query(None);
+    let categories = match request.search_type {
+        crate::native_search::SearchType::Web => "general",
+        crate::native_search::SearchType::News => "news",
+        crate::native_search::SearchType::Images => "images",
+    };
+    let backend_query = match request.backend_query() {
+        Ok(query) => query,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
+    let mut params = vec![
+        ("q", backend_query),
+        ("format", "json".to_owned()),
+        ("categories", categories.to_owned()),
+        ("pageno", request.page.to_string()),
+    ];
+    if request.time_range != crate::native_search::TimeRange::Any {
+        params.push((
+            "time_range",
+            format!("{:?}", request.time_range).to_ascii_lowercase(),
+        ));
+    }
+    let response = match client
+        .get(url.clone())
+        .query(&params)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("D-router/", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "SearXNG request failed",
+                "search_backend_error",
+            );
+        }
+    };
+    if !response.status().is_success() {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "SearXNG returned a non-success response",
+            "search_backend_error",
+        );
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !content_type.starts_with("application/json") {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "SearXNG did not return JSON",
+            "search_backend_error",
+        );
+    }
+    let body = match read_bounded_response(response, 2 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(BoundedReadError::TooLarge) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "SearXNG response exceeded the 2 MiB limit",
+                "search_backend_error",
+            );
+        }
+        Err(BoundedReadError::ReadFailed) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not read SearXNG response",
+                "search_backend_error",
+            );
+        }
+    };
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "SearXNG returned malformed JSON",
+                "search_backend_error",
+            );
+        }
+    };
+    let Some(source_results) = value.get("results").and_then(Value::as_array) else {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "SearXNG response is missing its results array",
+            "search_backend_error",
+        );
+    };
+    let filters = match crate::native_search::parse_domain_filters(&request.domains) {
+        Ok(filters) => filters,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
+    let mut candidates = Vec::new();
+    for result in source_results {
+        let Some(raw_url) = result.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(safe_url) = crate::native_search::safe_fetch_url(raw_url) else {
+            continue;
+        };
+        if !filters.matches(safe_url.host_str().unwrap_or_default()) {
+            continue;
+        }
+        let title = result
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let content = result
+            .get("content")
+            .or_else(|| result.get("snippet"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let title = crate::native_search::html_to_text(title, 500).text;
+        let snippet = crate::native_search::html_to_text(content, 2_000).text;
+        let score = result
+            .get("score")
+            .and_then(Value::as_f64)
+            .unwrap_or_default() as f32;
+        candidates.push(crate::native_search::NormalizedResult {
+            title,
+            url: safe_url.to_string(),
+            snippet,
+            content: None,
+            score,
+        });
+    }
+    let limit = request.limit.unwrap_or(10);
+    let normalized = match crate::native_search::normalize_results(candidates, limit) {
+        Ok(results) => results,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                e.to_string(),
+                "search_backend_error",
+            );
+        }
+    };
+    let results: Vec<Value> = normalized
+        .results
+        .iter()
+        .map(|result| {
+            json!({
+                "title": result.title,
+                "url": result.url,
+                "content": result.snippet,
+                "score": result.score,
+                "engine": "d-router-searxng",
+                "category": categories,
+            })
+        })
+        .collect();
+    Json(json!({
+        "query": request.query,
+        "number_of_results": normalized.total,
+        "page": request.page,
+        "offset": 0,
+        "results": results,
+        "suggestions": [],
+        "answers": [],
+        "corrections": [],
+        "infoboxes": [],
+        "unresponsive_engines": [],
+        "truncated": normalized.truncated,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct FetchInput {
+    url: String,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundedReadError {
+    TooLarge,
+    ReadFailed,
+}
+
+async fn read_bounded_response(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > max_bytes as u64)
+    {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BoundedReadError::ReadFailed)?;
+        if body
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|size| size > max_bytes)
+        {
+            return Err(BoundedReadError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn web_fetch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<FetchInput>,
+) -> Response {
+    const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_FETCH_CHARS: usize = 200_000;
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::WebFetch) {
+        return response;
+    }
+    let max_chars = input.max_chars.unwrap_or(50_000);
+    if !(1..=MAX_FETCH_CHARS).contains(&max_chars) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "max_chars must be between 1 and 200000",
+            "invalid_request_error",
+        );
+    }
+    let safe_url = match crate::native_search::safe_fetch_url(&input.url) {
+        Ok(url) => url,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                e.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
+    let (client, url) =
+        match network::prepare_public_client(safe_url.as_str(), Duration::from_secs(15)).await {
+            Ok(result) => result,
+            Err(e) if e.is_policy_rejection() => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "URL is blocked by the public-fetch network policy",
+                    "unsafe_url",
+                );
+            }
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not safely resolve the requested public URL",
+                    "fetch_error",
+                );
+            }
+        };
+    let response = match client
+        .get(url.clone())
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html, text/plain, application/json;q=0.9",
+        )
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("D-router/", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Fetch request failed",
+                "fetch_error",
+            );
+        }
+    };
+    if !response.status().is_success() {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "Remote server returned a non-success response",
+            "fetch_error",
+        );
+    }
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_html = matches!(mime.as_str(), "text/html" | "application/xhtml+xml");
+    let is_text = is_html
+        || matches!(
+            mime.as_str(),
+            "text/plain"
+                | "text/markdown"
+                | "application/json"
+                | "application/xml"
+                | "text/xml"
+                | "text/csv"
+        );
+    if !is_text {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Only HTML and text-like public resources can be fetched",
+            "unsupported_media_type",
+        );
+    }
+    let bytes = match read_bounded_response(response, MAX_FETCH_BYTES).await {
+        Ok(body) => body,
+        Err(BoundedReadError::TooLarge) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Remote response exceeded the 2 MiB limit",
+                "response_too_large",
+            );
+        }
+        Err(BoundedReadError::ReadFailed) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "Could not read remote response",
+                "fetch_error",
+            );
+        }
+    };
+    let raw_text = String::from_utf8_lossy(&bytes);
+    let text = if is_html {
+        crate::native_search::html_to_text(&raw_text, max_chars)
+    } else {
+        crate::native_search::truncate_chars(&raw_text, max_chars)
+    };
+    Json(json!({
+        "url": url.as_str(),
+        "status": status,
+        "content_type": content_type,
+        "content": text.text,
+        "truncated": text.truncated,
+        "original_chars": text.original_chars,
+        "max_chars": text.max_chars,
+    }))
+    .into_response()
+}
+
+fn provider_model_capability(
+    provider: &Provider,
+    mapping: &ModelMapping,
+    service: crate::native_catalog::ServiceKind,
+) -> crate::native_catalog::Capability {
+    use crate::native_catalog::{Capability, Modality, Provenance, ServiceKind, WireFormat};
+    let mut capability =
+        Capability::new(service.clone(), Provenance::new("D-router configuration"));
+    capability.provenance.note = Some(format!(
+        "provider_id={}; upstream_model={}",
+        provider.id, mapping.upstream
+    ));
+    capability.wire_formats.insert(match provider.format {
+        ApiFormat::OpenAi => WireFormat::OpenAiCompatible,
+        ApiFormat::Anthropic => WireFormat::AnthropicMessages,
+    });
+    capability.limits.max_output_tokens = mapping.max_output_tokens;
+    let declared = mapping.capabilities.as_deref().unwrap_or_default();
+    match service {
+        ServiceKind::Chat => {
+            capability.modalities.insert(Modality::Text);
+            capability.tools = declared.contains(&crate::config::ModelCapability::Tools);
+            if declared.contains(&crate::config::ModelCapability::Images) {
+                capability.modalities.insert(Modality::Image);
+            }
+        }
+        ServiceKind::Embeddings
+            if declared.contains(&crate::config::ModelCapability::Embeddings) =>
+        {
+            capability.modalities.insert(Modality::Embedding);
+        }
+        ServiceKind::Image if declared.contains(&crate::config::ModelCapability::Images) => {
+            capability.modalities.insert(Modality::Image);
+        }
+        _ => {}
+    }
+    capability
+}
+
+async fn native_catalog_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    let mut models = Vec::new();
+    for provider in &config.providers {
+        for mapping in &provider.models {
+            let capability = provider_model_capability(
+                provider,
+                mapping,
+                crate::native_catalog::ServiceKind::Chat,
+            );
+            let descriptor = crate::native_catalog::ModelDescriptor::new(
+                mapping.alias.clone(),
+                capability.clone(),
+            );
+            let descriptor_valid = descriptor.is_ok();
+            models.push(json!({
+                "provider_id": provider.id,
+                "provider": provider.name,
+                "enabled": provider.enabled,
+                "model": mapping.alias,
+                "upstream_model": mapping.upstream,
+                "declared_capabilities": mapping.capabilities,
+                "capability": capability,
+                "descriptor": descriptor.ok(),
+                "descriptor_valid": descriptor_valid,
+                "max_output_tokens": mapping.max_output_tokens,
+            }));
+        }
+    }
+    Json(json!({"source":"configured D-router providers","models":models,"model_count":models.len()})).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeCatalogCheckInput {
+    provider_id: Option<String>,
+    model: String,
+    requirements: crate::native_catalog::RequestRequirements,
+}
+
+async fn native_catalog_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<NativeCatalogCheckInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    let find_model = |enabled: bool| {
+        config.providers.iter().find_map(|provider| {
+            if provider.enabled != enabled
+                || input
+                    .provider_id
+                    .as_deref()
+                    .is_some_and(|id| id != provider.id)
+            {
+                return None;
+            }
+            provider
+                .models
+                .iter()
+                .find(|mapping| mapping.alias == input.model)
+                .map(|mapping| (provider, mapping))
+        })
+    };
+    let selected = find_model(true).or_else(|| find_model(false));
+    let Some((provider, mapping)) = selected else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Configured provider model was not found",
+            "model_not_found",
+        );
+    };
+    let capability =
+        provider_model_capability(provider, mapping, input.requirements.service.clone());
+    let mut eligibility =
+        crate::native_catalog::check_eligibility(&capability, &input.requirements);
+    if !provider.enabled {
+        eligibility.eligible = false;
+        eligibility
+            .reasons
+            .push(crate::native_catalog::ExclusionReason::ProviderDisabled);
+    }
+    let supports_requested = capability.supports(
+        &input.requirements.service,
+        &input.requirements.wire_format,
+        &input.requirements.modality,
+    );
+    Json(json!({"provider_id":provider.id,"provider_enabled":provider.enabled,"model":mapping.alias,"capability":capability,"supports_requested":supports_requested,"eligibility":eligibility})).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct OptimizerInspectInput {
+    body: Value,
+}
+
+async fn native_optimizer_inspect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<OptimizerInspectInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let options = crate::native_optimizer::CollectOptions {
+        max_depth: 24,
+        max_nodes: 2_048,
+        max_bytes: 1024 * 1024,
+    };
+    let snap = crate::native_optimizer::snapshot(&input.body);
+    let targets = match crate::native_optimizer::collect_text_targets(&input.body, options) {
+        Ok(targets) => targets,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("Optimizer inspection rejected the payload: {e:?}"),
+                "invalid_request_error",
+            );
+        }
+    };
+    let supported = !matches!(
+        snap.format,
+        crate::native_optimizer::WireFormat::Unknown
+            | crate::native_optimizer::WireFormat::Ambiguous
+    );
+    let candidates: Vec<Value> = targets
+        .iter()
+        .take(500)
+        .map(|target| {
+            json!({
+                "path": target.path,
+                "bytes": target.text.len(),
+                "characters": target.text.chars().count(),
+                "minimum_bytes_to_save": 1,
+            })
+        })
+        .collect();
+    Json(json!({
+        "format": format!("{:?}", snap.format).to_ascii_lowercase(),
+        "supported_format": supported,
+        "body_bytes": snap.sizes.body_bytes,
+        "message_bytes": snap.sizes.message_bytes,
+        "tool_schema_bytes": snap.sizes.tool_schema_bytes,
+        "tool_history_bytes": snap.sizes.tool_history_bytes,
+        "role_count": snap.roles.len(),
+        "tool_id_count": snap.tool_ids.len(),
+        "candidate_count": targets.len(),
+        "candidates": candidates,
+        "candidate_list_truncated": targets.len() > candidates.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeMediaInspectInput {
+    kind: crate::native_media::MediaKind,
+    mime: Option<String>,
+    body_bytes: Option<usize>,
+    duration_seconds: Option<u32>,
+    data_uri: Option<String>,
+    speech: Option<crate::native_media::SpeechRequest>,
+    transcription: Option<crate::native_media::TranscriptionResponse>,
+    job: Option<crate::native_media::MediaJob>,
+}
+
+async fn native_media_inspect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<NativeMediaInspectInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    if input.data_uri.is_some() == input.body_bytes.is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Provide exactly one of data_uri or body_bytes",
+            "invalid_request_error",
+        );
+    }
+    if input.data_uri.is_none() && input.mime.is_none() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "mime is required when body_bytes is provided",
+            "invalid_request_error",
+        );
+    }
+    let mut media_bytes = input.body_bytes;
+    let mut normalized_mime = None;
+    if let Some(data_uri) = input.data_uri.as_deref() {
+        let media = match crate::native_media::parse_data_uri(data_uri, input.kind) {
+            Ok(media) => media,
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid media data URI: {e}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+        if input.mime.as_deref().is_some_and(|mime| {
+            crate::native_media::normalize_mime(input.kind, mime).ok() != Some(media.mime)
+        }) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Declared MIME does not match the data URI: {}",
+                    crate::native_media::MediaError::MimeMismatch
+                ),
+                "invalid_request_error",
+            );
+        }
+        media_bytes = Some(media.bytes.len());
+        normalized_mime = Some(media.mime);
+    } else if let Some(mime) = input.mime.as_deref() {
+        normalized_mime = match crate::native_media::normalize_mime(input.kind, mime) {
+            Ok(mime) => Some(mime),
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("Unsupported media MIME: {e}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+    }
+    if let Some(bytes) = media_bytes {
+        if let Err(e) =
+            crate::native_media::validate_body(input.kind, bytes, input.duration_seconds)
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("Media size or duration was rejected: {e}"),
+                "invalid_request_error",
+            );
+        }
+    } else if input.duration_seconds.is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "duration_seconds requires a media body size or data URI",
+            "invalid_request_error",
+        );
+    }
+    if let Some(speech) = input.speech.as_ref()
+        && let Err(e) = crate::native_media::validate_speech_request(speech)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("Speech request was rejected: {e}"),
+            "invalid_request_error",
+        );
+    }
+    if let Some(transcription) = input.transcription.as_ref()
+        && let Err(e) = crate::native_media::validate_transcription_response(transcription)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("Transcription response was rejected: {e}"),
+            "invalid_request_error",
+        );
+    }
+    if let Some(job) = input.job.as_ref()
+        && let Err(e) = job.validate()
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("Media job was rejected: {e}"),
+            "invalid_request_error",
+        );
+    }
+    let job_summary = input.job.as_ref().map(|job| {
+        json!({
+            "id": job.id,
+            "state": job.state,
+            "attempts": job.attempts,
+            "payment_possible": job.payment_possible,
+            "expired": crate::native_media::is_expired(Utc::now(), job.expires_at),
+        })
+    });
+    Json(json!({
+        "valid": true,
+        "kind": input.kind,
+        "mime": normalized_mime,
+        "body_bytes": media_bytes,
+        "duration_seconds": input.duration_seconds,
+        "speech_valid": input.speech.is_some(),
+        "speech_content_type": input.speech.map(|speech| crate::native_media::output_content_type(speech.output_format)),
+        "transcription_valid": input.transcription.is_some(),
+        "job": job_summary,
+    })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeMcpInspectInput {
+    message: String,
+    #[serde(default)]
+    tools: Vec<crate::native_mcp::ToolDescriptor>,
+}
+
+async fn native_mcp_inspect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<NativeMcpInspectInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let mut registry = crate::native_mcp::ToolRegistry::default();
+    for tool in &input.tools {
+        if let Err(e) = registry.register(tool.clone()) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("MCP tool registry rejected a descriptor: {e}"),
+                "invalid_request_error",
+            );
+        }
+    }
+    let envelope = match crate::native_mcp::parse_message(input.message.as_bytes()) {
+        Ok(envelope) => envelope,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid MCP JSON-RPC message: {e}"),
+                "invalid_request_error",
+            );
+        }
+    };
+    let known_methods = [
+        "initialize",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/read",
+        "prompts/list",
+        "prompts/get",
+        "logging/setLevel",
+        "notifications/initialized",
+        "notifications/cancelled",
+    ];
+    match envelope {
+        crate::native_mcp::Envelope::Request(request) => {
+            let known_method = known_methods.contains(&request.method.as_str());
+            let call_valid = if request.method == "tools/call" {
+                let empty_arguments = Value::Object(serde_json::Map::new());
+                let params = request.params.as_ref().and_then(Value::as_object);
+                let name = params.and_then(|p| p.get("name")).and_then(Value::as_str);
+                let arguments = params.and_then(|p| p.get("arguments")).unwrap_or(&empty_arguments);
+                match name {
+                    Some(name) => match registry.validate_call(name, arguments) {
+                        Ok(()) => true,
+                        Err(e) => return error(StatusCode::BAD_REQUEST, format!("MCP tool call was rejected: {e}"), "invalid_request_error"),
+                    },
+                    None => return error(StatusCode::BAD_REQUEST, "tools/call requires params.name", "invalid_request_error"),
+                }
+            } else { false };
+            Json(json!({"kind":"request","id":request.id,"method":request.method,"known_method":known_method,"tool_call_valid":call_valid,"registered_tools":registry.len()})).into_response()
+        }
+        crate::native_mcp::Envelope::Notification(notification) => {
+            Json(json!({"kind":"notification","method":notification.method,"known_method":known_methods.contains(&notification.method.as_str()),"accepted":true})).into_response()
+        }
+        crate::native_mcp::Envelope::Response(response) => {
+            Json(json!({"kind":"response","id":response.id,"correlated_shape_valid":true})).into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeQuotaNormalizeInput {
+    kind: crate::native_usage::WindowKind,
+    quota: Value,
+}
+
+async fn native_usage_normalize(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<NativeQuotaNormalizeInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match crate::native_usage::normalize_json(input.kind, &input.quota) {
+        Ok(window) => Json(window).into_response(),
+        Err(e) => error(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid quota data: {e:?}"),
+            "invalid_request_error",
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeUsageEstimateInput {
+    rule: crate::native_usage::PriceRule,
+    usage: crate::native_usage::TokenUsage,
+}
+
+async fn native_usage_estimate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<NativeUsageEstimateInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    match crate::native_usage::calculate_cost(&input.rule, input.usage) {
+        Ok(cost) => {
+            Json(json!({"currency":"USD","unit":"micro_usd","breakdown":cost})).into_response()
+        }
+        Err(e) => error(
+            StatusCode::BAD_REQUEST,
+            format!("Cost could not be calculated: {e:?}"),
+            "invalid_request_error",
+        ),
+    }
 }
 
 async fn chat_completions(
@@ -9719,6 +10698,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn endpoint_scope_validation_accepts_all_supported_routes_and_bounds_extra_entries() {
+        let all = ClientApiEndpoint::ALL.to_vec();
+        assert_eq!(all.len(), 8);
+        assert_eq!(
+            validate_allowed_endpoints(Some(all.clone())).unwrap(),
+            Some(all.clone())
+        );
+
+        let mut too_many = all;
+        too_many.push(ClientApiEndpoint::ModelsRead);
+        assert!(
+            validate_allowed_endpoints(Some(too_many))
+                .unwrap_err()
+                .contains("At most 8")
+        );
+    }
+
     #[tokio::test]
     async fn managed_account_scope_blocks_unlisted_fallback_and_empty_scope() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -15213,6 +16210,12 @@ mod tests {
                 "/v1/embeddings",
                 json!({"model":"primary","input":"hello"}),
             ),
+            ("POST", "/v1/search", json!({"query":"hello"})),
+            (
+                "POST",
+                "/v1/web/fetch",
+                json!({"url":"https://example.com"}),
+            ),
         ] {
             let response = app(state.clone())
                 .oneshot(bearer_json_request(method, path, &body, secret))
@@ -15241,6 +16244,142 @@ mod tests {
 
         upstream.abort();
         let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn native_inspection_routes_reject_invalid_inputs_and_disabled_models() {
+        let mut provider = combo_provider(
+            "disabled-provider",
+            "Disabled provider",
+            "https://provider.example/v1",
+            ApiFormat::OpenAi,
+            "test-model",
+            "upstream-model",
+        );
+        provider.enabled = false;
+        let mut state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        Arc::get_mut(&mut state.0).unwrap().admin_token = Some("native-admin-secret".into());
+
+        let catalog = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/native/catalog/check",
+                &json!({
+                    "model":"test-model",
+                    "requirements":{
+                        "service":"chat",
+                        "wire_format":"open_ai_compatible",
+                        "modality":"text",
+                        "tools":false,
+                        "reasoning":false
+                    }
+                }),
+                "native-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(catalog.status(), StatusCode::OK);
+        let catalog = response_json(catalog).await;
+        assert_eq!(catalog["provider_enabled"], false);
+        assert_eq!(catalog["eligibility"]["eligible"], false);
+        assert!(
+            catalog["eligibility"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "ProviderDisabled")
+        );
+
+        let quota = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/native/usage/normalize",
+                &json!({"kind":"weekly","quota":{"remaining":"oops"}}),
+                "native-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(quota.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_mcp_params = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/native/mcp/inspect",
+                &json!({
+                    "message":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":\"oops\"}"
+                }),
+                "native-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_mcp_params.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_mcp_schema = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/native/mcp/inspect",
+                &json!({
+                    "message":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{}}}",
+                    "tools":[{
+                        "name":"search",
+                        "input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}
+                    }]
+                }),
+                "native-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_mcp_schema.status(), StatusCode::BAD_REQUEST);
+
+        let missing_media = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/native/media/inspect",
+                &json!({"kind":"audio"}),
+                "native-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing_media.status(), StatusCode::BAD_REQUEST);
+
+        let invalid_media_job = app(state.clone())
+            .oneshot(bearer_json_request(
+                "POST",
+                "/api/native/media/inspect",
+                &json!({
+                    "kind":"audio",
+                    "mime":"audio/mpeg",
+                    "body_bytes":1,
+                    "job":{
+                        "id":"",
+                        "state":"completed",
+                        "attempts":255,
+                        "payment_possible":true,
+                        "updated_at":"2030-01-01T00:00:00Z",
+                        "expires_at":"2020-01-01T00:00:00Z"
+                    }
+                }),
+                "native-admin-secret",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid_media_job.status(), StatusCode::BAD_REQUEST);
+
+        let unsupported_offset = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/search",
+                &json!({"query":"rust","offset":1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unsupported_offset.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

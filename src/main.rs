@@ -3,7 +3,6 @@ mod config;
 mod db_backup;
 mod diagnostics;
 mod images;
-mod json_schema;
 mod network;
 mod oauth;
 mod quota;
@@ -15,6 +14,10 @@ mod translate;
 mod updater;
 mod webhook;
 
+use d_router::{
+    json_schema, native_catalog, native_mcp, native_media, native_optimizer, native_search,
+    native_usage,
+};
 use std::{env, ffi::OsStr, future::Future, net::IpAddr, thread};
 
 use store::AppState;
