@@ -1215,7 +1215,8 @@ mod tests {
         install_binary(&executable, &binary).unwrap();
         #[cfg(windows)]
         {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            // Match the helper's two-minute retry window in the assertion.
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
             while std::time::Instant::now() < deadline {
                 if fs::read(&executable).ok().as_deref() == Some(binary.as_slice()) {
                     break;
