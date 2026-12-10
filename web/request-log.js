@@ -25,8 +25,34 @@
     ['input_tokens', (row) => row.input_tokens],
     ['output_tokens', (row) => row.output_tokens],
     ['total_tokens', (row) => Number(row.input_tokens || 0) + Number(row.output_tokens || 0)],
+    ['cached_input_tokens', (row) => row.cached_input_tokens],
+    ['cache_creation_input_tokens', (row) => row.cache_creation_input_tokens],
+    ['reasoning_output_tokens', (row) => row.reasoning_output_tokens],
     ['duration_ms', (row) => row.duration_ms],
   ]);
+  const tokenDetailFields = Object.freeze([
+    ['Cached', 'cached_input_tokens'],
+    ['Cache write', 'cache_creation_input_tokens'],
+    ['Reasoning', 'reasoning_output_tokens'],
+  ]);
+  function tokenDetails(row) {
+    return tokenDetailFields.map(([label, key]) => ({
+      label,
+      value: row?.[key] == null ? null : Number(row[key]),
+    }));
+  }
+  function tokenCoverage(summary) {
+    return [
+      ['Cached input', 'cached_input_tokens', 'cached_input_reported_events'],
+      ['Cache creation', 'cache_creation_input_tokens', 'cache_creation_input_reported_events'],
+      ['Reasoning output', 'reasoning_output_tokens', 'reasoning_output_reported_events'],
+    ].map(([label, totalKey, reportedKey]) => ({
+      label,
+      total: Number(summary?.[totalKey] || 0),
+      reported: Number(summary?.[reportedKey] || 0),
+      attempts: Number(summary?.requests || 0),
+    }));
+  }
   function groupEvents(events) {
     const groups = new Map();
     (Array.isArray(events) ? events : []).forEach((row, index) => {
@@ -104,5 +130,5 @@
     }
     return `\uFEFF${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}`;
   }
-  return Object.freeze({ groupEvents, filterGroups, filterEvents, toCsv });
+  return Object.freeze({ groupEvents, filterGroups, filterEvents, tokenDetails, tokenCoverage, toCsv });
 });

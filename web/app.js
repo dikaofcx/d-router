@@ -792,13 +792,32 @@
     } catch (error) { toast(error.message); }
   }
 
+  function tokenBreakdownMarkup(row) {
+    const details = window.DRouterRequestLog.tokenDetails(row).filter(({ value }) => value !== null);
+    if (!details.length) return '';
+    return `<small class="token-breakdown-line">${details.map(({ label, value }) => `${label} ${formatCount(value)}`).join(' · ')}</small>`;
+  }
+
+  function attemptTokenDetailsMarkup(attempt) {
+    const details = window.DRouterRequestLog.tokenDetails(attempt);
+    if (!details.some(({ value }) => value !== null)) return '';
+    const parts = details.map(({ label, value }) => `${label} ${value === null ? '—' : formatCount(value)}`);
+    return `<span class="trace-usage-details">Token detail: ${parts.join(' · ')}</span>`;
+  }
+
+  function renderTokenDetailSummary(summary) {
+    return window.DRouterRequestLog.tokenCoverage(summary).map(({ label, total, reported, attempts }) =>
+      `<span><span><small>${label}</small><strong>${formatCount(total)}</strong></span><small>${formatCount(reported)} of ${formatCount(attempts)} attempts reported</small></span>`
+    ).join('');
+  }
+
   function analyticsRows(rows, labelKey) {
     const query = $('#analytics-filter').value.trim().toLocaleLowerCase();
     const filtered = rows.filter((row) => !query || String(row[labelKey] || '').toLocaleLowerCase().includes(query));
     if (!filtered.length) return `<tr><td colspan="4" class="table-empty">${query ? 'No entries match this filter.' : 'No usage in this period.'}</td></tr>`;
     return filtered.map((row) => {
       const tokens = Number(row.input_tokens || 0) + Number(row.output_tokens || 0);
-      return `<tr><td title="${escapeHtml(row[labelKey])}">${escapeHtml(row[labelKey])}</td><td>${formatCount(row.requests)}</td><td class="token-cell">${formatCount(tokens)}</td><td class="cost-cell" title="Unavailable when price or complete reported usage is missing">${formatCost(row.estimated_cost_usd)}</td></tr>`;
+      return `<tr><td title="${escapeHtml(row[labelKey])}">${escapeHtml(row[labelKey])}</td><td>${formatCount(row.requests)}</td><td class="token-cell">${formatCount(tokens)}${tokenBreakdownMarkup(row)}</td><td class="cost-cell" title="Unavailable when price or complete reported usage is missing">${formatCost(row.estimated_cost_usd)}</td></tr>`;
     }).join('');
   }
 
@@ -808,12 +827,13 @@
     const summary = data.summary || {};
     const tokens = Number(summary.input_tokens || 0) + Number(summary.output_tokens || 0);
     $('#analytics-summary').innerHTML = `<span><small>UPSTREAM ATTEMPTS</small><strong>${formatCount(summary.requests)}</strong></span><span><small>SUCCESSFUL</small><strong class="good">${formatCount(summary.succeeded)}</strong></span><span><small>FAILED</small><strong class="warn">${formatCount(summary.failed)}</strong></span><span><small>REPORTED TOKENS</small><strong>${formatCount(tokens)}</strong></span><span><small>EST. COST · USD</small><strong class="cost-value" title="Requires a saved price and complete reported usage for every attempt">${formatCost(summary.estimated_cost_usd)}</strong></span>`;
+    $('#analytics-token-breakdown').innerHTML = renderTokenDetailSummary(summary);
     $('#analytics-model-rows').innerHTML = analyticsRows(data.by_model || [], 'model');
     $('#analytics-provider-rows').innerHTML = analyticsRows(data.by_provider || [], 'provider');
     const query = $('#analytics-filter').value.trim().toLocaleLowerCase();
     const days = (data.daily || []).filter((day) => !query || String(day.date || '').toLocaleLowerCase().includes(query));
     $('#analytics-daily-rows').innerHTML = days.length
-      ? days.map((day) => `<tr><td>${escapeHtml(day.date)}</td><td>${formatCount(day.requests)}</td><td class="token-cell">${formatCount(Number(day.input_tokens || 0) + Number(day.output_tokens || 0))}</td><td class="cost-cell">${formatCost(day.estimated_cost_usd)}</td></tr>`).join('')
+      ? days.map((day) => `<tr><td>${escapeHtml(day.date)}</td><td>${formatCount(day.requests)}</td><td class="token-cell">${formatCount(Number(day.input_tokens || 0) + Number(day.output_tokens || 0))}${tokenBreakdownMarkup(day)}</td><td class="cost-cell">${formatCost(day.estimated_cost_usd)}</td></tr>`).join('')
       : `<tr><td colspan="4" class="table-empty">${query ? 'No entries match this filter.' : 'No usage in this period.'}</td></tr>`;
   }
 
@@ -1076,11 +1096,15 @@
     if (!analyticsData) { toast('Analytics are still loading.'); return; }
     const filter = $('#analytics-filter').value.trim();
     const summary = analyticsData.summary || {};
-    const rows = [['section', 'period', 'filter', 'label', 'attempts', 'input_tokens', 'output_tokens', 'total_tokens', 'estimated_cost_usd']];
+    const rows = [['section', 'period', 'filter', 'label', 'attempts', 'input_tokens', 'output_tokens', 'total_tokens', 'cached_input_tokens', 'cached_input_reported_events', 'cache_creation_input_tokens', 'cache_creation_input_reported_events', 'reasoning_output_tokens', 'reasoning_output_reported_events', 'estimated_cost_usd']];
     const add = (section, label, item) => rows.push([
       section, analyticsData.period, filter, label, item.requests,
       item.input_tokens, item.output_tokens,
-      Number(item.input_tokens || 0) + Number(item.output_tokens || 0), item.estimated_cost_usd,
+      Number(item.input_tokens || 0) + Number(item.output_tokens || 0),
+      item.cached_input_tokens, item.cached_input_reported_events,
+      item.cache_creation_input_tokens, item.cache_creation_input_reported_events,
+      item.reasoning_output_tokens, item.reasoning_output_reported_events,
+      item.estimated_cost_usd,
     ]);
     add('summary', 'All usage', summary);
     const query = filter.toLocaleLowerCase();
@@ -1189,7 +1213,7 @@
             response_read_error: 'Response read failed',
             invalid_json: 'Invalid upstream response',
           }[attempt.failure_kind] || 'Failed');
-        return `<li><span class="trace-attempt-index">TRY ${Number(attempt.attempt_index) || index + 1}</span><div class="trace-attempt-copy"><strong>${escapeHtml(attempt.provider || attempt.provider_id || 'Provider')}</strong><span>Account: ${escapeHtml(attempt.account_name || '—')}</span><span>Upstream model: ${escapeHtml(attempt.upstream_model || '—')}</span></div><span class="trace-attempt-result ${attempt.outcome === 'success' ? 'success' : 'failure'}">${escapeHtml(attemptResult)}</span><span class="trace-attempt-latency">${formatCount(attempt.duration_ms)} ms</span></li>`;
+        return `<li><span class="trace-attempt-index">TRY ${Number(attempt.attempt_index) || index + 1}</span><div class="trace-attempt-copy"><strong>${escapeHtml(attempt.provider || attempt.provider_id || 'Provider')}</strong><span>Account: ${escapeHtml(attempt.account_name || '—')}</span><span>Upstream model: ${escapeHtml(attempt.upstream_model || '—')}</span>${attemptTokenDetailsMarkup(attempt)}</div><span class="trace-attempt-result ${attempt.outcome === 'success' ? 'success' : 'failure'}">${escapeHtml(attemptResult)}</span><span class="trace-attempt-latency">${formatCount(attempt.duration_ms)} ms</span></li>`;
       }).join('');
       return `<tr><td class="request-time" title="${escapeHtml(row.at)}">${escapeHtml(when)}</td><td class="request-id" title="${escapedId}"><button class="trace-toggle" type="button" data-trace-id="${escapedId}" aria-expanded="${expanded}" aria-controls="${traceId}"><span>${escapeHtml(shortId)}</span><span class="trace-attempt-count">${row.attempts.length} ${row.attempts.length === 1 ? 'attempt' : 'attempts'} ${expanded ? '▾' : '▸'}</span></button></td><td>${escapeHtml(row.model)}</td><td class="trace-route" title="${escapeHtml(row.provider)}">${escapeHtml(row.provider)}</td><td><span class="result-pill ${result === 'failed' ? 'failure' : ''}">${result}${row.http_status ? ` · ${Number(row.http_status)}` : ''}</span></td><td class="token-cell">${formatCount(tokens)}</td><td class="latency-cell">${formatCount(row.duration_ms)} ms</td></tr><tr class="trace-detail-row" ${expanded ? '' : 'hidden'}><td colspan="7"><ol id="${traceId}" class="trace-attempt-list">${attemptRows}</ol></td></tr>`;
     }).join('');

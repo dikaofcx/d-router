@@ -28,6 +28,9 @@ const USAGE_COLUMNS: &[&str] = &[
     "output_tokens",
     "input_tokens_reported",
     "output_tokens_reported",
+    "cached_input_tokens",
+    "cache_creation_input_tokens",
+    "reasoning_output_tokens",
     "duration_ms",
 ];
 const MODEL_PRICE_COLUMNS: &[&str] = &["model", "input_usd_per_million", "output_usd_per_million"];

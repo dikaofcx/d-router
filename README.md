@@ -6,7 +6,7 @@
 
 ## Mulai
 
-Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.1 sebelumnya tetap tersedia; perintah instalasi di bawah mengambil paket v0.1.2 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK, tetapi CI belum menjalankan binary itu di perangkat Termux sungguhan.
+Tidak perlu memasang Rust, Cargo, atau compiler di perangkat. Rilis v0.1.3 sebelumnya tetap tersedia; perintah instalasi di bawah mengambil paket v0.1.4 untuk tujuh platform. Untuk instalasi yang sudah ada, jalankan `d-router update`: CLI mengambil rilis stabil terbaru dari repo resmi `dikaofcx/d-router`, mencocokkan checksum SHA-256 sebelum memasang binary, dan tidak menurunkan versi. Di Windows, penggantian executable selesai setelah perintah updater keluar; jalankan D-router lagi untuk memakai versi baru. Aset Termux dibangun silang dengan Android NDK, tetapi CI belum menjalankan binary itu di perangkat Termux sungguhan.
 
 Saat startup, konfigurasi yang dimuat diperiksa untuk konflik ID, alias model, capability duplikat, dan target combo yang bermasalah. Temuan dicatat sebagai warning berurutan; D-router tidak mengubah file config atau menghentikan startup, dan pemeriksaan ini tidak menghubungi provider.
 
@@ -23,43 +23,43 @@ Di Windows, jalankan `d-router.exe update`. Perintah ini tidak mengubah konfigur
 ### Termux ARM64 (aarch64)
 
 ```bash
-pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.2 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
+pkg install -y curl tar coreutils && cd "$HOME" && v=0.1.4 && a="d-router-v${v}-termux-aarch64.tar.gz" && u="https://github.com/dikaofcx/d-router/releases/download/v${v}" && curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-termux-aarch64/run.sh"
 ```
 
 ### Linux x86_64
 
 ```bash
-v=0.1.2; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
+v=0.1.4; a="d-router-v${v}-linux-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-x86_64/run.sh"
 ```
 
 ### Linux ARM64 (aarch64)
 
 ```bash
-v=0.1.2; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
+v=0.1.4; a="d-router-v${v}-linux-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && sha256sum -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-linux-aarch64/run.sh"
 ```
 
 ### Windows x86_64
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.2'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.4'; $a="d-router-v$v-windows-x86_64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-x86_64\run.bat"
 ```
 
 ### Windows ARM64 (aarch64)
 
 ```powershell
-$ErrorActionPreference='Stop'; $v='0.1.2'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
+$ErrorActionPreference='Stop'; $v='0.1.4'; $a="d-router-v$v-windows-aarch64.zip"; $u="https://github.com/dikaofcx/d-router/releases/download/v$v"; Invoke-WebRequest "$u/$a" -OutFile $a; Invoke-WebRequest "$u/$a.sha256" -OutFile "$a.sha256"; $sum=((Get-Content "$a.sha256" -Raw) -replace '\s.*$',''); if ((Get-FileHash $a -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sum) { throw 'SHA-256 mismatch' }; Expand-Archive -Path $a -DestinationPath . -Force; & ".\d-router-v$v-windows-aarch64\run.bat"
 ```
 
 ### macOS Intel (x86_64)
 
 ```bash
-v=0.1.2; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
+v=0.1.4; a="d-router-v${v}-macos-x86_64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-x86_64/run.sh"
 ```
 
 ### macOS Apple Silicon (aarch64)
 
 ```bash
-v=0.1.2; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
+v=0.1.4; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofcx/d-router/releases/download/v${v}"; curl -fL "$u/$a" -o "$a" && curl -fL "$u/$a.sha256" -o "$a.sha256" && shasum -a 256 -c "$a.sha256" && tar -xzf "$a" && "./d-router-v${v}-macos-aarch64/run.sh"
 ```
 
 Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.
@@ -225,8 +225,8 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `POST /v1/messages` | Anthropic Messages; image source `url` HTTPS terbatas dinormalisasi menjadi base64 sebelum diteruskan ke provider Anthropic atau diterjemahkan ke OpenAI-compatible |
 | `GET /api/settings` | Membaca pengaturan routing dan transformasi, termasuk `request_timeout_seconds`; admin token diperlukan |
 | `PUT /api/settings` | Memperbarui pengaturan dashboard; `request_timeout_seconds` opsional dan dibatasi 1–1.800 detik (default 300); admin token diperlukan |
-| `GET /api/logs` | 200 request terbaru beserta semua percobaan upstream per request, berurutan; hanya metadata, admin token diperlukan |
-| `GET /api/analytics?period=24h\|7d\|30d\|all` | Analytics lokal per model/provider/hari, termasuk estimasi biaya USD atau `null` bila tarif/usage tidak lengkap; admin token diperlukan |
+| `GET /api/logs` | 200 request terbaru beserta semua percobaan upstream per request, berurutan; hanya metadata, termasuk rincian cache/reasoning upstream bila tersedia; admin token diperlukan |
+| `GET /api/analytics?period=24h\|7d\|30d\|all` | Analytics lokal per model/provider/hari, termasuk total token cache/reasoning, jumlah attempt yang melaporkan tiap field, dan estimasi biaya USD atau `null` bila tarif/usage tidak lengkap; admin token diperlukan |
 | `GET /api/latency?period=24h\|7d\|30d\|all` | Latency lokal per provider/model: p50, p95, jumlah attempt dan success rate; hanya membaca riwayat tersimpan, admin token diperlukan |
 | `GET /api/budget` | Ringkasan biaya estimasi bulan berjalan (UTC), breakdown per model/provider/hari, limit bulanan, dan estimasi harian bergulir untuk Alerts; admin token diperlukan |
 | `PUT /api/budget` | Menyimpan `monthly_budget_usd` positif atau `null` untuk menghapus limit; admin token diperlukan |
@@ -271,6 +271,14 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 Empat endpoint inference (`/v1/chat/completions`, `/v1/messages`, `/v1/completions`, dan `/v1/responses`) menerima `"stream": true`. Untuk Chat Completions dan Anthropic Messages, OpenAI-compatible ke OpenAI-compatible diteruskan apa adanya; lintas format, D-router menerjemahkan event SSE teks dan function/tool-call secara bertahap tanpa menampung seluruh jawaban. Responses menghasilkan event lifecycle, text delta, function-call arguments, dan `response.completed`; usage diminta ke upstream secara internal dan disertakan dalam response terminal bila dilaporkan. Legacy Text Completions hanya mengeluarkan chunk `text_completion.chunk` berisi teks, finish reason, dan usage bila tersedia; response tool-call/non-teks yang tidak dapat direpresentasikan sebagai teks dikembalikan sebagai error SSE yang jelas, lalu stream ditutup dengan `[DONE]`. Alias model tetap menjadi model yang terlihat client. Analytics membaca usage chunk OpenAI-compatible (`prompt_tokens`/`completion_tokens`, atau `input_tokens`/`output_tokens`) dan event usage Anthropic (`message_start`/`message_delta`), lalu memperbarui jumlah token pada record request yang sama di SQLite. Hanya metadata agregat request dan jumlah token yang disimpan—bukan isi prompt, response, atau kredensial. Untuk request Chat Completions OpenAI ke provider Anthropic, set `"stream_options":{"include_usage":true}` bila ingin chunk usage final pada stream yang diterima client. Endpoint Legacy Text Completions dan Responses meminta usage upstream secara internal. Jika upstream tidak mengirim usage, token yang tidak dilaporkan tetap bernilai 0; D-router tidak menebak atau menghitungnya sendiri. Konten media/non-teks dan ekstensi event khusus provider belum diterjemahkan.
 
 Responses hanya menerima input teks stateless dan function tools. `previous_response_id`, penyimpanan response, reasoning-specific fields, input/output gambar-audio-video, built-in tools seperti web search, serta opsi yang tidak dipetakan ditolak eksplisit; response history tidak disimpan. Function tool arguments diteruskan sebagai JSON string dan response dapat memuat text message serta function-call item.
+
+### Rincian usage upstream
+
+D-router mencatat cached input, cache creation, dan reasoning token counts yang upstream laporkan dari OpenAI Chat Completions/Responses dan Anthropic Messages, termasuk event usage pada SSE. Nilai yang tidak dilaporkan tetap `null`, berbeda dari nilai eksplisit `0`; alias field yang setara dipilih menurut prioritas, tidak dijumlahkan. Update streaming menambahkan rincian itu ke record attempt yang sama di SQLite.
+
+Dashboard analytics dan request log menampilkan rincian yang diketahui; analytics/CSV juga menyertakan coverage jumlah attempt yang melaporkan tiap field. Database lama dimigrasikan dengan backup sebelum perubahan skema, dan data historis tanpa rincian tetap tidak diketahui. Rincian source JSON path belum disimpan.
+
+Rincian cache/reasoning ini bersifat observasional. Estimasi biaya tetap menggunakan tarif input/output yang disimpan; tarif diskon cache, cache creation, atau reasoning khusus tidak diterapkan.
 
 ### Estimasi biaya
 
@@ -368,3 +376,9 @@ node --test web/navigation.test.cjs
 ## Referensi
 
 D-router dibuat dari awal dengan mengambil inspirasi kemampuan gateway yang didokumentasikan oleh [9Router](https://github.com/decolua/9router). Implementasi ini bukan salinan source code 9Router dan belum menyediakan seluruh fiturnya.
+
+### Rincian usage upstream
+
+Mulai v0.1.4, D-router menyimpan `cached_input_tokens`, `cache_creation_input_tokens`, dan `reasoning_output_tokens` dari usage OpenAI Chat/Responses serta Anthropic Messages, termasuk event SSE. Alias counter yang bersamaan tidak dijumlahkan; nilai pertama yang valid dipakai. Kolom SQLite baru nullable: nilai nol eksplisit tetap nol, sedangkan field yang tidak dilaporkan tetap `null` dan tidak diisi dengan tebakan. Migrasi membuat backup SQLite sebelum mengubah skema; catatan lama tidak direkonstruksi. `/api/logs`, analytics dashboard, dan CSV menampilkan rincian tersebut serta jumlah attempt yang melaporkan masing-masing counter. Parser dan tujuannya terinspirasi dari [9Router’s usage fix](https://raw.githubusercontent.com/decolua/9router/master/CHANGELOG.md) dan [quota tracking guide](https://raw.githubusercontent.com/decolua/9router/master/gitbook/content/en/features/quota-tracking.md), tetapi implementasi D-router ditulis ulang dalam Rust.
+
+Rincian cache/reasoning ini bersifat observasional. Estimasi biaya tetap menggunakan tarif input/output yang disimpan; tarif diskon cache, cache creation, atau reasoning khusus tidak diterapkan.

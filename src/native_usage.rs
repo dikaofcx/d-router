@@ -144,6 +144,61 @@ pub fn normalize_json(kind: WindowKind, value: &Value) -> Result<QuotaWindow, No
     )
 }
 
+/// Token counts explicitly reported by an upstream response. Optional fields preserve
+/// the distinction between an upstream-reported zero and a field the upstream omitted.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReportedUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+fn first_u64(value: &Value, paths: &[&str]) -> Option<u64> {
+    paths
+        .iter()
+        .filter_map(|path| value.pointer(path))
+        .find_map(Value::as_u64)
+}
+
+/// Parse common OpenAI Chat, OpenAI Responses, and Anthropic usage envelopes.
+/// When vendors expose the same counter through multiple aliases, the first valid
+/// path in each list wins; counters are never summed across aliases.
+pub fn parse_reported_usage(value: &Value) -> ReportedUsage {
+    let usage = value
+        .pointer("/response/usage")
+        .or_else(|| value.pointer("/message/usage"))
+        .or_else(|| value.get("usage"))
+        .unwrap_or(value);
+    ReportedUsage {
+        input_tokens: first_u64(usage, &["/prompt_tokens", "/input_tokens"]),
+        output_tokens: first_u64(usage, &["/completion_tokens", "/output_tokens"]),
+        cached_input_tokens: first_u64(
+            usage,
+            &[
+                "/input_tokens_details/cached_tokens",
+                "/prompt_tokens_details/cached_tokens",
+                "/cached_input_tokens",
+                "/cache_read_input_tokens",
+                "/cached_tokens",
+            ],
+        ),
+        cache_creation_input_tokens: first_u64(
+            usage,
+            &["/cache_creation_input_tokens", "/cache_write_input_tokens"],
+        ),
+        reasoning_output_tokens: first_u64(
+            usage,
+            &[
+                "/output_tokens_details/reasoning_tokens",
+                "/completion_tokens_details/reasoning_tokens",
+                "/reasoning_tokens",
+            ],
+        ),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CachePolicy {
     pub ttl: Duration,
@@ -438,6 +493,53 @@ mod tests {
             long_context_output_micro_usd_per_million: None,
             free_namespace: false,
         }
+    }
+    #[test]
+    fn parses_nested_responses_usage_without_summing_aliases() {
+        let parsed = parse_reported_usage(&serde_json::json!({
+            "type": "response.completed",
+            "response": {"usage": {
+                "input_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 25},
+                "prompt_tokens_details": {"cached_tokens": 80},
+                "output_tokens": 40,
+                "output_tokens_details": {"reasoning_tokens": 13}
+            }}
+        }));
+        assert_eq!(parsed.input_tokens, Some(100));
+        assert_eq!(parsed.output_tokens, Some(40));
+        assert_eq!(parsed.cached_input_tokens, Some(25));
+        assert_eq!(parsed.reasoning_output_tokens, Some(13));
+        assert_eq!(parsed.cache_creation_input_tokens, None);
+    }
+    #[test]
+    fn parses_anthropic_cache_read_and_creation_counts() {
+        let parsed = parse_reported_usage(&serde_json::json!({
+            "message": {"usage": {
+                "input_tokens": 42,
+                "output_tokens": 9,
+                "cache_read_input_tokens": 12,
+                "cache_creation_input_tokens": 7
+            }}
+        }));
+        assert_eq!(parsed.input_tokens, Some(42));
+        assert_eq!(parsed.output_tokens, Some(9));
+        assert_eq!(parsed.cached_input_tokens, Some(12));
+        assert_eq!(parsed.cache_creation_input_tokens, Some(7));
+    }
+    #[test]
+    fn absent_or_malformed_usage_stays_unknown_but_zero_is_reported() {
+        let absent = parse_reported_usage(&serde_json::json!({"usage": {}}));
+        assert_eq!(absent, ReportedUsage::default());
+        let parsed = parse_reported_usage(&serde_json::json!({"usage": {
+            "input_tokens": 0,
+            "input_tokens_details": {"cached_tokens": -1},
+            "cached_tokens": "bad",
+            "reasoning_tokens": null
+        }}));
+        assert_eq!(parsed.input_tokens, Some(0));
+        assert_eq!(parsed.cached_input_tokens, None);
+        assert_eq!(parsed.reasoning_output_tokens, None);
     }
     #[test]
     fn zero_is_not_missing_and_values_clamp() {

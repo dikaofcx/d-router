@@ -63,6 +63,9 @@ pub struct UsageEvent {
     pub output_tokens: u64,
     pub input_tokens_reported: bool,
     pub output_tokens_reported: bool,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
     pub duration_ms: u64,
 }
 
@@ -1497,6 +1500,9 @@ impl AppState {
             event.output_tokens = usage.output_tokens;
             event.input_tokens_reported = usage.input_tokens_reported;
             event.output_tokens_reported = usage.output_tokens_reported;
+            event.cached_input_tokens = usage.cached_input_tokens;
+            event.cache_creation_input_tokens = usage.cache_creation_input_tokens;
+            event.reasoning_output_tokens = usage.reasoning_output_tokens;
             previous
         } else {
             (0, 0)
@@ -1521,6 +1527,7 @@ impl AppState {
                 failed: metrics.failed,
                 input_tokens: metrics.input_tokens,
                 output_tokens: metrics.output_tokens,
+                ..UsageTotals::default()
             }
         };
         let totals = {
@@ -1557,6 +1564,12 @@ impl AppState {
             "failed": totals.failed,
             "input_tokens": totals.input_tokens,
             "output_tokens": totals.output_tokens,
+            "cached_input_tokens": totals.cached_input_tokens,
+            "cached_input_reported_events": totals.cached_input_reported_events,
+            "cache_creation_input_tokens": totals.cache_creation_input_tokens,
+            "cache_creation_input_reported_events": totals.cache_creation_input_reported_events,
+            "reasoning_output_tokens": totals.reasoning_output_tokens,
+            "reasoning_output_reported_events": totals.reasoning_output_reported_events,
             "provider_count": cfg.providers.iter().filter(|p| p.enabled).count(),
             "model_count": model_names.len(),
             "uptime_seconds": self.0.started.elapsed().as_secs(),
@@ -2173,6 +2186,12 @@ struct UsageTotals {
     failed: u64,
     input_tokens: u64,
     output_tokens: u64,
+    cached_input_tokens: u64,
+    cached_input_reported_events: u64,
+    cache_creation_input_tokens: u64,
+    cache_creation_input_reported_events: u64,
+    reasoning_output_tokens: u64,
+    reasoning_output_reported_events: u64,
 }
 
 type QuotaSnapshotMaps = (
@@ -2325,6 +2344,9 @@ fn open_usage_db(path: &std::path::Path) -> anyhow::Result<Connection> {
              output_tokens INTEGER NOT NULL DEFAULT 0,
              input_tokens_reported INTEGER NOT NULL DEFAULT 0,
              output_tokens_reported INTEGER NOT NULL DEFAULT 0,
+             cached_input_tokens INTEGER,
+             cache_creation_input_tokens INTEGER,
+             reasoning_output_tokens INTEGER,
              duration_ms INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS usage_events_request_id_idx ON usage_events(request_id);
@@ -2359,6 +2381,9 @@ fn open_usage_db(path: &std::path::Path) -> anyhow::Result<Connection> {
         ("failure_kind", "TEXT"),
         ("input_tokens_reported", "INTEGER NOT NULL DEFAULT 0"),
         ("output_tokens_reported", "INTEGER NOT NULL DEFAULT 0"),
+        ("cached_input_tokens", "INTEGER"),
+        ("cache_creation_input_tokens", "INTEGER"),
+        ("reasoning_output_tokens", "INTEGER"),
     ] {
         if !columns.iter().any(|existing| existing == column) {
             connection.execute_batch(&format!(
@@ -2384,8 +2409,10 @@ fn insert_usage_event(connection: &Connection, event: &UsageEvent) -> rusqlite::
         "INSERT INTO usage_events
          (request_id, attempt_index, at, model, provider, provider_id, account_name, upstream_model,
           outcome, http_status, failure_kind, input_tokens, output_tokens,
-          input_tokens_reported, output_tokens_reported, duration_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+          input_tokens_reported, output_tokens_reported, cached_input_tokens,
+          cache_creation_input_tokens, reasoning_output_tokens, duration_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                 ?17, ?18, ?19)",
         params![
             event.request_id,
             i64::from(event.attempt_index),
@@ -2402,6 +2429,9 @@ fn insert_usage_event(connection: &Connection, event: &UsageEvent) -> rusqlite::
             to_db_integer(event.output_tokens),
             event.input_tokens_reported,
             event.output_tokens_reported,
+            event.cached_input_tokens.map(to_db_integer),
+            event.cache_creation_input_tokens.map(to_db_integer),
+            event.reasoning_output_tokens.map(to_db_integer),
             to_db_integer(event.duration_ms),
         ],
     )?;
@@ -2416,10 +2446,12 @@ fn update_usage_tokens(
 ) -> rusqlite::Result<usize> {
     connection.execute(
         "UPDATE usage_events SET input_tokens = ?1, output_tokens = ?2,
-             input_tokens_reported = ?3, output_tokens_reported = ?4
+             input_tokens_reported = ?3, output_tokens_reported = ?4,
+             cached_input_tokens = ?5, cache_creation_input_tokens = ?6,
+             reasoning_output_tokens = ?7
          WHERE id = (
              SELECT id FROM usage_events
-             WHERE request_id = ?5 AND provider = ?6 AND outcome = 'success'
+             WHERE request_id = ?8 AND provider = ?9 AND outcome = 'success'
              ORDER BY id DESC LIMIT 1
          )",
         params![
@@ -2427,6 +2459,9 @@ fn update_usage_tokens(
             to_db_integer(usage.output_tokens),
             usage.input_tokens_reported,
             usage.output_tokens_reported,
+            usage.cached_input_tokens.map(to_db_integer),
+            usage.cache_creation_input_tokens.map(to_db_integer),
+            usage.reasoning_output_tokens.map(to_db_integer),
             request_id,
             provider,
         ],
@@ -2447,7 +2482,10 @@ fn query_totals(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Resu
                 COALESCE(SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0)
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cached_input_tokens), 0), COUNT(cached_input_tokens),
+                COALESCE(SUM(cache_creation_input_tokens), 0), COUNT(cache_creation_input_tokens),
+                COALESCE(SUM(reasoning_output_tokens), 0), COUNT(reasoning_output_tokens)
          FROM usage_events WHERE (?1 IS NULL OR at >= ?1)",
         params![cutoff],
         |row| {
@@ -2457,6 +2495,12 @@ fn query_totals(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Resu
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         },
     )?;
@@ -2466,6 +2510,12 @@ fn query_totals(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Resu
         failed: from_db_integer(row.2),
         input_tokens: from_db_integer(row.3),
         output_tokens: from_db_integer(row.4),
+        cached_input_tokens: from_db_integer(row.5),
+        cached_input_reported_events: from_db_integer(row.6),
+        cache_creation_input_tokens: from_db_integer(row.7),
+        cache_creation_input_reported_events: from_db_integer(row.8),
+        reasoning_output_tokens: from_db_integer(row.9),
+        reasoning_output_reported_events: from_db_integer(row.10),
     })
 }
 
@@ -2515,6 +2565,9 @@ fn query_breakdown(
                 COALESCE(SUM(CASE WHEN ue.outcome = 'failure' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(ue.input_tokens), 0),
                 COALESCE(SUM(ue.output_tokens), 0),
+                COALESCE(SUM(ue.cached_input_tokens), 0), COUNT(ue.cached_input_tokens),
+                COALESCE(SUM(ue.cache_creation_input_tokens), 0), COUNT(ue.cache_creation_input_tokens),
+                COALESCE(SUM(ue.reasoning_output_tokens), 0), COUNT(ue.reasoning_output_tokens),
                 COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
                                        AND ue.output_tokens_reported = 1
                                        AND mp.model IS NOT NULL
@@ -2533,8 +2586,8 @@ fn query_breakdown(
     statement
         .query_map(params![cutoff], |row| {
             let requests = from_db_integer(row.get(1)?);
-            let cost = row.get::<_, f64>(6)?;
-            let unavailable = from_db_integer(row.get(7)?);
+            let cost = row.get::<_, f64>(12)?;
+            let unavailable = from_db_integer(row.get(13)?);
             Ok(json!({
                 (column): row.get::<_, String>(0)?,
                 "requests": requests,
@@ -2542,6 +2595,12 @@ fn query_breakdown(
                 "failed": from_db_integer(row.get(3)?),
                 "input_tokens": from_db_integer(row.get(4)?),
                 "output_tokens": from_db_integer(row.get(5)?),
+                "cached_input_tokens": from_db_integer(row.get(6)?),
+                "cached_input_reported_events": from_db_integer(row.get(7)?),
+                "cache_creation_input_tokens": from_db_integer(row.get(8)?),
+                "cache_creation_input_reported_events": from_db_integer(row.get(9)?),
+                "reasoning_output_tokens": from_db_integer(row.get(10)?),
+                "reasoning_output_reported_events": from_db_integer(row.get(11)?),
                 "estimated_cost_usd": cost_value(requests, unavailable, cost),
             }))
         })?
@@ -2552,6 +2611,9 @@ fn query_daily(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Resul
     let mut statement = connection.prepare(
         "SELECT date(ue.at), COUNT(*), COALESCE(SUM(ue.input_tokens), 0),
                 COALESCE(SUM(ue.output_tokens), 0),
+                COALESCE(SUM(ue.cached_input_tokens), 0), COUNT(ue.cached_input_tokens),
+                COALESCE(SUM(ue.cache_creation_input_tokens), 0), COUNT(ue.cache_creation_input_tokens),
+                COALESCE(SUM(ue.reasoning_output_tokens), 0), COUNT(ue.reasoning_output_tokens),
                 COALESCE(SUM(CASE WHEN ue.input_tokens_reported = 1
                                        AND ue.output_tokens_reported = 1
                                        AND mp.model IS NOT NULL
@@ -2574,10 +2636,16 @@ fn query_daily(connection: &Connection, cutoff: Option<&str>) -> rusqlite::Resul
                 "requests": requests,
                 "input_tokens": from_db_integer(row.get(2)?),
                 "output_tokens": from_db_integer(row.get(3)?),
+                "cached_input_tokens": from_db_integer(row.get(4)?),
+                "cached_input_reported_events": from_db_integer(row.get(5)?),
+                "cache_creation_input_tokens": from_db_integer(row.get(6)?),
+                "cache_creation_input_reported_events": from_db_integer(row.get(7)?),
+                "reasoning_output_tokens": from_db_integer(row.get(8)?),
+                "reasoning_output_reported_events": from_db_integer(row.get(9)?),
                 "estimated_cost_usd": cost_value(
                     requests,
-                    from_db_integer(row.get(5)?),
-                    row.get::<_, f64>(4)?,
+                    from_db_integer(row.get(11)?),
+                    row.get::<_, f64>(10)?,
                 ),
             }))
         })?
@@ -2654,6 +2722,12 @@ fn query_analytics(
             "failed": summary.failed,
             "input_tokens": summary.input_tokens,
             "output_tokens": summary.output_tokens,
+            "cached_input_tokens": summary.cached_input_tokens,
+            "cached_input_reported_events": summary.cached_input_reported_events,
+            "cache_creation_input_tokens": summary.cache_creation_input_tokens,
+            "cache_creation_input_reported_events": summary.cache_creation_input_reported_events,
+            "reasoning_output_tokens": summary.reasoning_output_tokens,
+            "reasoning_output_reported_events": summary.reasoning_output_reported_events,
             "estimated_cost_usd": query_cost(connection, cutoff)?,
         },
         "by_provider": query_breakdown(connection, "provider", cutoff)?,
@@ -2762,7 +2836,8 @@ fn query_latency(
 fn query_recent_events(connection: &Connection) -> rusqlite::Result<Vec<UsageEvent>> {
     let mut statement = connection.prepare(
         "SELECT request_id, at, model, provider, outcome, http_status, input_tokens, output_tokens,
-                input_tokens_reported, output_tokens_reported, duration_ms, attempt_index,
+                input_tokens_reported, output_tokens_reported, cached_input_tokens,
+                cache_creation_input_tokens, reasoning_output_tokens, duration_ms, attempt_index,
                 provider_id, account_name, upstream_model, failure_kind
          FROM usage_events
          WHERE request_id IN (
@@ -2785,12 +2860,15 @@ fn query_recent_events(connection: &Connection) -> rusqlite::Result<Vec<UsageEve
                 output_tokens: from_db_integer(row.get(7)?),
                 input_tokens_reported: row.get(8)?,
                 output_tokens_reported: row.get(9)?,
-                duration_ms: from_db_integer(row.get(10)?),
-                attempt_index: row.get::<_, i64>(11)?.clamp(1, u32::MAX as i64) as u32,
-                provider_id: row.get(12)?,
-                account_name: row.get(13)?,
-                upstream_model: row.get(14)?,
-                failure_kind: row.get(15)?,
+                cached_input_tokens: row.get::<_, Option<i64>>(10)?.map(from_db_integer),
+                cache_creation_input_tokens: row.get::<_, Option<i64>>(11)?.map(from_db_integer),
+                reasoning_output_tokens: row.get::<_, Option<i64>>(12)?.map(from_db_integer),
+                duration_ms: from_db_integer(row.get(13)?),
+                attempt_index: row.get::<_, i64>(14)?.clamp(1, u32::MAX as i64) as u32,
+                provider_id: row.get(15)?,
+                account_name: row.get(16)?,
+                upstream_model: row.get(17)?,
+                failure_kind: row.get(18)?,
             })
         })?
         .collect()
@@ -3154,6 +3232,9 @@ mod tests {
             output_tokens,
             input_tokens_reported: input_reported,
             output_tokens_reported: output_reported,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            reasoning_output_tokens: None,
             duration_ms: 10,
         }
     }
@@ -3182,6 +3263,9 @@ mod tests {
             output_tokens: 0,
             input_tokens_reported: false,
             output_tokens_reported: false,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            reasoning_output_tokens: None,
             duration_ms,
         }
     }
@@ -4440,6 +4524,9 @@ mod tests {
                 output_tokens: 25,
                 input_tokens_reported: true,
                 output_tokens_reported: true,
+                cached_input_tokens: Some(27),
+                cache_creation_input_tokens: Some(6),
+                reasoning_output_tokens: Some(11),
                 duration_ms: 140,
             })
             .await;
@@ -4460,6 +4547,9 @@ mod tests {
                 output_tokens: 0,
                 input_tokens_reported: false,
                 output_tokens_reported: false,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
                 duration_ms: 90,
             })
             .await;
@@ -4469,14 +4559,32 @@ mod tests {
         assert_eq!(data["summary"]["succeeded"], 1);
         assert_eq!(data["summary"]["failed"], 1);
         assert_eq!(data["summary"]["input_tokens"], 100);
+        assert_eq!(data["summary"]["cached_input_tokens"], 27);
+        assert_eq!(data["summary"]["cached_input_reported_events"], 1);
+        assert_eq!(data["summary"]["cache_creation_input_tokens"], 6);
+        assert_eq!(data["summary"]["cache_creation_input_reported_events"], 1);
+        assert_eq!(data["summary"]["reasoning_output_tokens"], 11);
+        assert_eq!(data["summary"]["reasoning_output_reported_events"], 1);
         assert_eq!(data["by_model"][0]["model"], "shared-model");
+        assert_eq!(data["by_model"][0]["cached_input_tokens"], 27);
+        assert_eq!(
+            data["by_provider"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["provider"] == "provider-a")
+                .unwrap()["reasoning_output_tokens"],
+            11
+        );
         assert_eq!(data["by_provider"].as_array().unwrap().len(), 2);
         assert_eq!(data["daily"][0]["date"], "2026-12-06");
+        assert_eq!(data["daily"][0]["cache_creation_input_tokens"], 6);
         let db = state.0.usage_db.lock().await;
         let filtered = query_analytics(&db, "test", Some("2026-12-06T10:30:00+00:00")).unwrap();
         assert_eq!(filtered["summary"]["requests"], 1);
         assert_eq!(filtered["by_provider"][0]["provider"], "provider-b");
         assert_eq!(filtered["summary"]["input_tokens"], 0);
+        assert_eq!(filtered["summary"]["cached_input_reported_events"], 0);
     }
 
     #[tokio::test]
@@ -4506,6 +4614,9 @@ mod tests {
             output_tokens: 2_000_000,
             input_tokens_reported: true,
             output_tokens_reported: true,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            reasoning_output_tokens: None,
             duration_ms: 10,
         };
         state.record(event.clone()).await;
@@ -4555,6 +4666,9 @@ mod tests {
                 output_tokens: 6,
                 input_tokens_reported: true,
                 output_tokens_reported: true,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
                 duration_ms: 10,
             })
             .await;
@@ -4606,9 +4720,36 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].attempt_index, 2);
         assert_eq!(events[0].input_tokens, 21);
+        assert_eq!(events[0].cached_input_tokens, None);
+        assert_eq!(events[0].cache_creation_input_tokens, None);
+        assert_eq!(events[0].reasoning_output_tokens, None);
         assert_eq!(events[1].attempt_index, 1);
         assert!(!events[0].input_tokens_reported);
         assert!(!events[0].output_tokens_reported);
+        let backup = crate::db_backup::list_pre_migration_backups(&path)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let backup = Connection::open(backup).unwrap();
+        let backup_columns = {
+            let mut statement = backup.prepare("PRAGMA table_info(usage_events)").unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(
+            !backup_columns
+                .iter()
+                .any(|column| column == "cached_input_tokens")
+        );
+        assert!(
+            !backup_columns
+                .iter()
+                .any(|column| column == "reasoning_output_tokens")
+        );
+        drop(backup);
         assert!(
             query_analytics(&connection, "all", None).unwrap()["summary"]["estimated_cost_usd"]
                 .is_null()
@@ -4684,6 +4825,9 @@ mod tests {
             output_tokens: 0,
             input_tokens_reported: false,
             output_tokens_reported: false,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            reasoning_output_tokens: None,
             duration_ms: 1,
         };
         insert_usage_event(&connection, &event("older-request", 1, "success")).unwrap();
@@ -4734,6 +4878,9 @@ mod tests {
                 output_tokens: 0,
                 input_tokens_reported: false,
                 output_tokens_reported: false,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
                 duration_ms: 42,
             })
             .await;
@@ -4746,6 +4893,9 @@ mod tests {
                     output_tokens: 8,
                     input_tokens_reported: true,
                     output_tokens_reported: true,
+                    cached_input_tokens: Some(5),
+                    cache_creation_input_tokens: Some(3),
+                    reasoning_output_tokens: Some(2),
                 },
             )
             .await;
@@ -4754,9 +4904,15 @@ mod tests {
         assert_eq!(analytics["summary"]["requests"], 1);
         assert_eq!(analytics["summary"]["input_tokens"], 17);
         assert_eq!(analytics["summary"]["output_tokens"], 8);
+        assert_eq!(analytics["summary"]["cached_input_tokens"], 5);
+        assert_eq!(analytics["summary"]["cache_creation_input_tokens"], 3);
+        assert_eq!(analytics["summary"]["reasoning_output_tokens"], 2);
         let recent = state.recent_events().await;
         assert_eq!(recent[0].input_tokens, 17);
         assert_eq!(recent[0].output_tokens, 8);
+        assert_eq!(recent[0].cached_input_tokens, Some(5));
+        assert_eq!(recent[0].cache_creation_input_tokens, Some(3));
+        assert_eq!(recent[0].reasoning_output_tokens, Some(2));
 
         let db = state.0.usage_db.lock().await;
         let mut statement = db.prepare("PRAGMA table_info(usage_events)").unwrap();
@@ -4784,6 +4940,9 @@ mod tests {
                 "output_tokens",
                 "input_tokens_reported",
                 "output_tokens_reported",
+                "cached_input_tokens",
+                "cache_creation_input_tokens",
+                "reasoning_output_tokens",
                 "duration_ms"
             ]
         );
@@ -4847,6 +5006,9 @@ mod tests {
             output_tokens: 123,
             input_tokens_reported: true,
             output_tokens_reported: true,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            reasoning_output_tokens: None,
             duration_ms: 456,
         };
         {

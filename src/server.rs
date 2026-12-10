@@ -5292,14 +5292,7 @@ async fn fusion_provider_call(
         message: format!("Provider '{}' returned a non-JSON response", provider.name),
         retry_after_seconds: None,
     })?;
-    let input_tokens = parsed
-        .pointer("/usage/prompt_tokens")
-        .or_else(|| parsed.pointer("/usage/input_tokens"))
-        .and_then(Value::as_u64);
-    let output_tokens = parsed
-        .pointer("/usage/completion_tokens")
-        .or_else(|| parsed.pointer("/usage/output_tokens"))
-        .and_then(Value::as_u64);
+    let usage = crate::native_usage::parse_reported_usage(&parsed);
     let mut response = if provider.format == ApiFormat::Anthropic {
         anthropic_to_openai_response(&parsed, &requested_model)
     } else {
@@ -5314,14 +5307,17 @@ async fn fusion_provider_call(
         .await;
     state.mark_provider_success(&provider.id).await;
     state
-        .record(event(
-            &provider.name,
-            "success",
-            Some(status.as_u16()),
-            (input_tokens, output_tokens),
-            started.elapsed().as_millis() as u64,
-            &trace,
-            None,
+        .record(event_with_usage(
+            event(
+                &provider.name,
+                "success",
+                Some(status.as_u16()),
+                (usage.input_tokens, usage.output_tokens),
+                started.elapsed().as_millis() as u64,
+                &trace,
+                None,
+            ),
+            usage,
         ))
         .await;
     Ok(response)
@@ -5952,14 +5948,7 @@ async fn execute_chat_inner(
                 continue;
             }
         };
-        let input_tokens = parsed
-            .pointer("/usage/prompt_tokens")
-            .or_else(|| parsed.pointer("/usage/input_tokens"))
-            .and_then(Value::as_u64);
-        let output_tokens = parsed
-            .pointer("/usage/completion_tokens")
-            .or_else(|| parsed.pointer("/usage/output_tokens"))
-            .and_then(Value::as_u64);
+        let usage = crate::native_usage::parse_reported_usage(&parsed);
         let openai_response = if provider.format == ApiFormat::Anthropic {
             anthropic_to_openai_response(&parsed, &requested_model)
         } else {
@@ -5978,14 +5967,17 @@ async fn execute_chat_inner(
             .await;
         state.mark_provider_success(&provider.id).await;
         state
-            .record(event(
-                &provider.name,
-                "success",
-                Some(StatusCode::OK.as_u16()),
-                (input_tokens, output_tokens),
-                attempt_started.elapsed().as_millis() as u64,
-                &trace,
-                None,
+            .record(event_with_usage(
+                event(
+                    &provider.name,
+                    "success",
+                    Some(StatusCode::OK.as_u16()),
+                    (usage.input_tokens, usage.output_tokens),
+                    attempt_started.elapsed().as_millis() as u64,
+                    &trace,
+                    None,
+                ),
+                usage,
             ))
             .await;
         return Json(response_body).into_response();
@@ -6068,8 +6060,21 @@ fn event(
         output_tokens: tokens.1.unwrap_or_default(),
         input_tokens_reported: tokens.0.is_some(),
         output_tokens_reported: tokens.1.is_some(),
+        cached_input_tokens: None,
+        cache_creation_input_tokens: None,
+        reasoning_output_tokens: None,
         duration_ms: duration,
     }
+}
+
+fn event_with_usage(
+    mut event: UsageEvent,
+    usage: crate::native_usage::ReportedUsage,
+) -> UsageEvent {
+    event.cached_input_tokens = usage.cached_input_tokens;
+    event.cache_creation_input_tokens = usage.cache_creation_input_tokens;
+    event.reasoning_output_tokens = usage.reasoning_output_tokens;
+    event
 }
 
 fn retryable(status: StatusCode) -> bool {
@@ -9024,7 +9029,7 @@ mod tests {
             "created":42,
             "model":body["model"],
             "choices":[{"index":0,"message":{"role":"assistant","content":"legacy adapter ok"},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}
+            "usage":{"prompt_tokens":3,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens":4,"completion_tokens_details":{"reasoning_tokens":1},"total_tokens":7}
         }))
         .into_response()
     }
@@ -9520,18 +9525,18 @@ mod tests {
     async fn mock_openai_stream() -> Response {
         mock_sse_response(
             "data: {\"choices\":[{\"delta\":{\"content\":\"openai-message-canary\"},\"finish_reason\":null}]}\n\n\
-             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens\":7,\"completion_tokens_details\":{\"reasoning_tokens\":2},\"total_tokens\":18}}\n\n\
              data: [DONE]\n\n",
         )
     }
 
     async fn mock_anthropic_stream() -> Response {
         mock_sse_response(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"usage\":{\"input_tokens\":13}}}\n\n\
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mock\",\"usage\":{\"input_tokens\":13,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":3}}}\n\n\
              event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
              event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"anthropic-message-canary\"}}\n\n\
              event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
-             event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n\
+             event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9,\"reasoning_tokens\":2}}\n\n\
              event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         )
     }
@@ -13593,6 +13598,9 @@ mod tests {
                         output_tokens: 0,
                         input_tokens_reported: false,
                         output_tokens_reported: false,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                        reasoning_output_tokens: None,
                         duration_ms: if provider_id == "p-openai" { 50 } else { 300 },
                     })
                     .await;
@@ -13961,6 +13969,15 @@ mod tests {
         assert_eq!(analytics["summary"]["requests"], 4);
         assert_eq!(analytics["summary"]["input_tokens"], 48);
         assert_eq!(analytics["summary"]["output_tokens"], 32);
+        assert_eq!(analytics["summary"]["cached_input_tokens"], 18);
+        assert_eq!(analytics["summary"]["cached_input_reported_events"], 4);
+        assert_eq!(analytics["summary"]["cache_creation_input_tokens"], 6);
+        assert_eq!(
+            analytics["summary"]["cache_creation_input_reported_events"],
+            2
+        );
+        assert_eq!(analytics["summary"]["reasoning_output_tokens"], 8);
+        assert_eq!(analytics["summary"]["reasoning_output_reported_events"], 4);
         let recent = state.recent_events().await;
         assert_eq!(recent.len(), 4);
         assert!(recent.iter().any(|event| {
@@ -13970,6 +13987,15 @@ mod tests {
             event.model == "anthropic-stream"
                 && event.input_tokens == 13
                 && event.output_tokens == 9
+                && event.cached_input_tokens == Some(5)
+                && event.cache_creation_input_tokens == Some(3)
+                && event.reasoning_output_tokens == Some(2)
+        }));
+        assert!(recent.iter().any(|event| {
+            event.model == "openai-stream"
+                && event.cached_input_tokens == Some(4)
+                && event.cache_creation_input_tokens.is_none()
+                && event.reasoning_output_tokens == Some(2)
         }));
         let persisted = serde_json::to_string(&recent).unwrap();
         for canary in [
@@ -14748,6 +14774,13 @@ mod tests {
         assert_eq!(body["model"], "primary");
         assert_eq!(body["choices"][0]["text"], "legacy adapter ok");
         assert_eq!(body["usage"]["total_tokens"], 7);
+        let recent = state.recent_events().await;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].cached_input_tokens, Some(2));
+        assert_eq!(recent[0].reasoning_output_tokens, Some(1));
+        let analytics = state.analytics("all").await.unwrap();
+        assert_eq!(analytics["summary"]["cached_input_tokens"], 2);
+        assert_eq!(analytics["summary"]["reasoning_output_tokens"], 1);
 
         {
             let captured = upstream_requests.lock().unwrap();
@@ -16109,6 +16142,9 @@ mod tests {
                 output_tokens: 500_000,
                 input_tokens_reported: true,
                 output_tokens_reported: true,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
                 duration_ms: 10,
             })
             .await;
@@ -16371,6 +16407,9 @@ mod tests {
                 output_tokens: 0,
                 input_tokens_reported: true,
                 output_tokens_reported: false,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
                 duration_ms: 10,
             })
             .await;
@@ -16429,6 +16468,9 @@ mod tests {
                 output_tokens: 0,
                 input_tokens_reported: true,
                 output_tokens_reported: true,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
                 duration_ms: 10,
             })
             .await;
@@ -16629,6 +16671,9 @@ mod tests {
                 output_tokens: 2_000_000,
                 input_tokens_reported: true,
                 output_tokens_reported: true,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
                 duration_ms: 10,
             })
             .await;

@@ -173,6 +173,9 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub input_tokens_reported: bool,
     pub output_tokens_reported: bool,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
 }
 
 pub fn track_usage<S, F, Fut>(
@@ -274,7 +277,12 @@ impl UsageParser {
     }
 
     fn usage(&self) -> Option<TokenUsage> {
-        (self.has_input || self.has_output).then_some(self.usage)
+        (self.has_input
+            || self.has_output
+            || self.usage.cached_input_tokens.is_some()
+            || self.usage.cache_creation_input_tokens.is_some()
+            || self.usage.reasoning_output_tokens.is_some())
+        .then_some(self.usage)
     }
 
     fn process_frame(&mut self, raw: &[u8]) {
@@ -284,41 +292,28 @@ impl UsageParser {
         let Ok(value) = serde_json::from_str::<Value>(&frame.data) else {
             return;
         };
-        let event = event_name(&frame, &value);
-        if event == "message_start" || event == "message_delta" {
-            let usage = if event == "message_start" {
-                value.pointer("/message/usage")
-            } else {
-                value.get("usage")
-            };
-            self.observe(
-                usage.and_then(|usage| usage.get("input_tokens").and_then(Value::as_u64)),
-                usage.and_then(|usage| usage.get("output_tokens").and_then(Value::as_u64)),
-            );
-        } else if let Some(usage) = value.get("usage") {
-            self.observe(
-                usage
-                    .get("prompt_tokens")
-                    .or_else(|| usage.get("input_tokens"))
-                    .and_then(Value::as_u64),
-                usage
-                    .get("completion_tokens")
-                    .or_else(|| usage.get("output_tokens"))
-                    .and_then(Value::as_u64),
-            );
-        }
+        self.observe(crate::native_usage::parse_reported_usage(&value));
     }
 
-    fn observe(&mut self, input_tokens: Option<u64>, output_tokens: Option<u64>) {
-        if let Some(input_tokens) = input_tokens {
+    fn observe(&mut self, reported: crate::native_usage::ReportedUsage) {
+        if let Some(input_tokens) = reported.input_tokens {
             self.usage.input_tokens = input_tokens;
             self.usage.input_tokens_reported = true;
             self.has_input = true;
         }
-        if let Some(output_tokens) = output_tokens {
+        if let Some(output_tokens) = reported.output_tokens {
             self.usage.output_tokens = output_tokens;
             self.usage.output_tokens_reported = true;
             self.has_output = true;
+        }
+        if reported.cached_input_tokens.is_some() {
+            self.usage.cached_input_tokens = reported.cached_input_tokens;
+        }
+        if reported.cache_creation_input_tokens.is_some() {
+            self.usage.cache_creation_input_tokens = reported.cache_creation_input_tokens;
+        }
+        if reported.reasoning_output_tokens.is_some() {
+            self.usage.reasoning_output_tokens = reported.reasoning_output_tokens;
         }
     }
 }
@@ -2080,7 +2075,7 @@ mod tests {
 
     #[tokio::test]
     async fn tracks_openai_compatible_usage_from_mock_stream_without_changing_bytes() {
-        let input = b"data: {\"choices\":[{\"delta\":{\"content\":\"message-content-canary\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\ndata: [DONE]\n\n";
+        let input = b"data: {\"choices\":[{\"delta\":{\"content\":\"message-content-canary\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens\":7,\"completion_tokens_details\":{\"reasoning_tokens\":2},\"total_tokens\":18}}\n\ndata: [DONE]\n\n";
         let chunks = input
             .chunks(17)
             .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
@@ -2103,13 +2098,16 @@ mod tests {
                 output_tokens: 7,
                 input_tokens_reported: true,
                 output_tokens_reported: true,
+                cached_input_tokens: Some(4),
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: Some(2),
             }
         );
     }
 
     #[tokio::test]
     async fn tracks_anthropic_message_usage_from_mock_stream() {
-        let input = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":13,\"cache_read_input_tokens\":99}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"message-content-canary\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let input = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":13,\"cache_read_input_tokens\":99,\"cache_creation_input_tokens\":7}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"message-content-canary\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let chunks = input
             .chunks(19)
             .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
@@ -2132,6 +2130,38 @@ mod tests {
                 output_tokens: 9,
                 input_tokens_reported: true,
                 output_tokens_reported: true,
+                cached_input_tokens: Some(99),
+                cache_creation_input_tokens: Some(7),
+                reasoning_output_tokens: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tracks_nested_responses_usage_and_preserves_reported_zero() {
+        let input = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":6,\"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n";
+        let chunks = input
+            .chunks(13)
+            .map(|chunk| Ok::<_, reqwest::Error>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let tracked = track_usage(stream::iter(chunks), move |usage| async move {
+            sender.send(usage).unwrap();
+        });
+        futures_util::pin_mut!(tracked);
+        while let Some(chunk) = tracked.next().await {
+            chunk.unwrap();
+        }
+        assert_eq!(
+            receiver.await.unwrap(),
+            TokenUsage {
+                input_tokens: 10,
+                output_tokens: 6,
+                input_tokens_reported: true,
+                output_tokens_reported: true,
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: Some(3),
             }
         );
     }
@@ -2200,6 +2230,9 @@ mod tests {
                 output_tokens: 0,
                 input_tokens_reported: true,
                 output_tokens_reported: false,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_output_tokens: None,
             }
         );
     }
