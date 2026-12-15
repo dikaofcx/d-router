@@ -1,0 +1,9 @@
+{
+  "name": "d-router",
+  "private": true,
+  "scripts": {
+    "test:web": "node --test web/*.test.cjs",
+    "test:rust": "cargo test",
+    "check": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && npm run test:web"
+  }
+}

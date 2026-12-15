@@ -13,9 +13,13 @@ pub struct ToolCompactionStats {
 #[derive(Clone, Copy)]
 enum CommandAwareFilter {
     CargoTest,
+    CargoBuild,
     GitStatus,
     GitLog,
     GitDiff,
+    Pytest,
+    GoTest,
+    DuplicateLines,
 }
 
 pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompactionStats {
@@ -47,14 +51,23 @@ pub fn compact_tool_results(body: &mut Value, command_aware: bool) -> ToolCompac
         if let Some(filter) = call_id.and_then(|id| command_filters.get(id)).copied() {
             let filtered = match filter {
                 CommandAwareFilter::CargoTest => compact_successful_cargo_test_output(&compacted),
+                CommandAwareFilter::CargoBuild => compact_cargo_build_output(&compacted),
                 CommandAwareFilter::GitStatus => compact_git_status_hints(&compacted),
                 CommandAwareFilter::GitLog => compact_git_log_message_indentation(&compacted),
                 CommandAwareFilter::GitDiff => compact_git_diff_context(&compacted),
+                CommandAwareFilter::Pytest => compact_pytest_output(&compacted),
+                CommandAwareFilter::GoTest => compact_go_test_output(&compacted),
+                CommandAwareFilter::DuplicateLines => compact_repeated_lines(&compacted),
             };
             if let Some(filtered) = filtered {
                 compacted = filtered;
             } else if matches!(filter, CommandAwareFilter::GitDiff) {
                 preserve_raw = true;
+            }
+        } else if command_aware {
+            // No exact command matched, so sniff the payload instead.
+            if let Some(filtered) = auto_compact_tool_output(&compacted) {
+                compacted = filtered;
             }
         }
         if !preserve_raw {
@@ -135,13 +148,28 @@ fn classify_command(command: &str) -> Option<CommandAwareFilter> {
         (Some("cargo"), Some("test")) if is_plain_cargo_test_command(command) => {
             Some(CommandAwareFilter::CargoTest)
         }
+        (Some("cargo"), Some("build" | "check" | "clippy")) => {
+            let remaining = parts.collect::<Vec<_>>();
+            is_plain_cargo_build_command(&remaining).then_some(CommandAwareFilter::CargoBuild)
+        }
+        (Some("pytest"), _) => Some(CommandAwareFilter::Pytest),
+        (Some("go"), Some("test")) => Some(CommandAwareFilter::GoTest),
         (Some("git"), Some("status")) if parts.next().is_none() => {
             Some(CommandAwareFilter::GitStatus)
         }
         (Some("git"), Some("log")) if parts.next().is_none() => Some(CommandAwareFilter::GitLog),
         (Some("git"), Some("diff")) if parts.next().is_none() => Some(CommandAwareFilter::GitDiff),
+        (Some("find"), _) | (Some("ls"), _) => Some(CommandAwareFilter::DuplicateLines),
         _ => None,
     }
+}
+
+fn is_plain_cargo_build_command(arguments: &[&str]) -> bool {
+    // Anything that can emit machine-specific noise (--message-format, @response
+    // files) is left alone so the compactor never rewrites a machine-readable format.
+    arguments
+        .iter()
+        .all(|argument| !argument.starts_with('@') && !argument.starts_with("--message-format"))
 }
 
 fn is_plain_cargo_test_command(command: &str) -> bool {
@@ -177,6 +205,153 @@ fn compact_successful_cargo_test_output(text: &str) -> Option<String> {
         }
     }
     (removed && output.len() < text.len()).then_some(output)
+}
+
+fn compact_cargo_build_output(text: &str) -> Option<String> {
+    const PROGRESS_PREFIXES: [&str; 9] = [
+        "   Compiling ",
+        "    Checking ",
+        "   Downloading ",
+        "    Downloaded ",
+        "    Blocking ",
+        "    Updating ",
+        "       Fresh ",
+        "     Locking ",
+        "    Finished ",
+    ];
+
+    let mut output = String::with_capacity(text.len());
+    let mut removed = 0;
+    let mut finished = false;
+    for line in text.split_inclusive('\n') {
+        let visible = line.trim_end_matches(['\r', '\n']);
+        if visible.starts_with("warning:")
+            || visible.starts_with("error:")
+            || visible.starts_with("error[")
+        {
+            return None;
+        }
+        if !PROGRESS_PREFIXES
+            .iter()
+            .any(|prefix| visible.starts_with(prefix))
+        {
+            output.push_str(line);
+            continue;
+        }
+        if visible.starts_with("    Finished ") {
+            finished = true;
+            output.push_str(line);
+        } else {
+            removed += 1;
+        }
+    }
+    (removed > 0 && finished && output.len() < text.len()).then_some(output)
+}
+
+fn compact_pytest_output(text: &str) -> Option<String> {
+    if text.lines().any(|line| {
+        let visible = line.trim_end();
+        visible.contains("FAILED")
+            || visible.contains("ERROR")
+            || visible.contains(" failed")
+            || visible.starts_with("E   ")
+    }) {
+        return None;
+    }
+    if !text.lines().any(|line| line.contains(" passed")) {
+        return None;
+    }
+
+    let mut output = String::with_capacity(text.len());
+    let mut removed = 0;
+    for line in text.split_inclusive('\n') {
+        let visible = line.trim_end_matches(['\r', '\n']);
+        let passed_report =
+            visible.contains(" PASSED") && (visible.ends_with("PASSED") || visible.ends_with(']'));
+        if passed_report {
+            removed += 1;
+        } else {
+            output.push_str(line);
+        }
+    }
+    (removed > 0 && output.len() < text.len()).then_some(output)
+}
+
+fn compact_go_test_output(text: &str) -> Option<String> {
+    if text.lines().any(|line| {
+        let visible = line.trim_end();
+        visible.starts_with("--- FAIL")
+            || visible.starts_with("FAIL")
+            || visible.starts_with("panic:")
+    }) {
+        return None;
+    }
+    if !text.lines().any(|line| line.starts_with("ok  ")) {
+        return None;
+    }
+
+    let mut output = String::with_capacity(text.len());
+    let mut removed = 0;
+    for line in text.split_inclusive('\n') {
+        let visible = line.trim_end_matches(['\r', '\n']);
+        if visible.starts_with("=== RUN")
+            || visible.starts_with("=== PAUSE")
+            || visible.starts_with("=== CONT")
+            || visible.starts_with("=== NAME")
+            || visible.starts_with("--- PASS")
+        {
+            removed += 1;
+        } else {
+            output.push_str(line);
+        }
+    }
+    (removed > 0 && output.len() < text.len()).then_some(output)
+}
+
+const MIN_COLLAPSED_DUPLICATE_LINES: usize = 4;
+
+/// Collapses runs of identical lines into a single line carrying a repeat count.
+/// Only applied when at least a few lines are dropped, so ordinary output that
+/// happens to repeat a line once or twice is left exactly as it was.
+fn compact_repeated_lines(text: &str) -> Option<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut collapsed = 0;
+    let mut previous: Option<&str> = None;
+    let mut repeats = 0;
+    for line in text.split_inclusive('\n') {
+        let visible = line.trim_end_matches(['\r', '\n']);
+        if Some(visible) == previous {
+            repeats += 1;
+            collapsed += 1;
+            continue;
+        }
+        if repeats > 0 {
+            write_duplicate_marker(&mut output, previous.unwrap_or_default(), repeats);
+        }
+        output.push_str(line);
+        previous = Some(visible);
+        repeats = 0;
+    }
+    if repeats > 0 {
+        write_duplicate_marker(&mut output, previous.unwrap_or_default(), repeats);
+    }
+
+    (collapsed >= MIN_COLLAPSED_DUPLICATE_LINES && output.len() < text.len()).then_some(output)
+}
+
+fn write_duplicate_marker(output: &mut String, line: &str, repeats: usize) {
+    if line.is_empty() {
+        output.push_str(&format!(" ... {repeats} more blank lines omitted ...\n"));
+    } else {
+        output.push_str(&format!(" ... repeated {repeats} more times: {line}\n"));
+    }
+}
+
+fn auto_compact_tool_output(text: &str) -> Option<String> {
+    compact_cargo_build_output(text)
+        .or_else(|| compact_pytest_output(text))
+        .or_else(|| compact_go_test_output(text))
+        .or_else(|| compact_repeated_lines(text))
 }
 
 fn compact_git_status_hints(text: &str) -> Option<String> {
@@ -609,12 +784,18 @@ mod tests {
         assert_eq!(stats.compacted_results, 0);
     }
 
+    fn unique_passing_test_lines() -> String {
+        let mut output = String::new();
+        for index in 0..60 {
+            output.push_str(&format!("test module::case_{index:02} ... ok\n"));
+        }
+        output.push_str("\ntest result: ok. 60 passed; 0 failed\n");
+        output
+    }
+
     #[test]
     fn does_not_filter_unmatched_tool_calls_or_unknown_commands() {
-        let output = format!(
-            "{}\ntest result: ok. 60 passed; 0 failed\n",
-            "test module::case ... ok\n".repeat(60)
-        );
+        let output = unique_passing_test_lines();
         let mut body = cargo_test_request(output.clone());
         body["messages"][0]["tool_calls"][0]["function"]["name"] = json!("read_file");
         let stats = compact_tool_results(&mut body, true);
@@ -633,10 +814,7 @@ mod tests {
     fn rejects_shell_chains_and_falls_back_to_raw_output() {
         assert!(!is_plain_cargo_test_command("cargo test && echo done"));
         assert!(!is_plain_cargo_test_command("cargo test | tee result.txt"));
-        let output = format!(
-            "{}\ntest result: ok. 60 passed; 0 failed\n",
-            "test module::case ... ok\n".repeat(60)
-        );
+        let output = unique_passing_test_lines();
         let mut body = cargo_test_request(output.clone());
         body["messages"][0]["tool_calls"][0]["function"]["arguments"] =
             json!("{\"command\":\"cargo test && echo done\"}");
@@ -889,5 +1067,165 @@ mod tests {
         );
         assert_eq!(stats.compacted_results, 1);
         assert_eq!(stats.input_bytes - stats.output_bytes, 1);
+    }
+
+    #[test]
+    fn cargo_build_keeps_only_the_final_summary() {
+        let mut output = String::new();
+        for index in 0..40 {
+            output.push_str(&format!(
+                "   Compiling crate_{index} v0.1.0 (/repo/crate_{index})\n"
+            ));
+        }
+        output
+            .push_str("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.34s\n");
+        let original_len = output.len();
+        let mut body = git_request("cargo build", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert_eq!(
+            compacted,
+            "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.34s\n"
+        );
+        assert!(compacted.len() < original_len);
+        assert_eq!(stats.compacted_results, 1);
+    }
+
+    #[test]
+    fn cargo_build_with_warnings_or_errors_stays_raw() {
+        let output = format!(
+            "   Compiling d-router v0.1.0 (/repo)\nwarning: unused variable `x`\n  --> src/main.rs:3:9\n    Finished `dev` profile in 1.00s\n{}\n",
+            "noise ".repeat(300)
+        );
+        let mut body = git_request("cargo build", output.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], output);
+        assert_eq!(stats.compacted_results, 0);
+
+        assert!(matches!(
+            classify_command("cargo clippy --all-targets"),
+            Some(CommandAwareFilter::CargoBuild)
+        ));
+        assert!(classify_command("cargo build --message-format=json").is_none());
+    }
+
+    #[test]
+    fn pytest_drops_only_passing_reports() {
+        let mut output = String::from(
+            "============================= test session starts ==============================\nplatform linux -- Python 3.11.0\n",
+        );
+        for index in 0..50 {
+            output.push_str(&format!(
+                "tests/test_suite.py::test_case_{index:02} PASSED                     [ {index:2}%]\n"
+            ));
+        }
+        output.push_str(
+            "=========================== 50 passed in 0.42s ===========================\n",
+        );
+        let original_len = output.len();
+        let mut body = git_request("pytest -v", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(!compacted.contains("test_case_00"));
+        assert!(compacted.contains("50 passed in 0.42s"));
+        assert!(compacted.contains("test session starts"));
+        assert!(compacted.len() < original_len);
+        assert_eq!(stats.compacted_results, 1);
+
+        let failing = format!(
+            "tests/test_suite.py::test_case_00 PASSED [  1%]\ntests/test_suite.py::test_broken FAILED [  2%]\n1 failed, 1 passed\n{}",
+            "trace ".repeat(300)
+        );
+        let mut body = git_request("pytest -v", failing.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], failing);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn go_test_drops_run_and_pass_noise_but_keeps_package_results() {
+        let mut output = String::new();
+        for index in 0..40 {
+            output.push_str(&format!(
+                "=== RUN   TestCase{index:02}\n--- PASS: TestCase{index:02} (0.00s)\n"
+            ));
+        }
+        output.push_str("PASS\nok  \texample.com/d-router/pkg\t0.031s\n");
+        let original_len = output.len();
+        let mut body = git_request("go test ./...", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(!compacted.contains("=== RUN"));
+        assert!(!compacted.contains("--- PASS"));
+        assert!(compacted.contains("ok  \texample.com/d-router/pkg"));
+        assert!(compacted.len() < original_len);
+        assert_eq!(stats.compacted_results, 1);
+
+        let failing = format!(
+            "=== RUN   TestBroken\n--- FAIL: TestBroken (0.00s)\nFAIL\nexit status 1\n{}",
+            "trace ".repeat(300)
+        );
+        let mut body = git_request("go test ./...", failing.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], failing);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn repeated_lines_collapse_only_after_a_meaningful_saving() {
+        let mut output = String::new();
+        for _ in 0..12 {
+            output.push_str("./src/target/generated/duplicate_module.rs\n");
+        }
+        for index in 0..30 {
+            output.push_str(&format!("./src/unique/module_{index:02}.rs\n"));
+        }
+        let original_len = output.len();
+        let mut body = git_request("find . -name '*.rs'", output);
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(compacted.contains("repeated 11 more times"));
+        assert!(compacted.contains("./src/unique/module_29.rs"));
+        assert!(compacted.len() < original_len);
+        assert_eq!(stats.compacted_results, 1);
+
+        let short = format!("src/a.rs\nsrc/a.rs\nsrc/b.rs\n{}", "x".repeat(1024));
+        let mut body = git_request("ls -R", short.clone());
+        let stats = compact_tool_results(&mut body, true);
+        assert_eq!(body["messages"][1]["content"], short);
+        assert_eq!(stats.compacted_results, 0);
+    }
+
+    #[test]
+    fn unmatched_tool_output_is_sniffed_when_command_awareness_is_on() {
+        let mut output = String::new();
+        for index in 0..40 {
+            output.push_str(&format!("    Checking crate_{index} v0.1.0\n"));
+        }
+        output.push_str("    Finished `dev` profile in 3.00s\n");
+        let mut body = json!({"messages":[{"role":"tool","content":output}]});
+
+        let stats = compact_tool_results(&mut body, true);
+        let compacted = body["messages"][0]["content"].as_str().unwrap();
+
+        assert_eq!(compacted, "    Finished `dev` profile in 3.00s\n");
+        assert_eq!(stats.compacted_results, 1);
+
+        let mut raw = String::new();
+        for index in 0..40 {
+            raw.push_str(&format!("    Checking crate_{index} v0.1.0\n"));
+        }
+        raw.push_str("    Finished `dev` profile in 3.00s\n");
+        let mut body = json!({"messages":[{"role":"tool","content":raw}]});
+        let stats = compact_tool_results(&mut body, false);
+        assert_eq!(stats.compacted_results, 0);
     }
 }

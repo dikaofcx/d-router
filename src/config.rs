@@ -36,6 +36,16 @@ pub enum ComboStrategy {
     RoundRobin,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PonytailMode {
+    #[default]
+    Off,
+    Lite,
+    Full,
+    Ultra,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelMapping {
     pub alias: String,
@@ -270,8 +280,14 @@ pub struct AppConfig {
     #[serde(default)]
     pub require_api_key: bool,
     pub compact_tool_output: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub command_aware_tool_output: bool,
+    #[serde(default)]
+    pub caveman_enabled: bool,
+    #[serde(default)]
+    pub ponytail_mode: PonytailMode,
+    #[serde(default)]
+    pub headroom_url: Option<String>,
     pub max_attempts: usize,
 }
 
@@ -284,8 +300,12 @@ impl Default for AppConfig {
             monthly_budget_usd: None,
             client_api_keys: Vec::new(),
             require_api_key: false,
-            compact_tool_output: false,
-            command_aware_tool_output: false,
+            // 9Router keeps RTK on by default; the dashboard can turn it off.
+            compact_tool_output: true,
+            command_aware_tool_output: true,
+            caveman_enabled: false,
+            ponytail_mode: PonytailMode::Off,
+            headroom_url: None,
             max_attempts: 4,
         }
     }
@@ -431,7 +451,44 @@ pub struct SettingsInput {
     pub compact_tool_output: bool,
     #[serde(default)]
     pub command_aware_tool_output: Option<bool>,
+    #[serde(default)]
+    pub caveman_enabled: bool,
+    #[serde(default)]
+    pub ponytail_mode: PonytailMode,
+    #[serde(default)]
+    pub headroom_url: Option<String>,
     pub max_attempts: usize,
+}
+
+/// Headroom is a local/external compression proxy. Remote targets must use HTTPS;
+/// plain HTTP is accepted only for loopback hosts so a typo cannot leak prompts.
+pub fn validate_headroom_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Headroom URL cannot be empty".to_owned());
+    }
+    let url = url::Url::parse(trimmed).map_err(|_| "Headroom URL is not a valid URL".to_owned())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Headroom URL must not contain credentials".to_owned());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Headroom URL must not contain a query or fragment".to_owned());
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err("Headroom URL must use HTTPS unless it points at loopback".to_owned());
+        }
+        _ => return Err("Headroom URL must use http or https".to_owned()),
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -467,7 +524,10 @@ mod tests {
         )
         .unwrap();
         assert!(config.compact_tool_output);
-        assert!(!config.command_aware_tool_output);
+        assert!(config.command_aware_tool_output);
+        assert!(!config.caveman_enabled);
+        assert_eq!(config.ponytail_mode, PonytailMode::Off);
+        assert_eq!(config.headroom_url, None);
         assert!(config.combos.is_empty());
         assert!(config.client_api_keys.is_empty());
         assert!(!config.require_api_key);
@@ -499,10 +559,39 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_request_leaves_new_option_unspecified() {
+    fn legacy_settings_request_leaves_new_options_unspecified() {
         let input: SettingsInput =
             serde_json::from_str(r#"{"compact_tool_output":true,"max_attempts":4}"#).unwrap();
         assert_eq!(input.command_aware_tool_output, None);
+        assert!(!input.caveman_enabled);
+        assert_eq!(input.ponytail_mode, PonytailMode::Off);
+        assert_eq!(input.headroom_url, None);
+    }
+
+    #[test]
+    fn settings_accept_named_ponytail_modes_and_headroom_urls() {
+        let input: SettingsInput = serde_json::from_str(
+            r#"{"compact_tool_output":true,"max_attempts":4,"caveman_enabled":true,"ponytail_mode":"ultra","headroom_url":"http://127.0.0.1:8787"}"#,
+        )
+        .unwrap();
+        assert!(input.caveman_enabled);
+        assert_eq!(input.ponytail_mode, PonytailMode::Ultra);
+        assert_eq!(
+            validate_headroom_url(input.headroom_url.as_deref().unwrap()).unwrap(),
+            "http://127.0.0.1:8787"
+        );
+    }
+
+    #[test]
+    fn headroom_url_rejects_remote_http_credentials_and_query() {
+        assert!(validate_headroom_url("http://headroom:8787").is_err());
+        assert!(validate_headroom_url("https://user:pass@headroom.example").is_err());
+        assert!(validate_headroom_url("https://headroom.example?token=1").is_err());
+        assert!(validate_headroom_url("ftp://headroom.example").is_err());
+        assert_eq!(
+            validate_headroom_url("https://headroom.example/proxy/").unwrap(),
+            "https://headroom.example/proxy"
+        );
     }
 
     #[test]

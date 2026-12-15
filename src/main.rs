@@ -1,9 +1,12 @@
 mod config;
+mod headroom;
 mod oauth;
+mod prompt_savers;
 mod quota;
 mod server;
 mod store;
 mod streaming;
+mod token_count;
 mod tool_compaction;
 mod translate;
 mod webhook;

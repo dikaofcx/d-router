@@ -10,8 +10,9 @@ use crate::{
         pkce_challenge, validate_callback_host, validate_endpoint, validate_redirect_uri,
     },
     quota::retry_after_delay,
-    store::{AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso},
-    streaming::{StreamMode, relay, track_usage},
+    store::{AppState, ModelPrice, UsageEvent, hash_client_api_key, now_iso, provider_slug},
+    streaming::{StreamMode, keepalive, relay, track_usage},
+    token_count::estimate_anthropic_input_tokens,
     tool_compaction::compact_tool_results,
     translate::{
         anthropic_to_openai, anthropic_to_openai_response, openai_to_anthropic_request,
@@ -49,6 +50,8 @@ pub fn app(state: AppState) -> Router {
             get(latency_dashboard_script),
         )
         .route("/assets/client-setup.js", get(client_setup_script))
+        .route("/assets/provider-presets.js", get(provider_presets_script))
+        .route("/assets/icons/{name}", get(provider_icon))
         .route(
             "/assets/request-playground.js",
             get(request_playground_script),
@@ -125,6 +128,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(state)
 }
 
@@ -181,6 +185,36 @@ async fn latency_dashboard_script() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../web/latency-dashboard.js"),
     )
+}
+async fn provider_presets_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/provider-presets.js"),
+    )
+}
+async fn provider_icon(Path(name): Path<String>) -> impl IntoResponse {
+    let body = match name.as_str() {
+        "openai.svg" => Some(include_str!("../web/icons/openai.svg")),
+        "anthropic.svg" => Some(include_str!("../web/icons/anthropic.svg")),
+        "gemini.svg" => Some(include_str!("../web/icons/gemini.svg")),
+        "groq.svg" => Some(include_str!("../web/icons/groq.svg")),
+        "mistral.svg" => Some(include_str!("../web/icons/mistral.svg")),
+        "deepseek.svg" => Some(include_str!("../web/icons/deepseek.svg")),
+        "xai.svg" => Some(include_str!("../web/icons/xai.svg")),
+        "openrouter.svg" => Some(include_str!("../web/icons/openrouter.svg")),
+        "together.svg" => Some(include_str!("../web/icons/together.svg")),
+        "fireworks.svg" => Some(include_str!("../web/icons/fireworks.svg")),
+        "perplexity.svg" => Some(include_str!("../web/icons/perplexity.svg")),
+        "cerebras.svg" => Some(include_str!("../web/icons/cerebras.svg")),
+        "cohere.svg" => Some(include_str!("../web/icons/cohere.svg")),
+        "vercel.svg" => Some(include_str!("../web/icons/vercel.svg")),
+        "ollama.svg" => Some(include_str!("../web/icons/ollama.svg")),
+        _ => None,
+    };
+    match body {
+        Some(svg) => ([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 async fn client_setup_script() -> impl IntoResponse {
     (
@@ -1314,8 +1348,15 @@ async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return unauthorized("Admin token required");
     }
     let cfg = state.config_snapshot().await;
-    Json(json!({"compact_tool_output":cfg.compact_tool_output,"command_aware_tool_output":cfg.command_aware_tool_output,"max_attempts":cfg.max_attempts}))
-        .into_response()
+    Json(json!({
+        "compact_tool_output": cfg.compact_tool_output,
+        "command_aware_tool_output": cfg.command_aware_tool_output,
+        "caveman_enabled": cfg.caveman_enabled,
+        "ponytail_mode": cfg.ponytail_mode,
+        "headroom_url": cfg.headroom_url,
+        "max_attempts": cfg.max_attempts
+    }))
+    .into_response()
 }
 
 async fn put_settings(
@@ -1325,6 +1366,15 @@ async fn put_settings(
 ) -> Response {
     if !admin_allowed(&state, &headers) {
         return unauthorized("Admin token required");
+    }
+    if let Some(raw) = input
+        .headroom_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && let Err(message) = crate::config::validate_headroom_url(raw)
+    {
+        return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     match state.update_settings(input).await {
         Ok(()) => Json(json!({"ok":true})).into_response(),
@@ -1563,6 +1613,8 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     for provider in cfg.providers.iter().filter(|p| p.enabled) {
         for model in &provider.models {
             found.insert(model.alias.clone());
+            // 9Router-style direct target: `provider-slug/model` picks this lane first.
+            found.insert(format!("{}/{}", provider_slug(provider), model.alias));
         }
     }
     for combo in &cfg.combos {
@@ -1594,7 +1646,8 @@ async fn chat_completions(
     if !api_allowed(&state, &headers).await {
         return unauthorized("Provide a valid D-router API key");
     }
-    if let Err(message) = normalize_request(&mut body, &state).await {
+    let token_saver_off = token_saver_disabled(&headers);
+    if let Err(message) = normalize_request(&mut body, &state, token_saver_off).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     execute_chat(state, body, false).await
@@ -1609,13 +1662,53 @@ async fn anthropic_messages(
         return unauthorized("Provide a valid D-router API key");
     }
     let mut body = anthropic_to_openai(&input);
-    if let Err(message) = normalize_request(&mut body, &state).await {
+    let token_saver_off = token_saver_disabled(&headers);
+    if let Err(message) = normalize_request(&mut body, &state, token_saver_off).await {
         return error(StatusCode::BAD_REQUEST, message, "invalid_request_error");
     }
     execute_chat(state, body, true).await
 }
 
-async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), String> {
+/// Callers can opt out of every token saver for a single request with the
+/// `X-9Router-Token-Saver: off` header, matching 9Router's per-request switch.
+fn token_saver_disabled(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-9router-token-saver")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "off" | "false" | "0" | "disabled"
+            )
+        })
+}
+
+/// Anthropic-compatible token counting. Clients such as Claude Code probe this
+/// before sending a request; the estimate is local, needs no configured
+/// provider, and never spends upstream quota.
+async fn count_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !api_allowed(&state, &headers).await {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    if !body.get("messages").is_some_and(Value::is_array) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "messages: Field required",
+            "invalid_request_error",
+        );
+    }
+    Json(json!({ "input_tokens": estimate_anthropic_input_tokens(&body) })).into_response()
+}
+
+async fn normalize_request(
+    body: &mut Value,
+    state: &AppState,
+    token_saver_off: bool,
+) -> Result<(), String> {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -1624,6 +1717,9 @@ async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), Str
         return Err("A model name is required".to_owned());
     }
     let cfg = state.config_snapshot().await;
+    if token_saver_off {
+        return Ok(());
+    }
     if cfg.compact_tool_output {
         let stats = compact_tool_results(body, cfg.command_aware_tool_output);
         if stats.compacted_results > 0 {
@@ -1636,8 +1732,33 @@ async fn normalize_request(body: &mut Value, state: &AppState) -> Result<(), Str
             );
         }
     }
+    if crate::prompt_savers::inject(body, cfg.caveman_enabled, cfg.ponytail_mode) {
+        tracing::info!(
+            caveman = cfg.caveman_enabled,
+            ponytail = ?cfg.ponytail_mode,
+            "injected prompt savers"
+        );
+    }
+    if let Some(url) = cfg.headroom_url.as_deref()
+        && crate::headroom::compress_request(body, url).await
+    {
+        tracing::info!(headroom = %url, "request compressed by Headroom");
+    }
     Ok(())
 }
+
+/// How long a streaming attempt may stay silent before it is abandoned and the
+/// next lane is tried. Production waits 30s; tests use a short window.
+#[cfg(not(test))]
+const STREAM_FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const STREAM_FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// SSE comment cadence for streams that stop producing data mid-response.
+#[cfg(not(test))]
+const STREAM_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(test)]
+const STREAM_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> Response {
     let requested_model = body
@@ -1648,6 +1769,9 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
     let request_id = Uuid::new_v4().to_string();
     let cfg = state.config_snapshot().await;
     let route = state.candidates_for_model(&requested_model).await;
+    // Pricing and analytics are keyed by stored aliases, so a direct target
+    // (`backup-lane/shared`) is recorded under `shared` like any exact alias.
+    let billed_model = route.resolved_model.clone();
     let is_combo = route.is_combo;
     let route_configured = route.configured;
     let route_had_candidates = !route.candidates.is_empty();
@@ -1722,7 +1846,7 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
         let original_provider_name = provider.name.clone();
         let trace = AttemptTrace {
             request_id: request_id.clone(),
-            model: requested_model.clone(),
+            model: billed_model.clone(),
             attempt_index: tried as u32,
             provider_id: provider.id.clone(),
             account_name: account.name.clone(),
@@ -1844,19 +1968,6 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
 
         if stream {
             let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
-            state.mark_account_success(&provider.id, &account.id).await;
-            state.mark_provider_success(&provider.id).await;
-            state
-                .record(event(
-                    &provider.name,
-                    "success",
-                    Some(status.as_u16()),
-                    (None, None),
-                    attempt_started.elapsed().as_millis() as u64,
-                    &trace,
-                    None,
-                ))
-                .await;
             let content_type = upstream
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -1872,8 +1983,91 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
                         .await;
                 }
             });
+            let mut tracked = Box::pin(tracked);
+
+            // Wait for the first real byte before committing this lane. A provider
+            // that accepts the request but stays silent can still be failed over.
+            let first = tokio::time::timeout(STREAM_FIRST_BYTE_TIMEOUT, async {
+                loop {
+                    match tracked.next().await {
+                        Some(Ok(chunk)) if chunk.is_empty() => continue,
+                        other => return other,
+                    }
+                }
+            })
+            .await;
+            let first_chunk = match first {
+                Ok(Some(Ok(chunk))) => chunk,
+                outcome => {
+                    let (failure_kind, detail) = match outcome {
+                        Ok(Some(Err(stream_error))) => {
+                            ("stream_error", safe_text(&stream_error.to_string(), 200))
+                        }
+                        Ok(None) => (
+                            "stream_closed",
+                            "the stream ended before sending any data".to_owned(),
+                        ),
+                        _ => (
+                            "stream_idle_timeout",
+                            format!(
+                                "no stream data arrived within {}s",
+                                STREAM_FIRST_BYTE_TIMEOUT.as_secs()
+                            ),
+                        ),
+                    };
+                    state.mark_provider_failure(&provider.id, None).await;
+                    blocked_providers.insert(provider.id.clone());
+                    last_retry_after_seconds = state
+                        .provider_runtime_status(&provider.id)
+                        .await
+                        .cooldown_remaining_seconds;
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_error = format!(
+                        "Provider '{}' failed before streaming: {detail}",
+                        provider.name
+                    );
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some(failure_kind),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+
+            state.mark_account_success(&provider.id, &account.id).await;
+            state.mark_provider_success(&provider.id).await;
+            state
+                .record(event(
+                    &provider.name,
+                    "success",
+                    Some(status.as_u16()),
+                    (None, None),
+                    attempt_started.elapsed().as_millis() as u64,
+                    &trace,
+                    None,
+                ))
+                .await;
+
+            // The first chunk was already read, so put it back in front.
+            let restored = futures_util::stream::once(futures_util::future::ready(Ok::<
+                bytes::Bytes,
+                reqwest::Error,
+            >(
+                first_chunk
+            )))
+            .chain(tracked);
             if provider.format == ApiFormat::OpenAi && !caller_anthropic {
-                let stream = tracked.map(|chunk| chunk.map_err(std::io::Error::other));
+                let stream = keepalive(
+                    restored.map(|chunk| chunk.map_err(std::io::Error::other)),
+                    STREAM_KEEPALIVE_INTERVAL,
+                );
                 return Response::builder()
                     .status(status)
                     .header(header::CONTENT_TYPE, content_type)
@@ -1903,7 +2097,7 @@ async fn execute_chat(state: AppState, body: Value, caller_anthropic: bool) -> R
                 },
                 (false, ApiFormat::OpenAi) => unreachable!("OpenAI passthrough returned above"),
             };
-            let stream = relay(tracked, mode);
+            let stream = keepalive(relay(restored, mode), STREAM_KEEPALIVE_INTERVAL);
             return Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -2941,9 +3135,10 @@ mod tests {
     use super::*;
     use crate::config::{
         ApiFormat, AppConfig, ComboStrategy, ComboTarget, ModelCombo, ModelMapping, OAuthConfig,
-        Provider, Tier,
+        PonytailMode, Provider, Tier,
     };
     use axum::extract::Form;
+    use futures_util::StreamExt;
     use std::time::Duration;
     use std::{
         collections::HashMap,
@@ -5418,5 +5613,637 @@ mod tests {
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
         mock_server.abort();
         let _ = std::fs::remove_file(config_path);
+    }
+
+    #[derive(Clone, Default)]
+    struct TokenSaverMock {
+        chat: Arc<Mutex<Vec<Value>>>,
+        compress: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_token_saver_chat(
+        State(mock): State<TokenSaverMock>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        mock.chat.lock().unwrap().push(body);
+        Json(json!({
+            "id":"chat-mock",
+            "object":"chat.completion",
+            "created":0,
+            "model":"upstream-model",
+            "choices":[{
+                "index":0,
+                "message":{"role":"assistant","content":"ok"},
+                "finish_reason":"stop"
+            }],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        }))
+        .into_response()
+    }
+
+    async fn mock_token_saver_compress(
+        State(mock): State<TokenSaverMock>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        mock.compress.lock().unwrap().push(body);
+        Json(json!({"messages":[{"role":"user","content":"headroom-compressed"}]})).into_response()
+    }
+
+    fn token_saver_request_body() -> Value {
+        let mut tool_output = String::new();
+        for index in 0..40 {
+            tool_output.push_str(&format!("test module::case_{index:02} ... ok\n"));
+        }
+        tool_output.push_str("\ntest result: ok. 40 passed; 0 failed\n");
+        json!({
+            "model":"alias",
+            "messages":[
+                {"role":"user","content":"run the tests"},
+                {
+                    "role":"assistant",
+                    "content":null,
+                    "tool_calls":[{
+                        "id":"call-1",
+                        "type":"function",
+                        "function":{"name":"run_command","arguments":"{\"command\":\"cargo test\"}"}
+                    }]
+                },
+                {"role":"tool","tool_call_id":"call-1","content":tool_output}
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn count_tokens_estimates_locally_without_a_provider_and_validates_messages() {
+        let state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        let body = json!({
+            "model":"claude-sonnet-4.5",
+            "system":"You are a coding assistant.",
+            "tools":[{"name":"read_file","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"Explain this repository."}]
+        });
+
+        let counted = app(state.clone())
+            .oneshot(json_request("POST", "/v1/messages/count_tokens", &body))
+            .await
+            .unwrap();
+        assert_eq!(counted.status(), StatusCode::OK);
+        let counted = response_json(counted).await;
+        let tokens = counted["input_tokens"].as_u64().unwrap();
+        assert!(tokens > 0);
+        assert_eq!(counted.as_object().unwrap().len(), 1);
+
+        // Counting is local: it records no attempt, even though no provider exists.
+        let logs = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/logs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response_json(logs).await, json!([]));
+
+        // Longer content must never shrink the estimate.
+        let mut longer = body.clone();
+        longer["messages"][0]["content"] = json!("Explain this repository.".repeat(50));
+        let counted_longer = response_json(
+            app(state.clone())
+                .oneshot(json_request("POST", "/v1/messages/count_tokens", &longer))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(counted_longer["input_tokens"].as_u64().unwrap() > tokens);
+
+        let missing_messages = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                &json!({"model":"claude-sonnet-4.5"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing_messages.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            response_json(missing_messages).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("messages")
+        );
+    }
+
+    #[tokio::test]
+    async fn count_tokens_requires_a_client_key_when_one_is_configured() {
+        let mut state = AppState::test_with_config(AppConfig::default(), std::path::PathBuf::new());
+        Arc::get_mut(&mut state.0).unwrap().api_key = Some("client-test-key".to_owned());
+        let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+
+        let denied = app(state.clone())
+            .oneshot(json_request("POST", "/v1/messages/count_tokens", &body))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let allowed = app(state)
+            .oneshot(bearer_json_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                &body,
+                "client-test-key",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert!(
+            response_json(allowed).await["input_tokens"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[tokio::test]
+    async fn prefixed_model_usage_is_recorded_under_the_stored_alias_for_cost() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = ComboMockState {
+            calls: calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::OK)),
+        };
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut provider = combo_provider(
+            "p-backup",
+            "Backup Lane",
+            &format!("http://{address}/v1"),
+            ApiFormat::OpenAi,
+            "shared",
+            "backup-upstream",
+        );
+        provider.api_key = Some("backup-secret".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                max_attempts: 1,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        state
+            .save_model_price(ModelPrice {
+                model: "shared".to_owned(),
+                input_usd_per_million: 1.0,
+                output_usd_per_million: 2.0,
+            })
+            .await
+            .unwrap();
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"backup-lane/shared","messages":[{"role":"user","content":"hi"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let analytics = app(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/analytics?period=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(analytics.status(), StatusCode::OK);
+        let analytics = response_json(analytics).await;
+        assert!(
+            analytics["summary"]["estimated_cost_usd"]
+                .as_f64()
+                .is_some_and(|cost| cost > 0.0),
+            "a prefixed request must still be priced: {analytics}"
+        );
+        let by_model = analytics["by_model"].as_array().unwrap();
+        assert_eq!(by_model.len(), 1);
+        assert_eq!(by_model[0]["model"], "shared");
+        assert!(!analytics.to_string().contains("backup-lane/shared"));
+
+        let logs = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/logs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response_json(logs).await[0]["model"], "shared");
+
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn prefixed_model_ids_are_listed_and_route_only_to_the_named_provider() {
+        let primary_calls = Arc::new(Mutex::new(Vec::new()));
+        let backup_calls = Arc::new(Mutex::new(Vec::new()));
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_address = primary_listener.local_addr().unwrap();
+        let primary_mock = ComboMockState {
+            calls: primary_calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::OK)),
+        };
+        let primary = tokio::spawn(async move {
+            axum::serve(
+                primary_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .with_state(primary_mock),
+            )
+            .await
+            .unwrap();
+        });
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_address = backup_listener.local_addr().unwrap();
+        let backup_mock = ComboMockState {
+            calls: backup_calls.clone(),
+            first_status: Arc::new(Mutex::new(StatusCode::OK)),
+        };
+        let backup = tokio::spawn(async move {
+            axum::serve(
+                backup_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_combo_openai))
+                    .with_state(backup_mock),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut primary_provider = combo_provider(
+            "p-primary",
+            "Primary Lane",
+            &format!("http://{primary_address}/v1"),
+            ApiFormat::OpenAi,
+            "shared",
+            "primary-upstream",
+        );
+        primary_provider.api_key = Some("primary-secret".to_owned());
+        let mut backup_provider = combo_provider(
+            "p-backup",
+            "Backup Lane",
+            &format!("http://{backup_address}/v1"),
+            ApiFormat::OpenAi,
+            "shared",
+            "backup-upstream",
+        );
+        backup_provider.api_key = Some("backup-secret".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![primary_provider, backup_provider],
+                max_attempts: 1,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let listed = app(state.clone())
+            .oneshot(json_request("GET", "/v1/models", &json!({})))
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = response_json(listed).await;
+        let ids = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|model| model["id"].as_str())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(&"shared"));
+        assert!(ids.contains(&"primary-lane/shared"));
+        assert!(ids.contains(&"backup-lane/shared"));
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({"model":"backup-lane/shared","messages":[{"role":"user","content":"hi"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            primary_calls.lock().unwrap().is_empty(),
+            "a prefixed model must not fall back to another lane first"
+        );
+        assert_eq!(*backup_calls.lock().unwrap(), ["openai:backup-upstream"]);
+
+        primary.abort();
+        backup.abort();
+    }
+
+    async fn mock_silent_stream(State(calls): State<Arc<Mutex<Vec<String>>>>) -> Response {
+        calls.lock().unwrap().push("silent".to_owned());
+        let stream =
+            futures_util::stream::pending::<Result<bytes::Bytes, std::convert::Infallible>>();
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap()
+    }
+
+    async fn mock_slow_stream() -> Response {
+        let first = futures_util::stream::once(futures_util::future::ready(Ok::<
+            _,
+            std::convert::Infallible,
+        >(bytes::Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"first-chunk-canary\"},\"finish_reason\":null}]}\n\n",
+        ))));
+        let second = futures_util::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"data: [DONE]\n\n"))
+        });
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(first.chain(second)))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn silent_stream_before_first_byte_falls_back_to_the_next_lane() {
+        let silent_calls = Arc::new(Mutex::new(Vec::new()));
+        let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_address = silent_listener.local_addr().unwrap();
+        let silent_state = silent_calls.clone();
+        let silent_server = tokio::spawn(async move {
+            axum::serve(
+                silent_listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_silent_stream))
+                    .with_state(silent_state),
+            )
+            .await
+            .unwrap();
+        });
+        let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_address = good_listener.local_addr().unwrap();
+        let good_server = tokio::spawn(async move {
+            axum::serve(
+                good_listener,
+                Router::new().route("/v1/chat/completions", post(mock_openai_stream)),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut silent_provider = combo_provider(
+            "p-silent",
+            "Silent lane",
+            &format!("http://{silent_address}/v1"),
+            ApiFormat::OpenAi,
+            "shared",
+            "silent-upstream",
+        );
+        silent_provider.priority = -1;
+        silent_provider.api_key = Some("silent-secret".to_owned());
+        let mut good_provider = combo_provider(
+            "p-good",
+            "Good lane",
+            &format!("http://{good_address}/v1"),
+            ApiFormat::OpenAi,
+            "shared",
+            "good-upstream",
+        );
+        good_provider.api_key = Some("good-secret".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![silent_provider, good_provider],
+                max_attempts: 2,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"shared",
+                    "stream":true,
+                    "messages":[{"role":"user","content":"hi"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("openai-message-canary"),
+            "the second lane should have served the stream"
+        );
+        assert_eq!(silent_calls.lock().unwrap().len(), 1);
+
+        let logs = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/logs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            response_json(logs)
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["failure_kind"] == "stream_idle_timeout"
+                    && event["provider_id"] == "p-silent")
+        );
+
+        silent_server.abort();
+        good_server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_keepalive_pings_reach_the_client_between_chunks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/v1/chat/completions", post(mock_slow_stream)),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut provider = combo_provider(
+            "p-slow",
+            "Slow lane",
+            &format!("http://{address}/v1"),
+            ApiFormat::OpenAi,
+            "shared",
+            "slow-upstream",
+        );
+        provider.api_key = Some("slow-secret".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/v1/chat/completions",
+                &json!({
+                    "model":"shared",
+                    "stream":true,
+                    "messages":[{"role":"user","content":"hi"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("first-chunk-canary"));
+        assert!(body.contains(": ping"), "expected keepalive pings: {body}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn token_saver_bypass_header_skips_rtk_prompt_savers_and_headroom() {
+        let mock = TokenSaverMock::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_state = mock.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_token_saver_chat))
+                    .route("/v1/compress", post(mock_token_saver_compress))
+                    .with_state(server_state),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut provider = combo_provider(
+            "p-token-saver",
+            "Token saver mock",
+            &format!("http://{address}/v1"),
+            ApiFormat::OpenAi,
+            "alias",
+            "upstream-model",
+        );
+        provider.api_key = Some("provider-secret".to_owned());
+        let config = AppConfig {
+            providers: vec![provider],
+            compact_tool_output: true,
+            command_aware_tool_output: true,
+            caveman_enabled: true,
+            ponytail_mode: PonytailMode::Full,
+            headroom_url: Some(format!("http://{address}")),
+            max_attempts: 1,
+            ..AppConfig::default()
+        };
+        let state = AppState::test_with_config(config, std::path::PathBuf::new());
+        let body = token_saver_request_body();
+        let original_tool_output = body["messages"][2]["content"].as_str().unwrap().to_owned();
+
+        let normal = app(state.clone())
+            .oneshot(json_request("POST", "/v1/chat/completions", &body))
+            .await
+            .unwrap();
+        assert_eq!(normal.status(), StatusCode::OK);
+
+        let compressed_requests = mock.compress.lock().unwrap().clone();
+        assert_eq!(
+            compressed_requests.len(),
+            1,
+            "a normal request must reach Headroom"
+        );
+        let forwarded = &compressed_requests[0];
+        let forwarded_messages = forwarded["messages"].as_array().unwrap();
+        let system = forwarded_messages
+            .iter()
+            .find(|message| message["role"] == "system")
+            .expect("a normal request must carry the injected system prompt");
+        let system_text = system["content"].as_str().unwrap();
+        assert!(system_text.contains("caveman engineer"));
+        assert!(system_text.contains("YAGNI ladder"));
+        let forwarded_tool = forwarded_messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        let forwarded_tool_text = forwarded_tool["content"].as_str().unwrap();
+        assert!(!forwarded_tool_text.contains("... ok"));
+        assert!(forwarded_tool_text.contains("test result: ok. 40 passed"));
+        assert!(forwarded_tool_text.len() < original_tool_output.len());
+
+        let chat_requests = mock.chat.lock().unwrap().clone();
+        assert_eq!(chat_requests.len(), 1);
+        assert_eq!(
+            chat_requests[0]["messages"][0]["content"],
+            "headroom-compressed"
+        );
+
+        let mut bypass_request = json_request("POST", "/v1/chat/completions", &body);
+        bypass_request
+            .headers_mut()
+            .insert("x-9router-token-saver", HeaderValue::from_static("off"));
+        let bypassed = app(state).oneshot(bypass_request).await.unwrap();
+        assert_eq!(bypassed.status(), StatusCode::OK);
+
+        assert_eq!(
+            mock.compress.lock().unwrap().len(),
+            1,
+            "the bypass header must skip Headroom"
+        );
+        let chat_requests = mock.chat.lock().unwrap().clone();
+        assert_eq!(chat_requests.len(), 2);
+        let bypass_messages = chat_requests[1]["messages"].as_array().unwrap();
+        assert!(
+            bypass_messages
+                .iter()
+                .all(|message| message["role"] != "system"),
+            "the bypass header must skip prompt saver injection"
+        );
+        let bypass_tool = bypass_messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert_eq!(
+            bypass_tool["content"].as_str().unwrap(),
+            original_tool_output,
+            "the bypass header must skip RTK compaction"
+        );
+
+        server.abort();
     }
 }

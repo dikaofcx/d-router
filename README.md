@@ -2,7 +2,7 @@
 
 **D-router** adalah gateway API AI lokal berbasis Rust. Satu endpoint menerima request OpenAI-compatible, lalu memilih provider sesuai alias model, tier fallback, dan prioritas. Dashboard lokal mengelola koneksi serta menampilkan ringkasan pemakaian.
 
-> Status: fondasi v0.1. Ini belum menyamai seluruh cakupan 9Router. Analytics penggunaan kini tersimpan di SQLite lokal dengan breakdown per model/provider/hari dan estimasi biaya memakai tarif USD yang kamu masukkan sendiri. Translasi streaming dasar OpenAI ↔ Anthropic, pelacakan header kuota generik, OAuth Authorization Code + PKCE generik, combo sequential dan round-robin, serta pengelolaan API key per-client di dashboard tersedia; key baru hanya ditampilkan sekali dan config menyimpan hash-nya. Integrasi login vendor, semantik kuota spesifik layanan, smart routing, dukungan RTK luas, dan fitur cloud belum diimplementasikan.
+> Status: fondasi v0.1. Ini belum menyamai seluruh cakupan 9Router. Analytics penggunaan kini tersimpan di SQLite lokal dengan breakdown per model/provider/hari dan estimasi biaya memakai tarif USD yang kamu masukkan sendiri. Translasi streaming dasar OpenAI ↔ Anthropic, pelacakan header kuota generik, OAuth Authorization Code + PKCE generik, combo sequential dan round-robin, serta pengelolaan API key per-client di dashboard tersedia; key baru hanya ditampilkan sekali dan config menyimpan hash-nya. Rangkaian token saver juga tersedia: RTK aktif secara default, ditambah Caveman, Ponytail, dan proxy Headroom opsional. Integrasi login vendor, semantik kuota spesifik layanan, smart routing, cakupan RTK penuh di luar filter yang ada, dan fitur cloud belum diimplementasikan.
 
 ## Mulai
 
@@ -23,28 +23,52 @@ D_ROUTER_PORT=20128 D_ROUTER_CONFIG=/path/aman/d-router.json D_ROUTER_USAGE_DB=/
 
 ## Tambahkan provider
 
-Dari dashboard pilih **Add provider**, lalu isi nama, base URL, format wire, tier, dan mapping model. Contoh mapping:
+Dari dashboard pilih **Add provider**, lalu isi nama, base URL, format wire, tier, dan mapping model. Pilih **Quick setup** untuk mengisi endpoint umum (OpenAI, Anthropic, Google Gemini, Groq, Mistral, DeepSeek, xAI, OpenRouter, Together AI, Fireworks AI, Perplexity, Cerebras, Cohere, Vercel AI Gateway, Ollama) beserta ikonnya. Contoh mapping:
 
 ```text
 workhorse=gpt-4.1
 fast=gpt-4.1-mini
 ```
 
-Sisi kiri adalah nama publik yang dipakai client; sisi kanan adalah ID model di provider. Base URL remote harus HTTPS. Provider dengan tier sama dan prioritas sama dirotasi; urutan fallback adalah **Subscription → Cheap → Free**, kemudian nilai prioritas yang lebih kecil dicoba lebih dulu. Maksimal percobaan dapat diatur di dashboard.
+Sisi kiri adalah nama publik yang dipakai client; sisi kanan adalah ID model di provider. Base URL remote harus HTTPS.
+
+Selain alias persis, client dapat menulis **`selector-provider/alias`** untuk menunjuk lane tertentu. Selector adalah nama provider yang di-slug (huruf kecil; spasi dan simbol menjadi `-`) atau id provider, sedangkan bagian setelah garis miring adalah alias tersimpan. Provider bernama `Primary Lane` dengan alias `workhorse` dapat dipanggil sebagai `primary-lane/workhorse`. Alias persis selalu diutamakan, sehingga alias yang memang mengandung `/` tetap bekerja, dan `GET /v1/models` menampilkan bentuk biasa maupun bentuk ber-prefix. Ini memudahkan pemilihan lane saat beberapa provider memakai alias yang sama, seperti sintaks `kr/claude-sonnet-4.5` pada 9Router; anggaran, cooldown, dan fallback tetap berlaku seperti biasa. Riwayat pemakaian, analytics, dan estimasi biaya tetap dicatat dengan alias tersimpan (mis. `shared`), jadi tarif model yang sudah ada langsung berlaku untuk request ber-prefix. Provider dengan tier sama dan prioritas sama dirotasi; urutan fallback adalah **Subscription → Cheap → Free**, kemudian nilai prioritas yang lebih kecil dicoba lebih dulu. Maksimal percobaan dapat diatur di dashboard.
 
 Setiap provider dapat memiliki beberapa akun kredensial. Dashboard menyediakan **Round-robin** atau **Priority** (angka prioritas lebih kecil dicoba lebih dulu), serta tambah, edit, nonaktifkan, dan hapus akun. API key dan token hanya dapat ditulis—nilai yang tersimpan tidak dikirim kembali ke dashboard atau endpoint admin. HTTP `401`, `402`, `403`, dan `429` memberi cooldown pada akun terkait agar akun berikutnya bisa dicoba. Config lama dengan `api_key`/`oauth` di level provider tetap dibaca sebagai akun **Default** dan dikonversi hanya saat akun dikelola atau token perlu diperbarui.
 
 Mapping model boleh dikosongkan saat membuat provider. Setelah provider OpenAI-compatible disimpan, pilih **Discover** pada lane untuk mengambil ID dari endpoint `/models` menggunakan kredensial provider yang tersimpan lokal; pilih ID yang diperlukan, atur alias publiknya, lalu impor. Alias yang sudah ada pada provider tersebut akan diperbarui. Discovery membaca satu respons (belum mengikuti pagination), membatasi respons ke 1 MiB dan 500 ID unik, serta tidak menampilkan body error upstream. Untuk [Gemini OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai), gunakan base URL `https://generativelanguage.googleapis.com/v1beta/openai/`. Dukungan fitur endpoint kompatibilitas tetap ditentukan oleh upstream; tidak semua parameter OpenAI dijamin didukung.
 
+### Vercel AI Gateway
+
+Pilih preset **Vercel AI Gateway** saat menambah provider. Preset mengisi nama, base URL `https://ai-gateway.vercel.sh/v1`, dan format OpenAI-compatible; Anda hanya perlu menempelkan AI Gateway API key dari dashboard Vercel lalu menekan **Save provider**. ID model gateway memakai bentuk `provider/model`, misalnya `anthropic/claude-sonnet-4.5`. Petakan ke alias publik lewat **Discover** atau isi manual:
+
+```text
+sonnet=anthropic/claude-sonnet-4.5
+```
+
+Alias persis diutamakan, jadi alias yang mengandung `/` tetap bekerja walau ada provider lain bernama `anthropic`. Jika client membutuhkan protokol Claude asli, ubah **Wire format** ke Anthropic Messages dan pertahankan base URL yang sama; API Gateway menerima kedua bentuk. Preset hanya mengisi nilai awal—tier, prioritas, model, dan kredensial tetap diatur seperti provider lain.
+
 ## Combo model
 
 Di dashboard, buat combo dengan nama publik unik dan minimal dua target yang sudah ada; setiap target menunjuk ke pasangan provider dan alias model tertentu. Pilih **Sequential fallback** (default) untuk selalu memulai dari target pertama, atau **Round-robin start** untuk memutar target awal pada setiap request. Setelah target gagal, request mencoba target berikutnya; pada round-robin urutannya berputar mengikuti daftar target. Cooldown provider/akun dilewati. Pengaturan **Maximum provider attempts** membatasi jumlah percobaan per request, sampai maksimum 12. Nama combo dipakai client sebagai nilai `model` dan muncul di `GET /v1/models` selama setidaknya satu target aktif. Provider yang masih dipakai combo tidak dapat dihapus sebelum combo diedit atau dihapus.
 
-**Smart routing** tetap belum didukung karena D-router belum mengumpulkan sinyal routing yang andal untuk memilih target secara dinamis; opsi tersebut ditandai unsupported di dashboard. **Fusion** yang menggabungkan beberapa jawaban juga belum tersedia. Untuk streaming, fallback hanya dapat terjadi sebelum upstream mengirim respons sukses; kegagalan setelah stream dimulai tidak bisa dialihkan ke target berikutnya.
+**Smart routing** tetap belum didukung karena D-router belum mengumpulkan sinyal routing yang andal untuk memilih target secara dinamis; opsi tersebut ditandai unsupported di dashboard. **Fusion** yang menggabungkan beberapa jawaban juga belum tersedia. Untuk streaming, fallback terjadi sebelum upstream mengirim respons sukses **dan** selama upstream belum mengirim satu byte pun: bila lane tidak mengirim data dalam 30 detik, request dicatat gagal (`stream_idle_timeout`) lalu dicoba ke lane berikutnya. Setelah byte pertama diterima, kegagalan tidak bisa dialihkan lagi tanpa menduplikasi output.
 
 Kegagalan transport dan HTTP `408`, `429`, `502`, `503`, atau `504` memberi provider cooldown runtime. Backoff default bertambah dari 2 detik sampai maksimum 5 menit; `Retry-After` upstream dipakai jika valid dan dibatasi 5 menit. Request berikutnya melewati provider yang masih cooldown, sukses menghapus statusnya, dan dashboard menampilkan sisa waktunya. Status ini hanya in-memory dan reset saat D-router restart; ini bukan quota probe atau reset-window khusus vendor.
 
 Dashboard juga mencatat `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (detik relatif), serta `Retry-After` yang valid dari response upstream. Snapshot digabung per provider: header yang hilang atau malformed tidak menghapus nilai valid sebelumnya; waktu observasi terakhir ditampilkan supaya status lama mudah dikenali. Parser mengabaikan header multi-policy yang ambigu dan reset lebih dari setahun; `Retry-After` dibatasi maksimum 5 menit. Data kuota hanya in-memory dan tidak dipakai untuk routing. D-router tidak menafsirkan aturan atau satuan kuota spesifik vendor, tidak melakukan probe kuota, dan tidak menjamin bahwa provider memakai semantik header yang sama.
+
+## Token savers
+
+Panel **Routing settings** mengatur empat mekanisme hemat token. Semuanya berjalan pada request masuk sebelum diteruskan ke provider dan tidak pernah membaca isi response stream.
+
+- **RTK tool-output compression** aktif secara default. Untuk hasil tool berupa string minimal 1 KiB ia memampatkan run baris yang identik menjadi satu baris dengan penanda jumlah pengulangan, serta run baris kosong persis menjadi maksimal satu baris kosong. Baris berisi spasi dan konten non-string tidak diubah. Angka byte di log adalah UTF-8, bukan token.
+- **Command-aware filters** berjalan selama RTK aktif. Command yang dikenali persis: `cargo test` (menghapus baris tes lulus hanya bila ringkasan sukses ada), `cargo build`/`check`/`clippy` (menghapus progres kompilasi hanya bila tidak ada warning/error dan ada baris `Finished`), `pytest` (menghapus baris `PASSED` hanya bila tidak ada kegagalan), `go test` (menghapus `=== RUN`/`--- PASS` hanya bila paket berhasil), `find`/`ls` (melipat path berulang), serta `git status`/`log`/`diff` seperti sebelumnya. Output tool yang tidak cocok dengan command apa pun ikut dideteksi dari bentuk isinya untuk filter yang sama. Kegagalan, warning, hunk malformed, dan format tak dikenal tetap mentah.
+- **Caveman mode** menambahkan instruksi system agar jawaban ditulis singkat dan padat tanpa menghilangkan fakta teknis, kode, path, angka, perintah, pesan error, atau peringatan keselamatan.
+- **Ponytail mode** (`off`/`lite`/`full`/`ultra`) menambahkan instruksi gaya YAGNI: `lite` menyebut alternatif paling sederhana, `full` mewajibkan tangga standard library → fitur platform → dependensi yang sudah ada → implementasi terkecil, `ultra` meminta diff terpendek yang bekerja. Validasi input, error handling yang mencegah kehilangan data, keamanan, dan aksesibilitas selalu dipertahankan.
+- **Headroom** menerima base URL proxy `/v1/compress` opsional yang dipanggil setelah RTK dan injeksi prompt. Remote host wajib HTTPS; HTTP hanya untuk loopback; URL tanpa kredensial/query/fragment. Timeout 15 detik, redirect tidak diikuti, respons dibatasi 8 MiB, dan kegagalan apa pun membuat request asli diteruskan apa adanya (fail-open).
+
+Kirim header `X-9Router-Token-Saver: off` (juga menerima `false`, `0`, `disabled`) untuk melewati seluruh token saver pada satu request. Nilai header ini tidak diteruskan ke provider.
 
 ## Alerts
 
@@ -98,6 +122,7 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 | `GET /v1/models` | Alias provider dan combo yang punya target aktif; memakai API key bila dikonfigurasi |
 | `POST /v1/chat/completions` | Chat Completions; streaming diteruskan ke provider OpenAI-compatible atau diterjemahkan dari Anthropic |
 | `POST /v1/messages` | Anthropic Messages, termasuk streaming ke provider Anthropic atau diterjemahkan dari OpenAI-compatible |
+| `POST /v1/messages/count_tokens` | Estimasi `input_tokens` lokal untuk body Anthropic Messages; tidak memerlukan provider, tidak memanggil upstream, dan tidak mencatat usage |
 | `GET /api/logs` | 200 request terbaru beserta semua percobaan upstream per request, berurutan; hanya metadata, admin token diperlukan |
 | `GET /api/analytics?period=24h\|7d\|30d\|all` | Analytics lokal per model/provider/hari, termasuk estimasi biaya USD atau `null` bila tarif/usage tidak lengkap; admin token diperlukan |
 | `GET /api/latency?period=24h\|7d\|30d\|all` | Latency lokal per provider/model: p50, p95, jumlah attempt dan success rate; hanya membaca riwayat tersimpan, admin token diperlukan |
@@ -134,7 +159,9 @@ Untuk `/api/*`, `D_ROUTER_ADMIN_TOKEN` diperiksa bila disetel; pada mode loopbac
 
 ### Streaming
 
-Kedua endpoint menerima `"stream": true`. OpenAI-compatible ke OpenAI-compatible diteruskan apa adanya; lintas format, D-router menerjemahkan event SSE teks dan function/tool-call secara bertahap tanpa menampung seluruh jawaban. Alias model tetap menjadi model yang terlihat client. Analytics membaca usage chunk OpenAI-compatible (`prompt_tokens`/`completion_tokens`, atau `input_tokens`/`output_tokens`) dan event usage Anthropic (`message_start`/`message_delta`), lalu memperbarui jumlah token pada record request yang sama di SQLite. Hanya metadata agregat request dan jumlah token yang disimpan—bukan isi prompt, response, atau kredensial. Untuk request OpenAI ke provider Anthropic, set `"stream_options":{"include_usage":true}` bila ingin chunk usage final pada stream yang diterima client. Jika upstream tidak mengirim usage, token yang tidak dilaporkan tetap bernilai 0; D-router tidak menebak atau menghitungnya sendiri. Konten media/non-teks dan ekstensi event khusus provider belum diterjemahkan.
+Kedua endpoint menerima `"stream": true`.
+
+Selama menunggu byte pertama (maksimum 30 detik), D-router belum menganggap lane berhasil: timeout, stream yang langsung tertutup, atau error transport sebelum ada data dicatat sebagai kegagalan dan lane berikutnya dicoba. Setelah data pertama tiba, lane dianggap terpilih. Ketika stream berjalan tetapi berhenti mengirim data, gateway menyisipkan komentar SSE `: ping` setiap 15 detik agar client tidak menganggap koneksi mati; komentar ini diabaikan parser SSE OpenAI maupun Anthropic dan tidak mengubah event yang diteruskan. Semua angka waktu tersebut adalah konstanta internal, bukan pengaturan dashboard. OpenAI-compatible ke OpenAI-compatible diteruskan apa adanya; lintas format, D-router menerjemahkan event SSE teks dan function/tool-call secara bertahap tanpa menampung seluruh jawaban. Alias model tetap menjadi model yang terlihat client. Analytics membaca usage chunk OpenAI-compatible (`prompt_tokens`/`completion_tokens`, atau `input_tokens`/`output_tokens`) dan event usage Anthropic (`message_start`/`message_delta`), lalu memperbarui jumlah token pada record request yang sama di SQLite. Hanya metadata agregat request dan jumlah token yang disimpan—bukan isi prompt, response, atau kredensial. Untuk request OpenAI ke provider Anthropic, set `"stream_options":{"include_usage":true}` bila ingin chunk usage final pada stream yang diterima client. Jika upstream tidak mengirim usage, token yang tidak dilaporkan tetap bernilai 0; D-router tidak menebak atau menghitungnya sendiri. Konten media/non-teks dan ekstensi event khusus provider belum diterjemahkan.
 
 ### Estimasi biaya
 
@@ -167,7 +194,7 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 
 ## Fitur v0.1
 
-- OpenAI Chat Completions dan daftar model alias.
+- OpenAI Chat Completions dan daftar model alias, termasuk penargetan langsung `selector-provider/alias` (nama provider di-slug atau id provider) di samping alias persis dan combo.
 - Adaptasi request/response dasar antara OpenAI Chat dan Anthropic Messages, termasuk tool calls non-streaming.
 - Provider custom dengan API key, generic OAuth 2.0 Authorization Code + PKCE, atau refresh-token.
 - Fallback Subscription → Cheap → Free, prioritas, dan round-robin di antara lane yang setara; akun per provider dapat dipilih round-robin atau prioritas, masing-masing dengan cooldown dan fallback; combo bernama mendukung sequential fallback (default) atau round-robin start atas target provider/model eksplisit.
@@ -178,15 +205,16 @@ Dashboard meminta `D_ROUTER_ADMIN_TOKEN` saat pertama kali memanggil API; token 
 - **Request playground** mengirim satu request Chat Completions melalui route aktif, dengan pesan user, system instruction opsional, dan client API key opsional. Key dihapus dari form saat request dimulai dan tidak disimpan; playground menampilkan status HTTP, latency, token usage yang dilaporkan, serta response/error. Mengirim request dapat memakai kuota atau menimbulkan biaya upstream; isi request/response tidak disimpan di request log.
 - **Latency Insights** membandingkan p50/p95 dan success rate per provider/model dari attempt upstream yang tersimpan; tidak melakukan probe atau panggilan provider.
 - Streaming passthrough untuk OpenAI-compatible, plus translasi SSE dasar dua arah untuk teks dan function/tool calls.
-- Cleanup tool-result opt-in (mati secara default) untuk string teks hasil tool minimal 1 KiB: OpenAI `role: "tool"` dan Anthropic `tool_result` setelah translasi request. Adaptor Anthropic yang sudah ada meratakan blok teks menjadi string sebelum tahap ini. Hanya run baris kosong persis (LF/CRLF) dipadatkan menjadi paling banyak satu baris kosong; baris berisi spasi, pesan non-tool, dan konten non-string OpenAI tidak dikompaksi. Dukungan konten tool nonteks/mixed Anthropic tidak ditambahkan. Log mencatat jumlah hasil yang berubah serta byte UTF-8 sebelum/sesudah dan byte yang dihapus; angka byte bukan ukuran token atau jaminan penghematan token.
-- Filter command-aware opt-in tambahan yang sangat terbatas: `cargo test` hanya menghilangkan baris tes yang lulus jika ada ringkasan sukses; `git status` hanya menghapus baris petunjuk bawaan pada format status panjang yang dikenali; `git log` hanya menghapus indentasi tampilan empat spasi dari isi pesan pada format log default yang dikenali; `git diff` hanya menghilangkan baris konteks yang tervalidasi pada unified diff teks standar, menggantinya dengan penanda jumlah baris yang dihilangkan. Header diff, header hunk, serta semua baris penambahan dan penghapusan dipertahankan. Hash, metadata, isi commit, dan perubahan file tetap dipertahankan. Hasil ≥1 KiB saja yang diproses; output gagal, binary/combined diff, command dengan argumen/chain yang tidak dikenal, hunk yang tidak cocok hitungan barisnya, dan format output tak dikenal tetap mentah. Ini belum merupakan dukungan RTK umum atau klaim dukungan 100+ command.
+- RTK tool-output compression aktif secara default untuk string teks hasil tool minimal 1 KiB: OpenAI `role: "tool"` dan Anthropic `tool_result` setelah translasi request. Run baris identik dilipat menjadi satu baris dengan jumlah pengulangan, dan run baris kosong persis (LF/CRLF) dipadatkan menjadi paling banyak satu baris kosong; baris berisi spasi, pesan non-tool, dan konten non-string OpenAI tidak dikompaksi. Log mencatat jumlah hasil yang berubah serta byte UTF-8 sebelum/sesudah; angka byte bukan ukuran token atau jaminan penghematan token.
+- Filter command-aware dan auto-deteksi: `cargo test`, `cargo build`/`check`/`clippy`, `pytest`, `go test`, `find`/`ls`, serta `git status`/`log`/`diff` versi plain. Output yang tidak cocok command apa pun dideteksi dari bentuknya untuk filter yang sama. Kegagalan tes, warning build, binary/combined diff, hunk dengan hitungan tidak cocok, command berantai, dan format tak dikenal tetap mentah; filter yang membuat output lebih besar tidak diterapkan. Hasil ≥1 KiB saja yang diproses. Ini belum merupakan dukungan RTK umum atau klaim dukungan 100+ command.
+- Caveman dan Ponytail (`off`/`lite`/`full`/`ultra`) menyuntikkan instruksi system tambahan tanpa menghapus instruksi yang sudah ada; injeksi bersifat idempoten. Proxy Headroom opsional memanggil `/v1/compress` setelah RTK dan injeksi prompt, dengan validasi URL, timeout, batas ukuran, dan fallback ke prompt asli. Header `X-9Router-Token-Saver: off` melewati semuanya untuk satu request.
 - Tidak menyimpan isi prompt/response dalam log.
 
 ## Belum ada
 
 - Integrasi OAuth/device-login dan refresh-token khusus vendor, quota probe, interpretasi semantik/reset kuota khusus vendor, cooldown yang sadar kuota/vendor (cooldown transient generik sudah ada), combo fusion, smart routing dinamis, live price-list sync, dan cloud sync.
 - Event streaming media/non-teks, blok konten vendor khusus, dan ekstensi event provider belum dinormalisasi. Untuk streaming OpenAI ke Anthropic, usage chunk yang diteruskan ke client hanya disertakan bila `stream_options.include_usage=true`; bila upstream tidak mengirim usage, analytics tidak dapat menghitung token.
-- Dukungan RTK command-aware yang luas (saat ini hanya filter terbatas untuk `cargo test`, `git status`, `git log`, dan `git diff`), Headroom, Caveman/Ponytail, API Responses, embeddings, audio/image/video, web tools, dan executor vendor khusus.
+- Cakupan RTK penuh seperti acuan (ratusan command/format dan filter bahasa lain), serta API Responses, embeddings, audio/image/video, web tools, dan executor vendor khusus.
 - Riwayat analytics tersimpan di SQLite lokal; konfigurasi provider tetap JSON. Enkripsi secret-at-rest belum tersedia.
 
 Desain internal v0.1 menjaga provider dan model mapping sebagai record terpisah supaya registry, executor khusus, quota plugin, dan penyimpanan konfigurasi terstruktur bisa ditambahkan tanpa mengubah endpoint client.

@@ -66,6 +66,9 @@ pub struct ProviderRuntimeStatus {
 
 pub struct RouteCandidates {
     pub candidates: Vec<(Provider, ModelMapping)>,
+    /// Stored public model name used for pricing and analytics. A direct target
+    /// such as `backup-lane/shared` resolves back to its alias `shared`.
+    pub resolved_model: String,
     pub configured: bool,
     pub is_combo: bool,
     pub retry_after_seconds: Option<u64>,
@@ -395,6 +398,20 @@ impl AppState {
         if let Some(enabled) = input.command_aware_tool_output {
             cfg.command_aware_tool_output = enabled;
         }
+        cfg.caveman_enabled = input.caveman_enabled;
+        cfg.ponytail_mode = input.ponytail_mode;
+        cfg.headroom_url = match input
+            .headroom_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => Some(
+                crate::config::validate_headroom_url(raw)
+                    .map_err(|message| anyhow::anyhow!(message))?,
+            ),
+            None => None,
+        };
         cfg.max_attempts = input.max_attempts.clamp(1, 12);
         self.save_config(cfg).await
     }
@@ -465,35 +482,47 @@ impl AppState {
             .as_ref()
             .map(|combo| combo.strategy)
             .unwrap_or_default();
-        let mut all: Vec<(Provider, ModelMapping)> = if let Some(combo) = combo {
-            combo
-                .targets
-                .into_iter()
-                .filter_map(|target| {
-                    let provider = cfg
-                        .providers
-                        .iter()
-                        .find(|provider| provider.id == target.provider_id && provider.enabled)?;
-                    let mapping = provider
-                        .models
-                        .iter()
-                        .find(|mapping| mapping.alias == target.model_alias)?;
-                    Some((provider.clone(), mapping.clone()))
-                })
-                .collect()
-        } else {
-            cfg.providers
-                .into_iter()
-                .filter(|provider| provider.enabled)
-                .filter_map(|provider| {
-                    provider
-                        .models
-                        .iter()
-                        .find(|mapping| mapping.alias == model)
-                        .cloned()
-                        .map(|mapping| (provider, mapping))
-                })
-                .collect()
+        let (mut all, resolved_model): (Vec<(Provider, ModelMapping)>, String) = match combo {
+            Some(combo) => (
+                combo
+                    .targets
+                    .into_iter()
+                    .filter_map(|target| {
+                        let provider = cfg.providers.iter().find(|provider| {
+                            provider.id == target.provider_id && provider.enabled
+                        })?;
+                        let mapping = provider
+                            .models
+                            .iter()
+                            .find(|mapping| mapping.alias == target.model_alias)?;
+                        Some((provider.clone(), mapping.clone()))
+                    })
+                    .collect(),
+                model.to_owned(),
+            ),
+            None => {
+                let exact: Vec<(Provider, ModelMapping)> = cfg
+                    .providers
+                    .iter()
+                    .filter(|provider| provider.enabled)
+                    .filter_map(|provider| {
+                        provider
+                            .models
+                            .iter()
+                            .find(|mapping| mapping.alias == model)
+                            .cloned()
+                            .map(|mapping| (provider.clone(), mapping))
+                    })
+                    .collect();
+                // An exact alias always wins; only an unmatched name is read as
+                // `provider-selector/alias`, so saved aliases may contain a slash.
+                if exact.is_empty() {
+                    direct_target_candidates(&cfg.providers, model)
+                        .unwrap_or_else(|| (Vec::new(), model.to_owned()))
+                } else {
+                    (exact, model.to_owned())
+                }
+            }
         };
         let configured = !all.is_empty();
         let mut budget_limited = 0;
@@ -618,6 +647,7 @@ impl AppState {
         RouteCandidates {
             retry_after_seconds: candidates.is_empty().then_some(earliest_retry).flatten(),
             candidates,
+            resolved_model,
             configured,
             is_combo,
             budget_limited,
@@ -1560,6 +1590,51 @@ fn query_recent_events(connection: &Connection) -> rusqlite::Result<Vec<UsageEve
         .collect()
 }
 
+/// Stable, client-facing selector for a provider: its name split on every
+/// non-alphanumeric (ASCII) character, lowercased and joined by `-`. Providers
+/// without ASCII letters or digits fall back to their id.
+pub(crate) fn provider_slug(provider: &Provider) -> String {
+    let slug = provider
+        .name
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        provider.id.clone()
+    } else {
+        slug
+    }
+}
+
+/// Resolves `provider-selector/alias` to its candidates plus the stored alias.
+/// The first slash separates the two, so an exact saved alias containing a slash
+/// is matched before this is tried.
+fn direct_target_candidates(
+    providers: &[Provider],
+    model: &str,
+) -> Option<(Vec<(Provider, ModelMapping)>, String)> {
+    let (selector, alias) = model.split_once('/')?;
+    let selector = selector.to_ascii_lowercase();
+    let candidates = providers
+        .iter()
+        .filter(|provider| provider.enabled)
+        .filter(|provider| {
+            provider.id.eq_ignore_ascii_case(&selector) || provider_slug(provider) == selector
+        })
+        .filter_map(|provider| {
+            provider
+                .models
+                .iter()
+                .find(|mapping| mapping.alias == alias)
+                .cloned()
+                .map(|mapping| (provider.clone(), mapping))
+        })
+        .collect::<Vec<_>>();
+    (!candidates.is_empty()).then(|| (candidates, alias.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,6 +1721,107 @@ mod tests {
             output_tokens_reported: output_reported,
             duration_ms: 10,
         }
+    }
+
+    #[tokio::test]
+    async fn provider_prefixed_models_resolve_directly_and_keep_exact_aliases_first() {
+        let state = test_state();
+
+        let direct = state.candidates_for_model("provider-a/shared-model").await;
+        assert_eq!(direct.candidates.len(), 1);
+        assert_eq!(direct.candidates[0].0.id, "provider-a");
+        assert!(direct.configured);
+        assert!(!direct.is_combo);
+        assert_eq!(direct.resolved_model, "shared-model");
+
+        let exact = state.candidates_for_model("shared-model").await;
+        assert_eq!(exact.resolved_model, "shared-model");
+
+        // Ids match too, and the selector is case-insensitive.
+        let by_uppercase = state.candidates_for_model("PROVIDER-B/shared-model").await;
+        assert_eq!(by_uppercase.candidates.len(), 1);
+        assert_eq!(by_uppercase.candidates[0].0.id, "provider-b");
+
+        // Provider names are slugified for the selector.
+        state.0.config.write().await.providers[1].name = "Backup Lane 2".to_owned();
+        let by_slug = state
+            .candidates_for_model("backup-lane-2/shared-model")
+            .await;
+        assert_eq!(by_slug.candidates.len(), 1);
+        assert_eq!(by_slug.candidates[0].0.id, "provider-b");
+
+        let unknown_selector = state.candidates_for_model("gamma/shared-model").await;
+        assert!(unknown_selector.candidates.is_empty());
+        assert!(!unknown_selector.configured);
+
+        let unknown_alias = state.candidates_for_model("provider-a/other-model").await;
+        assert!(unknown_alias.candidates.is_empty());
+        assert!(!unknown_alias.configured);
+
+        // A saved alias that itself contains a slash still wins as an exact match.
+        state.0.config.write().await.providers[0]
+            .models
+            .push(ModelMapping {
+                alias: "vendor/model".to_owned(),
+                upstream: "vendor-upstream".to_owned(),
+            });
+        let slash_alias = state.candidates_for_model("vendor/model").await;
+        assert_eq!(slash_alias.candidates.len(), 1);
+        assert_eq!(slash_alias.candidates[0].1.upstream, "vendor-upstream");
+        assert_eq!(slash_alias.resolved_model, "vendor/model");
+
+        // Disabled providers are not reachable by prefix either.
+        state.0.config.write().await.providers[0].enabled = false;
+        let disabled = state.candidates_for_model("provider-a/shared-model").await;
+        assert!(disabled.candidates.is_empty());
+        assert!(!disabled.configured);
+    }
+
+    #[test]
+    fn provider_slug_collapses_separators_and_falls_back_to_the_id() {
+        let mut provider = test_provider("provider-a");
+        provider.name = "  Primary   Lane!! ".to_owned();
+        assert_eq!(provider_slug(&provider), "primary-lane");
+        provider.name = "Backup_Lane-2".to_owned();
+        assert_eq!(provider_slug(&provider), "backup-lane-2");
+        provider.name = "日本語プロバイダー".to_owned();
+        assert_eq!(provider_slug(&provider), "provider-a");
+    }
+
+    #[tokio::test]
+    async fn duplicate_provider_slugs_share_direct_candidates() {
+        let state = test_state();
+        {
+            let mut config = state.0.config.write().await;
+            config.providers[0].name = "Shared Lane".to_owned();
+            config.providers[1].name = "Shared Lane".to_owned();
+            config.providers[1].models[0].upstream = "second-upstream".to_owned();
+        }
+
+        let resolved = state.candidates_for_model("shared-lane/shared-model").await;
+        assert_eq!(resolved.candidates.len(), 2);
+        assert_eq!(resolved.resolved_model, "shared-model");
+        assert!(resolved.configured);
+    }
+
+    #[tokio::test]
+    async fn combo_names_with_a_slash_are_not_read_as_direct_targets() {
+        let state = test_state();
+        state.0.config.write().await.combos.push(ModelCombo {
+            id: "combo-slash".to_owned(),
+            name: "lane/shared-model".to_owned(),
+            strategy: ComboStrategy::Sequential,
+            targets: vec![ComboTarget {
+                provider_id: "provider-b".to_owned(),
+                model_alias: "shared-model".to_owned(),
+            }],
+        });
+
+        let resolved = state.candidates_for_model("lane/shared-model").await;
+        assert!(resolved.is_combo);
+        assert_eq!(resolved.candidates.len(), 1);
+        assert_eq!(resolved.candidates[0].0.id, "provider-b");
+        assert_eq!(resolved.resolved_model, "lane/shared-model");
     }
 
     #[tokio::test]
@@ -1867,6 +2043,7 @@ mod tests {
 
         let ordered = state.candidates_for_model("ordered-combo").await;
         assert!(ordered.is_combo);
+        assert_eq!(ordered.resolved_model, "ordered-combo");
         assert_eq!(
             ordered
                 .candidates

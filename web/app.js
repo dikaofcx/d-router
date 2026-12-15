@@ -115,7 +115,102 @@
   const shell = $('.shell');
   const sidebarToggle = $('#sidebar-toggle');
   const navLinks = [...document.querySelectorAll('.nav-link')];
+  const commandPalette = $('#command-palette');
+  const commandPaletteInput = $('#command-palette-input');
+  const commandPaletteList = $('#command-palette-list');
+  const commandPaletteTrigger = $('#command-palette-trigger');
   const sidebarStorageKey = 'd-router-sidebar-collapsed';
+
+  const commandPaletteActions = [
+    { label: 'Add provider', hint: 'Providers', run: () => $('#add-provider-top')?.click() || $('#add-provider-inline')?.click() },
+    { label: 'Refresh dashboard', hint: 'Overview', run: () => $('#refresh-btn')?.click() },
+    { label: 'Copy endpoint', hint: 'Overview', run: () => $('#copy-endpoint')?.click() },
+    { label: 'Toggle sidebar', hint: 'Workspace', run: () => sidebarToggle?.click() },
+    { label: 'New combo', hint: 'Combos', run: () => $('#add-combo')?.click() || $('#add-combo-empty')?.click() },
+    { label: 'New client key', hint: 'API Keys', run: () => $('#add-client-key')?.click() || $('#add-client-key-empty')?.click() },
+  ];
+  const commandPaletteItems = [
+    ...navLinks.map((link) => ({
+      label: link.querySelector('.nav-text')?.textContent?.trim() || link.getAttribute('aria-label') || 'Section',
+      hint: 'Section',
+      run: () => link.click(),
+    })),
+    ...commandPaletteActions,
+  ];
+  let commandPaletteActiveIndex = 0;
+  let commandPaletteFiltered = [...commandPaletteItems];
+
+  function renderCommandPalette(query = '') {
+    const needle = query.trim().toLowerCase();
+    commandPaletteFiltered = commandPaletteItems.filter((item) =>
+      !needle || item.label.toLowerCase().includes(needle) || item.hint.toLowerCase().includes(needle),
+    );
+    if (commandPaletteActiveIndex >= commandPaletteFiltered.length) commandPaletteActiveIndex = 0;
+    commandPaletteList.innerHTML = commandPaletteFiltered.length
+      ? commandPaletteFiltered.map((item, index) => `
+        <li role="option" class="command-palette-item${index === commandPaletteActiveIndex ? ' active' : ''}" data-index="${index}">
+          <span>${escapeHtml(item.label)}</span>
+          <small>${escapeHtml(item.hint)}</small>
+        </li>`).join('')
+      : '<li class="command-palette-empty">No matching commands.</li>';
+  }
+
+  function openCommandPalette() {
+    if (!commandPalette) return;
+    commandPaletteActiveIndex = 0;
+    commandPaletteInput.value = '';
+    renderCommandPalette('');
+    try { commandPalette.showModal(); } catch { commandPalette.setAttribute('open', ''); }
+    commandPaletteInput.focus();
+  }
+
+  function closeCommandPalette() {
+    if (!commandPalette) return;
+    try { commandPalette.close(); } catch { commandPalette.removeAttribute('open'); }
+  }
+
+  function runCommandPaletteItem(index) {
+    const item = commandPaletteFiltered[index];
+    if (!item) return;
+    closeCommandPalette();
+    item.run();
+  }
+
+  commandPaletteTrigger?.addEventListener('click', openCommandPalette);
+  commandPaletteInput?.addEventListener('input', (event) => {
+    commandPaletteActiveIndex = 0;
+    renderCommandPalette(event.target.value);
+  });
+  commandPaletteInput?.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      commandPaletteActiveIndex = Math.min(commandPaletteActiveIndex + 1, commandPaletteFiltered.length - 1);
+      renderCommandPalette(commandPaletteInput.value);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      commandPaletteActiveIndex = Math.max(commandPaletteActiveIndex - 1, 0);
+      renderCommandPalette(commandPaletteInput.value);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      runCommandPaletteItem(commandPaletteActiveIndex);
+    }
+  });
+  commandPaletteList?.addEventListener('click', (event) => {
+    const item = event.target.closest('.command-palette-item');
+    if (!item) return;
+    runCommandPaletteItem(Number(item.dataset.index));
+  });
+  commandPalette?.addEventListener('click', (event) => {
+    if (event.target === commandPalette) closeCommandPalette();
+  });
+  window.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      if (commandPalette?.open) closeCommandPalette(); else openCommandPalette();
+    } else if (event.key === 'Escape' && commandPalette?.open) {
+      closeCommandPalette();
+    }
+  });
 
   function setSidebarCollapsed(collapsed, persist = false) {
     shell.classList.toggle('sidebar-collapsed', collapsed);
@@ -189,6 +284,9 @@
     setMetric('#uptime', formatUptime(data.uptime_seconds));
     $('#compact-setting').checked = Boolean(data.compact_tool_output);
     $('#command-aware-setting').checked = Boolean(data.command_aware_tool_output);
+    $('#caveman-setting').checked = Boolean(data.caveman_enabled);
+    $('#ponytail-setting').value = String(data.ponytail_mode || 'off');
+    $('#headroom-setting').value = String(data.headroom_url || '');
     $('#attempts-setting').value = String(data.max_attempts || 4);
     $('#nav-provider-count').textContent = String(data.provider_count || 0);
     renderCleanupDependency();
@@ -199,6 +297,8 @@
     const format = provider.format === 'anthropic' ? 'Anthropic Messages' : 'OpenAI-compatible';
     const models = (provider.models || []).map((m) => `<span class="model-chip" title="${escapeHtml(m.alias)} → ${escapeHtml(m.upstream)}">${escapeHtml(m.alias)}</span>`).join('');
     const initials = escapeHtml((provider.name || 'P').slice(0, 1).toUpperCase());
+  const preset = (window.DRouterProviderPresets?.PROVIDER_PRESETS || []).find((item) => item.baseUrl === provider.base_url);
+  const avatar = preset?.icon ? `<img class="provider-avatar provider-avatar-icon" src="${escapeHtml(preset.icon)}" alt="" loading="lazy">` : `<span class="provider-avatar">${initials}</span>`;
     const configuredAuth = provider.has_api_key || provider.oauth_enabled || provider.oauth_configured;
     const authLabel = provider.oauth_enabled ? 'OAuth credentials set' : (provider.oauth_configured ? 'OAuth setup saved' : (provider.has_api_key ? 'credentials set' : 'no auth configured'));
     const cooldown = Number(provider.cooldown_remaining_seconds || 0);
@@ -207,7 +307,7 @@
     const statusText = cooldown > 0 ? `cooldown · ${cooldown}s` : (provider.enabled ? 'enabled' : 'disabled');
     const statusTitle = cooldown > 0 ? `Temporarily skipped after ${failures} transient failure${failures === 1 ? '' : 's'}` : '';
     return `<article class="provider-row" data-id="${escapeHtml(provider.id)}">
-      <div class="provider-identity"><span class="provider-avatar">${initials}</span><div><strong>${escapeHtml(provider.name)}</strong><small>${format}${configuredAuth ? ` · ${authLabel}` : ''}</small></div></div>
+      <div class="provider-identity">${avatar}<div><strong>${escapeHtml(provider.name)}</strong><small>${format}${configuredAuth ? ` · ${authLabel}` : ''}</small></div></div>
       <div class="provider-models">${models || '<span class="model-chip">no models</span>'}</div>
       <div class="tier-cell"><span class="tier-mark ${tier}"></span>${tier} · priority ${Number(provider.priority || 0)}</div>
       <div class="provider-status ${statusClass}" title="${escapeHtml(statusTitle)}"><span>${escapeHtml(statusText)}</span>${quotaMarkup(provider.quota_status)}</div>
@@ -639,11 +739,11 @@
     const status = $('#command-aware-dependency');
     status.textContent = cleanupEnabled
       ? (commandAwareEnabled
-        ? 'Active when cleanup receives eligible tool output; unknown commands and formats stay unchanged.'
-        : 'Cleanup is on, but command-aware filters are off.')
+        ? 'Active when RTK receives eligible tool output; failures, unknown commands and unrecognized formats stay unchanged.'
+        : 'RTK is on, but command-aware filters and output detection are off.')
       : (commandAwareEnabled
-        ? 'Saved as on, but paused: command-aware filters run only while tool output cleanup is enabled.'
-        : 'Command-aware filters run only while tool output cleanup is enabled.');
+        ? 'Saved as on, but paused: command-aware filters run only while RTK compression is enabled.'
+        : 'Command-aware filters run only while RTK compression is enabled.');
     status.classList.toggle('dependency-active', cleanupEnabled && commandAwareEnabled);
   }
 
@@ -1231,10 +1331,45 @@
     const failed = results.find((result) => result.status === 'rejected');
     if (failed) console.warn('D-router dashboard refresh failed:', failed.reason);
   }
+  const PROVIDER_PRESET_NOTE = 'Choose a known gateway to fill its base URL and wire format. You can edit the values after.';
+  function initProviderPresets() {
+    const select = $('#provider-preset');
+    const presets = window.DRouterProviderPresets;
+    if (!select || !presets) return;
+    presets.PROVIDER_PRESETS.forEach((preset) => {
+      const option = document.createElement('option');
+      option.value = preset.id;
+      option.textContent = preset.label;
+      select.append(option);
+    });
+  }
+  function applyProviderPreset() {
+    const presets = window.DRouterProviderPresets;
+    const selected = $('#provider-preset').value;
+    const preset = presets?.PROVIDER_PRESETS.find((item) => item.id === selected);
+    const fields = presets?.applyPreset(preset);
+    const icon = $('#provider-preset-icon');
+    if (!fields) {
+      $('#provider-preset-note').textContent = PROVIDER_PRESET_NOTE;
+      icon.hidden = true;
+      icon.removeAttribute('src');
+      return;
+    }
+    form.elements.name.value = fields.name;
+    form.elements.base_url.value = fields.base_url;
+    form.elements.format.value = fields.format;
+    $('#provider-preset-note').textContent = fields.note;
+    if (fields.icon) { icon.src = fields.icon; icon.hidden = false; } else { icon.hidden = true; icon.removeAttribute('src'); }
+  }
   function openDialog(provider = null) {
     editingProviderId = provider?.id || null;
     $('#form-error').textContent = '';
     form.reset();
+    $('#provider-preset-row').hidden = Boolean(provider);
+    $('#provider-preset-note').textContent = PROVIDER_PRESET_NOTE;
+    const presetIcon = $('#provider-preset-icon');
+    presetIcon.hidden = true;
+    presetIcon.removeAttribute('src');
     form.elements.priority.value = String(provider?.priority ?? 0);
     form.elements.enabled.checked = provider ? Boolean(provider.enabled) : true;
     form.elements.name.value = provider?.name || '';
@@ -1453,7 +1588,7 @@
   async function saveSettings() {
     renderCleanupDependency();
     try {
-      await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ compact_tool_output: $('#compact-setting').checked, command_aware_tool_output: $('#command-aware-setting').checked, max_attempts: Number($('#attempts-setting').value) }) });
+      await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ compact_tool_output: $('#compact-setting').checked, command_aware_tool_output: $('#command-aware-setting').checked, caveman_enabled: $('#caveman-setting').checked, ponytail_mode: $('#ponytail-setting').value, headroom_url: $('#headroom-setting').value.trim() || null, max_attempts: Number($('#attempts-setting').value) }) });
       toast('Routing settings saved.');
     } catch (error) { toast(error.message); await loadOverview().catch(() => {}); }
   }
@@ -1464,6 +1599,8 @@
     catch { toast(`${location.origin}/v1`); }
   });
   ['#add-provider-top','#add-provider-inline','#add-provider-empty'].forEach((selector) => $(selector).addEventListener('click', () => openDialog()));
+  initProviderPresets();
+  $('#provider-preset').addEventListener('change', applyProviderPreset);
   ['#add-combo','#add-combo-empty'].forEach((selector) => $(selector).addEventListener('click', () => openComboDialog()));
   document.querySelectorAll('.close-combo-dialog').forEach((button) => button.addEventListener('click', () => comboDialog.close()));
   comboForm.addEventListener('submit', saveCombo);
@@ -1593,6 +1730,9 @@
   });
   $('#compact-setting').addEventListener('change', saveSettings);
   $('#command-aware-setting').addEventListener('change', saveSettings);
+  $('#caveman-setting').addEventListener('change', saveSettings);
+  $('#ponytail-setting').addEventListener('change', saveSettings);
+  $('#headroom-setting').addEventListener('change', saveSettings);
   $('#attempts-setting').addEventListener('change', () => { renderComboPreview(); saveSettings(); });
   ['#add-client-key','#add-client-key-empty'].forEach((selector) => $(selector).addEventListener('click', openClientKeyDialog));
   document.querySelectorAll('.close-client-key-dialog').forEach((button) => button.addEventListener('click', () => clientKeyDialog.close()));

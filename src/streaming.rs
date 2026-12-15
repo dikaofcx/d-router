@@ -6,6 +6,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    time::Duration,
 };
 
 #[derive(Clone, Debug)]
@@ -48,6 +49,36 @@ where
             }
         }
     })
+}
+
+/// Emits an SSE comment line when the wrapped stream stays silent for
+/// `interval`, so clients see traffic instead of a stalled connection.
+/// Comments are ignored by both OpenAI and Anthropic SSE parsers.
+pub fn keepalive<S>(
+    upstream: S,
+    interval: Duration,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first interval tick completes immediately; delay it so a fast
+    // upstream never gets a ping before its first byte.
+    ticker.reset();
+    let upstream = Box::pin(upstream);
+    stream::unfold(
+        (upstream, ticker),
+        |(mut upstream, mut ticker)| async move {
+            tokio::select! {
+                item = upstream.next() => item.map(|item| (item, (upstream, ticker))),
+                _ = ticker.tick() => Some((
+                    Ok(Bytes::from_static(b": ping\n\n")),
+                    (upstream, ticker),
+                )),
+            }
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -799,6 +830,36 @@ impl OpenAiToAnthropic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn keepalive_emits_comments_while_the_upstream_is_silent() {
+        let silent = stream::unfold(0u8, |state| async move {
+            match state {
+                0 => {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Some((
+                        Ok::<Bytes, io::Error>(Bytes::from_static(b"data: one\n\n")),
+                        1,
+                    ))
+                }
+                _ => None,
+            }
+        });
+
+        let chunks = keepalive(silent, Duration::from_millis(30))
+            .collect::<Vec<_>>()
+            .await;
+        let pings = chunks
+            .iter()
+            .filter(|chunk| matches!(chunk, Ok(bytes) if bytes.as_ref() == b": ping\n\n"))
+            .count();
+
+        assert!(pings >= 2, "expected repeated pings, got {pings}");
+        assert!(chunks.iter().any(|chunk| matches!(
+            chunk,
+            Ok(bytes) if bytes.as_ref() == b"data: one\n\n"
+        )));
+    }
 
     fn drain(translator: &mut SseTranslator, chunks: &[&[u8]]) -> String {
         for chunk in chunks {

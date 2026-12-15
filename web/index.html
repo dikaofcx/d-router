@@ -15,6 +15,7 @@
   <script src="/assets/model-catalog.js" defer></script>
   <script src="/assets/latency-dashboard.js" defer></script>
   <script src="/assets/client-setup.js" defer></script>
+  <script src="/assets/provider-presets.js" defer></script>
 </head>
 <body>
   <div class="shell">
@@ -51,7 +52,7 @@
     <main class="main">
       <header class="topbar">
         <div class="topbar-leading"><button class="icon-button rail-toggle" id="sidebar-toggle" type="button" aria-label="Collapse sidebar" aria-controls="primary-navigation" aria-expanded="true" title="Collapse sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5-7 7 7 7M20 4v16"/></svg></button><div class="crumb"><span>WORKSPACE</span><b>/</b><strong>Overview</strong></div></div>
-        <div class="top-actions"><span class="local-badge"><span class="pulse"></span>LOCAL INSTANCE</span><button class="icon-button" id="refresh-btn" type="button" aria-label="Refresh dashboard" title="Refresh">↻</button></div>
+        <div class="top-actions"><button class="mini-button command-palette-trigger" id="command-palette-trigger" type="button" aria-label="Open command palette" title="Command palette (Ctrl/Cmd+K)">⌘K</button><span class="local-badge"><span class="pulse"></span>LOCAL INSTANCE</span><button class="icon-button" id="refresh-btn" type="button" aria-label="Refresh dashboard" title="Refresh">↻</button></div>
       </header>
 
       <div class="content">
@@ -258,11 +259,14 @@
         <section class="section-block settings-section" id="settings">
           <div class="section-heading"><div><div class="eyebrow">08 / BEHAVIOR</div><h2>Routing settings</h2><p>Small, explicit controls. No hidden model selection.</p></div></div>
           <div class="settings-grid">
-            <div class="setting-row"><div><strong>Tool output cleanup <span class="experimental">EXPERIMENTAL</span></strong><p>For text results ≥1 KiB after request normalization: collapse repeated exactly-empty lines. Whitespace-only lines and non-string OpenAI results are left alone. Logs report UTF-8 bytes removed, not token savings.</p></div><label class="switch"><input id="compact-setting" type="checkbox"><span></span><span class="sr-only">Enable tool output cleanup</span></label></div>
-            <div class="setting-row"><div><strong>Command-aware output filters <span class="experimental">LIMITED</span></strong><p>Runs only while tool output cleanup is enabled. Its choice is retained when cleanup is off. <code>cargo test</code> hides passing-test lines only after a success summary; plain <code>git status</code> removes recognized Git help hints; plain <code>git log</code> removes only the default four-space message indentation; plain <code>git diff</code> replaces validated unchanged context in standard text unified diffs with an omission marker while keeping diff headers and every added/removed line. Failures, binary/combined diffs, malformed hunks, unknown commands, and unrecognized output formats stay raw.</p><small id="command-aware-dependency" class="setting-dependency" aria-live="polite"></small></div><label class="switch"><input id="command-aware-setting" type="checkbox"><span></span><span class="sr-only">Enable command-aware output filters</span></label></div>
+            <div class="setting-row"><div><strong>RTK tool-output compression</strong><p>On by default. For text results ≥1 KiB after request normalization: collapse runs of identical lines and repeated exactly-empty lines. Whitespace-only lines and non-string OpenAI results are left alone. Logs report UTF-8 bytes removed, not token savings.</p></div><label class="switch"><input id="compact-setting" type="checkbox"><span></span><span class="sr-only">Enable RTK tool-output compression</span></label></div>
+            <div class="setting-row"><div><strong>Command-aware filters <span class="experimental">LIMITED</span></strong><p>Runs only while RTK compression is enabled. Its choice is retained when RTK is off. <code>cargo test</code> hides passing-test lines only after a success summary; <code>cargo build</code>/<code>check</code>/<code>clippy</code> drop compile progress only when nothing warned or failed; <code>pytest</code> and <code>go test</code> drop passing-test noise; <code>find</code>/<code>ls</code> collapse repeated paths; plain <code>git status</code>/<code>log</code>/<code>diff</code> drop hints, indentation and validated unchanged diff context. Unmatched output is sniffed for those same shapes. Failures, warnings, malformed diffs, unknown commands and unrecognized formats stay raw.</p><small id="command-aware-dependency" class="setting-dependency" aria-live="polite"></small></div><label class="switch"><input id="command-aware-setting" type="checkbox"><span></span><span class="sr-only">Enable command-aware output filters</span></label></div>
+            <div class="setting-row"><div><strong>Caveman mode</strong><p>Appends a terse “caveman engineer” instruction to the system prompt. Wording gets short; code, paths, numbers, commands, error text and safety warnings stay exact.</p></div><label class="switch"><input id="caveman-setting" type="checkbox"><span></span><span class="sr-only">Enable caveman mode</span></label></div>
+            <div class="setting-row"><div><strong>Ponytail mode</strong><p>Adds a YAGNI system instruction. Lite names the lazier alternative, Full enforces the standard-library → platform → dependency ladder, Ultra asks for the shortest working diff. Validation, error handling, security and accessibility are always kept.</p></div><label class="select-wrap"><select id="ponytail-setting" aria-label="Ponytail mode"><option value="off">Off</option><option value="lite">Lite</option><option value="full">Full</option><option value="ultra">Ultra</option></select></label></div>
+            <div class="setting-row"><div><strong>Headroom compression proxy <span class="experimental">OPTIONAL</span></strong><p>Base URL of a Headroom <code>/v1/compress</code> service applied after RTK and prompt injection. HTTPS required except on loopback. Failures, redirects, oversized output and unexpected shapes fall back to the original prompt. Leave empty to disable.</p></div><label class="setting-url"><input id="headroom-setting" type="url" autocomplete="off" placeholder="https://headroom.example"><span class="sr-only">Headroom base URL</span></label></div>
             <div class="setting-row"><div><strong>Maximum provider attempts</strong><p>Cap fallback attempts for each request, including ordered combo targets.</p></div><label class="select-wrap"><select id="attempts-setting" aria-label="Maximum provider attempts"><option>1</option><option>2</option><option>3</option><option>4</option><option>6</option><option>8</option><option>12</option></select><span>attempts</span></label></div>
           </div>
-          <div class="notice"><span class="notice-mark">i</span><p>Streaming responses are relayed or translated as events. Tool output cleanup runs on incoming request history and does not inspect streamed response bodies.</p></div>
+          <div class="notice"><span class="notice-mark">i</span><p>Streaming responses are relayed or translated as events. RTK, prompt savers and Headroom run on incoming requests and never inspect streamed response bodies. Send <code>X-9Router-Token-Saver: off</code> to skip all of them for one request.</p></div>
         </section>
         <footer class="footer"><span>D-router is a local gateway. Provider credentials stay in your config file.</span><a href="https://github.com/decolua/9router" target="_blank" rel="noreferrer">Inspired by 9Router ↗</a></footer>
       </div>
@@ -273,6 +277,7 @@
     <form id="provider-form" method="dialog">
       <div class="dialog-head"><div><div class="eyebrow">PROVIDER CONNECTION</div><h2 id="provider-dialog-title">Add a provider lane</h2><p>One lane can map several public model names to upstream IDs.</p></div><button class="icon-button close-dialog" type="button" aria-label="Close dialog">×</button></div>
       <div class="form-grid">
+        <label id="provider-preset-row" class="span-two">Quick setup<div class="preset-picker"><img id="provider-preset-icon" class="preset-icon" src="" alt="" hidden><select id="provider-preset" aria-label="Provider preset"><option value="">Custom endpoint</option></select></div><small id="provider-preset-note">Choose a known gateway to fill its base URL and wire format. You can edit the values after.</small></label>
         <label>Display name<input name="name" required maxlength="80" placeholder="e.g. OpenAI primary"></label>
         <label>Wire format<select name="format"><option value="open_ai">OpenAI-compatible</option><option value="anthropic">Anthropic Messages</option></select></label>
         <label class="span-two">Base URL<input name="base_url" type="url" required placeholder="https://api.example.com/v1"><small>Use HTTPS for remote providers. Credentials in URLs are rejected.</small></label>
@@ -350,6 +355,16 @@
       <div id="client-key-form-error" class="form-error" role="alert"></div>
       <div class="dialog-actions"><button class="button button-quiet close-client-key-dialog" type="button">Cancel</button><button class="button button-primary" type="submit">Create key</button></div>
     </form>
+  </dialog>
+  <dialog id="command-palette" class="command-palette" aria-labelledby="command-palette-title">
+    <div class="command-palette-panel">
+      <div class="command-palette-head">
+        <h2 id="command-palette-title" class="sr-only">Command palette</h2>
+        <input id="command-palette-input" type="search" autocomplete="off" spellcheck="false" placeholder="Jump to a section or action…" aria-label="Command palette search">
+      </div>
+      <ul id="command-palette-list" class="command-palette-list" role="listbox" aria-label="Commands"></ul>
+      <p class="command-palette-hint"><kbd>↑</kbd><kbd>↓</kbd> navigate · <kbd>Enter</kbd> open · <kbd>Esc</kbd> close</p>
+    </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/assets/request-playground.js" defer></script>
