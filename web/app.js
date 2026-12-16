@@ -130,6 +130,22 @@
   }
 
   const shell = $('.shell');
+  const themeToggle = $('#theme-toggle');
+  function applyTheme(theme, persist = false) {
+    document.documentElement.dataset.theme = theme;
+    if (themeToggle) {
+      const next = theme === 'dark' ? 'light' : 'dark';
+      themeToggle.setAttribute('aria-label', `Switch to ${next} mode`);
+      themeToggle.title = `Switch to ${next} mode`;
+    }
+    if (persist) {
+      try { localStorage.setItem('d-router-theme', theme); } catch {}
+    }
+  }
+  applyTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+  themeToggle?.addEventListener('click', () => {
+    applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', true);
+  });
   const sidebarToggle = $('#sidebar-toggle');
   const navLinks = [...document.querySelectorAll('.nav-link')];
   const routeNavigation = window.DRouterNavigation;
@@ -140,6 +156,24 @@
   const commandPaletteList = $('#command-palette-list');
   const commandPaletteTrigger = $('#command-palette-trigger');
   let currentPage = 'overview';
+  const pageMeta = {
+    overview: { title: 'Overview', description: 'Gateway health, endpoint, and routing at a glance.' },
+    models: { title: 'Model catalog', description: 'Every public model route and the upstream path behind it.' },
+    connect: { title: 'Client setup', description: 'Copy a ready-to-use endpoint and starter request.' },
+    playground: { title: 'Playground', description: 'Send one request through an active route.' },
+    analytics: { title: 'Usage & analytics', description: 'Persistent local request, token, and cost history.' },
+    latency: { title: 'Latency insights', description: 'Observed provider speed and success rate.' },
+    budget: { title: 'Cost & budget', description: 'Estimated monthly spend against your local limit.' },
+    'provider-caps': { title: 'Provider caps', description: 'Monthly spending guardrails per provider lane.' },
+    alerts: { title: 'Alerts', description: 'Quota, budget, and availability signals from local data.' },
+    'alert-delivery': { title: 'Webhook delivery', description: 'Send alert batches to a destination you control.' },
+    combos: { title: 'Model combos', description: 'Named routes with fallback, rotation, strict, or Fusion.' },
+    providers: { title: 'Providers', description: 'Connect upstream APIs and map their models.' },
+    quota: { title: 'Quota tracker', description: 'Observed routing windows and temporary cooldowns.' },
+    'api-keys': { title: 'API keys', description: 'Client credentials with model, account, endpoint, and rate scopes.' },
+    traffic: { title: 'Request log', description: 'Metadata-only traces for recent gateway traffic.' },
+    settings: { title: 'Settings', description: 'Routing, cleanup, timeout, and request limits.' },
+  };
 
   const commandPaletteActions = [
     { label: 'Add provider', hint: 'Providers', run: () => $('#add-provider-top')?.click() || $('#add-provider-inline')?.click() },
@@ -242,6 +276,13 @@
     }
   }
 
+  $('#nav-scrim')?.addEventListener('click', () => setSidebarCollapsed(true, true));
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && window.matchMedia('(max-width: 820px)').matches && !shell.classList.contains('sidebar-collapsed')) {
+      setSidebarCollapsed(true, true);
+    }
+  });
+
   let sidebarInitiallyCollapsed = window.matchMedia('(max-width: 820px)').matches;
   try {
     const storedSidebarState = localStorage.getItem(sidebarStorageKey);
@@ -258,7 +299,20 @@
       else item.removeAttribute('aria-current');
     });
     const label = link.querySelector('.nav-text')?.textContent;
-    if (label) $('.crumb strong').textContent = label;
+    if (label) {
+      const crumb = $('.crumb strong');
+      if (crumb) crumb.textContent = label;
+    }
+    const path = new URL(link.href, location.origin).pathname;
+    const page = routeNavigation.pageForPath(path);
+    const meta = pageMeta[page] || { title: label || 'D-router', description: '' };
+    const pageTitle = $('#page-title');
+    if (pageTitle) pageTitle.textContent = meta.title;
+    const pageDescription = $('#page-description');
+    if (pageDescription) pageDescription.textContent = meta.description;
+    const pageIcon = $('#page-icon');
+    const icon = link.querySelector('.nav-icon');
+    if (pageIcon && icon) pageIcon.innerHTML = icon.outerHTML;
   }
 
   function renderRoute(pathname, { push = false, focus = false } = {}) {
@@ -269,7 +323,7 @@
     currentPage = page;
     pageSections.forEach((section) => { section.hidden = section.dataset.page !== page; });
     setActiveNav(navLinks.find((link) => new URL(link.href, location.origin).pathname === path));
-    document.title = `${$('.crumb strong').textContent} · D-router`;
+    document.title = `${$('#page-title')?.textContent || $('.crumb strong')?.textContent || 'D-router'} · D-router`;
     if (focus) {
       window.scrollTo(0, 0);
       $('#main-content').focus({ preventScroll: true });
@@ -371,7 +425,7 @@
       <div class="provider-models">${models || '<span class="model-chip">no models</span>'}</div>
       <div class="tier-cell"><span class="tier-mark ${tier}"></span>${tier} · priority ${Number(provider.priority || 0)}</div>
       <div class="provider-status ${statusClass}" title="${escapeHtml(statusTitle)}"><span>${escapeHtml(statusText)}</span>${quotaMarkup(provider.quota_status)}</div>
-      <div class="provider-actions"><button class="mini-button edit-provider" type="button" data-id="${escapeHtml(provider.id)}">Edit</button>${provider.oauth_configured ? `<button class="mini-button authorize-provider" type="button" data-id="${escapeHtml(provider.id)}">${provider.oauth_enabled ? 'Reconnect' : 'Authorize'}</button>` : ''}<button class="mini-button manage-accounts" type="button" data-id="${escapeHtml(provider.id)}">Accounts · ${(provider.accounts || []).length}</button>${provider.format === 'open_ai' ? `<button class="mini-button discover-models" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Discover models for ${escapeHtml(provider.name)}">Discover</button>` : ''}<button class="mini-button test-provider" type="button" data-id="${escapeHtml(provider.id)}">Test</button><button class="mini-button danger remove-provider" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Remove ${escapeHtml(provider.name)}">Remove</button></div>
+      <div class="provider-actions"><button class="mini-button edit-provider" type="button" data-id="${escapeHtml(provider.id)}">Edit</button><button class="mini-button add-provider-model" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Add a custom model to ${escapeHtml(provider.name)}">+ Model</button>${provider.oauth_configured ? `<button class="mini-button authorize-provider" type="button" data-id="${escapeHtml(provider.id)}">${provider.oauth_enabled ? 'Reconnect' : 'Authorize'}</button>` : ''}<button class="mini-button manage-accounts" type="button" data-id="${escapeHtml(provider.id)}">Accounts · ${(provider.accounts || []).length}</button>${provider.format === 'open_ai' ? `<button class="mini-button discover-models" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Discover models for ${escapeHtml(provider.name)}">Discover</button>` : ''}<button class="mini-button test-provider" type="button" data-id="${escapeHtml(provider.id)}">Test</button><button class="mini-button danger remove-provider" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Remove ${escapeHtml(provider.name)}">Remove</button></div>
     </article>`;
   }
 
@@ -710,6 +764,15 @@
     providersReady = true;
     renderAlerts();
     list.querySelectorAll('.edit-provider').forEach((button) => button.addEventListener('click', () => openDialog(providersCache.find((provider) => provider.id === button.dataset.id))));
+    list.querySelectorAll('.add-provider-model').forEach((button) => button.addEventListener('click', () => {
+      const provider = providersCache.find((item) => item.id === button.dataset.id);
+      openDialog(provider);
+      setTimeout(() => {
+        const row = addModelMappingRow({ capabilities: [] }, true);
+        row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }, 80);
+    }));
+
     list.querySelectorAll('.test-provider').forEach((button) => button.addEventListener('click', () => testProvider(button.dataset.id, button)));
     list.querySelectorAll('.discover-models').forEach((button) => button.addEventListener('click', () => discoverProviderModels(button.dataset.id, button)));
     list.querySelectorAll('.authorize-provider').forEach((button) => button.addEventListener('click', () => authorizeProvider(button.dataset.id, button)));
@@ -1707,6 +1770,97 @@
     return `${model.alias}=${model.upstream}${declaration}`;
   }
 
+  const modelCapabilityOptions = [
+    { value: 'tools', label: 'Tools', hint: 'Function / tool calling' },
+    { value: 'streaming', label: 'Streaming', hint: 'Server-sent event streaming' },
+    { value: 'structured_output', label: 'Structured', hint: 'JSON object or JSON schema output' },
+    { value: 'embeddings', label: 'Embeddings', hint: 'Embedding endpoint support' },
+    { value: 'images', label: 'Vision', hint: 'Image input support' },
+    { value: 'reasoning_continuity', label: 'Reasoning', hint: 'Reasoning metadata continuity' },
+    { value: 'text_to_speech', label: 'TTS', hint: 'POST /v1/audio/speech' },
+    { value: 'speech_to_text', label: 'STT', hint: 'POST /v1/audio/transcriptions' },
+  ];
+
+  function modelCapabilityMarkup(model = {}) {
+    const declared = Array.isArray(model.capabilities);
+    const selected = new Set(declared ? model.capabilities : []);
+    const unknown = !declared;
+    const pills = modelCapabilityOptions.map((capability) => `
+      <label class="capability-pill" title="${escapeHtml(capability.hint)}">
+        <input type="checkbox" value="${capability.value}"${selected.has(capability.value) ? ' checked' : ''}>
+        <span>${capability.label}</span>
+      </label>`).join('');
+    return `
+      <div class="capability-pills" role="group" aria-label="Declared model capabilities">
+        <label class="capability-pill capability-unknown" title="No capability declaration. D-router uses this mapping as a fallback.">
+          <input class="model-unknown" type="checkbox" value="__unknown"${unknown ? ' checked' : ''}>
+          <span>Unknown</span>
+        </label>
+        ${pills}
+      </div>`;
+  }
+
+  function addModelMappingRow(model = { capabilities: [] }, focus = false) {
+    const rows = $('#model-mapping-rows');
+    if (!rows) return null;
+    const row = document.createElement('div');
+    row.className = 'model-mapping-row';
+    row.innerHTML = `
+      <div class="model-row-top">
+        <span class="model-row-number">01</span>
+        <span class="model-row-title">Model route</span>
+        <button class="icon-button remove-model-row" type="button" aria-label="Remove this model">×</button>
+      </div>
+      <div class="model-mapping-grid">
+        <label>Public alias<input class="model-alias-input" maxlength="80" autocomplete="off" placeholder="e.g. my-model" value="${escapeHtml(model.alias || '')}"></label>
+        <label>Upstream model ID<input class="model-upstream-input" maxlength="200" autocomplete="off" placeholder="e.g. gemini-2.5-flash" value="${escapeHtml(model.upstream || '')}"></label>
+        <label>Max output tokens <span class="optional">OPTIONAL</span><input class="model-max-output" type="number" min="1" step="1" inputmode="numeric" placeholder="e.g. 8192" value="${Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0 ? model.max_output_tokens : ''}"></label>
+      </div>
+      ${modelCapabilityMarkup(model)}`;
+    rows.append(row);
+    syncModelMappings();
+    if (focus) row.querySelector('.model-alias-input')?.focus();
+    return row;
+  }
+
+  function renderModelMappingRows(models = []) {
+    const rows = $('#model-mapping-rows');
+    if (!rows) return;
+    rows.innerHTML = '';
+    (Array.isArray(models) ? models : []).forEach((model) => addModelMappingRow(model));
+    syncModelMappings();
+  }
+
+  function syncModelMappings() {
+    const rows = $('#model-mapping-rows');
+    const hidden = $('#model-mappings-value');
+    if (!rows || !hidden) return;
+    const models = [...rows.querySelectorAll('.model-mapping-row')].map((row) => {
+      const alias = row.querySelector('.model-alias-input').value.trim();
+      const upstream = row.querySelector('.model-upstream-input').value.trim();
+      if (!alias && !upstream) return null;
+      const model = { alias, upstream };
+      if (!row.querySelector('.model-unknown')?.checked) {
+        model.capabilities = [...row.querySelectorAll('.capability-pills input:not(.model-unknown)')]
+          .filter((input) => input.checked)
+          .map((input) => input.value);
+      }
+      const maxOutput = Number(row.querySelector('.model-max-output').value);
+      if (Number.isSafeInteger(maxOutput) && maxOutput > 0) model.max_output_tokens = maxOutput;
+      return model;
+    }).filter(Boolean);
+    hidden.value = models.map(formatModelMapping).join('\n');
+    const empty = $('#model-mapping-empty');
+    if (empty) empty.hidden = rows.querySelectorAll('.model-mapping-row').length > 0;
+    [...rows.querySelectorAll('.model-mapping-row')].forEach((row, index) => {
+      const number = row.querySelector('.model-row-number');
+      if (number) number.textContent = String(index + 1).padStart(2, '0');
+      const alias = row.querySelector('.model-alias-input').value.trim();
+      const title = row.querySelector('.model-row-title');
+      if (title) title.textContent = alias || 'Model route';
+    });
+  }
+
   const PROVIDER_PRESET_NOTE = 'Choose a known gateway to fill its base URL and wire format. You can edit the values after.';
   function initProviderPresets() {
     const select = $('#provider-preset');
@@ -1752,7 +1906,7 @@
     form.elements.base_url.value = provider?.base_url || '';
     form.elements.format.value = provider?.format || 'open_ai';
     form.elements.tier.value = provider?.tier || 'subscription';
-    form.elements.models.value = (provider?.models || []).map(formatModelMapping).join('\n');
+    renderModelMappingRows(provider?.models || []);
     const authModes = provider?.auth?.modes;
     form.elements.auth_modes.value = !provider?.auth ? 'legacy' : (authModes.length === 0 ? 'none' : authModes.join(','));
     form.elements.auth_placement.value = provider?.auth?.placement || 'default';
@@ -1764,6 +1918,29 @@
     form.elements.name.focus();
   }
   function optional(value) { const trimmed = String(value || '').trim(); return trimmed ? trimmed : null; }
+
+  $('#add-model-row')?.addEventListener('click', () => addModelMappingRow({ capabilities: [] }, true));
+  $('#model-mapping-rows')?.addEventListener('click', (event) => {
+    const remove = event.target.closest('.remove-model-row');
+    if (!remove) return;
+    remove.closest('.model-mapping-row')?.remove();
+    syncModelMappings();
+  });
+  $('#model-mapping-rows')?.addEventListener('input', syncModelMappings);
+  $('#model-mapping-rows')?.addEventListener('change', (event) => {
+    const target = event.target;
+    if (target.matches('.model-unknown')) {
+      if (target.checked) {
+        target.closest('.model-mapping-row')?.querySelectorAll('.capability-pills input:not(.model-unknown)').forEach((input) => { input.checked = false; });
+      }
+    } else if (target.matches('.capability-pills input')) {
+      if (target.checked) {
+        const unknown = target.closest('.model-mapping-row')?.querySelector('.model-unknown');
+        if (unknown) unknown.checked = false;
+      }
+    }
+    syncModelMappings();
+  });
 
   async function saveProvider(event) {
     event.preventDefault();

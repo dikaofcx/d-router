@@ -65,6 +65,12 @@ v=0.1.23; a="d-router-v${v}-macos-aarch64.tar.gz"; u="https://github.com/dikaofc
 
 Buka dashboard di `http://127.0.0.1:20128`. Server hanya bind ke loopback secara default. Pada Termux/Linux/macOS, konfigurasi default berada di `$HOME/.config/d-router/config.json` dan database di direktori yang sama; pada Windows tanpa environment `HOME`, keduanya berada di folder launcher sebagai `d-router-config.json` dan `d-router-usage.sqlite`. File konfigurasi di Unix diberi permission `0600`.
 
+### Dashboard
+
+Dashboard disajikan langsung oleh binary Rust dan memakai shell Liquid Glass biru dengan sidebar, header halaman, command palette, dialog, dan tema terang/gelap. Tombol tema menyimpan pilihan di browser; tanpa pilihan tersimpan, tema mengikuti preferensi sistem. Di layar kecil sidebar menjadi drawer dengan scrim, dan tombol menu tetap dapat menutupnya dengan Escape.
+
+Semua data dan aksi dashboard memakai endpoint admin Rust yang sudah ada. Tidak ada aplikasi Next.js atau service frontend terpisah.
+
 Saat dijalankan di terminal interaktif, D-router menampilkan menu CLI untuk melihat status (`s`), membuka dashboard (`d`), memperbarui dari rilis stabil GitHub yang checksum-nya diverifikasi (`u`), atau berhenti dengan graceful shutdown (`q`). Tekan huruf pilihan lalu Enter; pembaruan memerlukan konfirmasi `y` dan hanya berjalan setelah server berhenti. Proses non-interaktif tetap langsung menjalankan server tanpa menunggu input. Atur `D_ROUTER_TUI=0` untuk menonaktifkan menu; `NO_COLOR` mematikan warna, sementara `TERM=dumb` memakai bingkai ASCII. Ctrl+C tetap menghentikan server dengan graceful shutdown.
 
 Untuk mengganti port atau lokasi file, atur environment sebelum menjalankan launcher. Contoh shell Unix:
@@ -113,7 +119,7 @@ Dashboard menyediakan preset provider bawaan untuk OpenAI, Anthropic, Google Gem
 
 Vercel AI Gateway memakai format OpenAI-compatible dengan base URL `https://ai-gateway.vercel.sh/v1` dan API key dari dashboard Vercel. ID model gateway ditulis `provider/model`, misalnya `openai/gpt-4.1`.
 
-Dari dashboard pilih **Add provider**, lalu isi nama, base URL, format wire, tier, dan mapping model. Contoh mapping:
+Dari dashboard pilih **Add provider**, lalu isi nama, base URL, format wire, tier, dan model. Form menyediakan editor model terstruktur: klik **Add custom model** untuk mengisi public alias, upstream model ID, dan batas output; nyalakan hanya capability yang benar-benar didukung. Baris dapat dihapus atau ditambah tanpa mengetik format khusus. Contoh format yang tetap dipakai oleh config JSON dan import:
 
 ```text
 workhorse=gpt-4.1
@@ -125,6 +131,8 @@ notes=whisper-1 | speech_to_text
 ```
 
 Alias publik harus unik di dalam satu provider; spasi di awal dan akhir diabaikan saat validasi.
+
+Di dashboard, editor model menghasilkan format yang sama secara otomatis. Status **Unknown** mempertahankan perilaku fallback lama untuk mapping tanpa deklarasi; mematikan semua pill menghasilkan deklarasi kosong `| -`.
 
 Sisi kiri adalah nama publik yang dipakai client; sisi kanan adalah ID model di provider. Sufiks setelah `|` menyatakan capability yang didukung: `tools`, `streaming`, `structured_output`, `embeddings`, `images`, `reasoning_continuity`, `text_to_speech`, atau `speech_to_text`. Mapping tanpa sufiks dianggap belum diketahui dan tetap menjadi kandidat fallback; `| -` menyatakan daftar capability kosong. Saat request memerlukan capability tertentu, mapping yang mendeklarasikan semuanya dicoba lebih dulu, mapping yang diketahui tidak cocok dilewati, dan mapping tanpa deklarasi tetap dapat dipakai sebagai fallback—kecuali TTS dan STT yang masing-masing mensyaratkan deklarasi eksplisit `text_to_speech` atau `speech_to_text`. Untuk reasoning continuity, aturan lebih ketat: hanya mapping yang secara eksplisit mendeklarasikan `reasoning_continuity` pada provider OpenAI-compatible yang eligible. Deklarasi capability lainnya tidak diverifikasi otomatis terhadap provider. Base URL remote harus HTTPS. Provider dengan tier sama dan prioritas sama dirotasi; urutan fallback adalah **Subscription → Cheap → Free**, kemudian nilai prioritas yang lebih kecil dicoba lebih dulu. Maksimal percobaan dapat diatur di dashboard.
 

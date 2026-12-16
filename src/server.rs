@@ -104,6 +104,7 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(index))
         .route("/{page}", get(dashboard_page))
         .route("/assets/app.css", get(styles))
+        .route("/assets/blue-theme.css", get(blue_theme_styles))
         .route("/assets/app.js", get(script))
         .route("/assets/navigation.js", get(navigation_script))
         .route("/assets/quota-dashboard.js", get(quota_dashboard_script))
@@ -281,6 +282,13 @@ async fn dashboard_page(Path(page): Path<String>) -> Response {
         StatusCode::NOT_FOUND.into_response()
     }
 }
+async fn blue_theme_styles() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../web/blue-theme.css"),
+    )
+}
+
 async fn styles() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
@@ -11169,10 +11177,11 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         let expected = format!(
-            "<div class=\"rail-version\">D-ROUTER <span>{}</span>",
+            "<div class=\"rail-version\"><span>LOCAL INSTANCE</span><b>v{}</b>",
             env!("CARGO_PKG_VERSION")
         );
         assert!(body.contains(&expected));
+        assert!(body.contains(&format!("v{} · local gateway", env!("CARGO_PKG_VERSION"))));
         assert!(!body.contains("__D_ROUTER_VERSION__"));
     }
 
