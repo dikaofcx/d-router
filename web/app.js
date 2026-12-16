@@ -2,6 +2,7 @@
   const $ = (selector) => document.querySelector(selector);
   const dialog = $('#provider-dialog');
   const form = $('#provider-form');
+  const deviceOAuthDialog = $('#oauth-device-dialog');
   const modelDialog = $('#model-dialog');
   const modelForm = $('#model-form');
   const comboDialog = $('#combo-dialog');
@@ -9,6 +10,7 @@
   const comboTargetEditor = $('#combo-target-editor');
   const accountDialog = $('#account-dialog');
   const accountForm = $('#account-form');
+  let activeDeviceOAuthFlow = null;
   const toastEl = $('#toast');
   let toastTimer;
   let adminTokenPrompt = null;
@@ -34,12 +36,26 @@
   const expandedTraceIds = new Set();
   const clientKeyDialog = $('#client-key-dialog');
   const clientKeyForm = $('#client-key-form');
+  const clientKeyModelsDialog = $('#client-key-models-dialog');
+  const clientKeyModelsForm = $('#client-key-models-form');
   let clientKeysCache = [];
   let createdClientKeyId = null;
+  let editingClientKeyId = null;
   let playgroundRequestInFlight = false;
   const alertPreferencesKey = 'd-router-alert-preferences-v1';
   const alertAcknowledgementsKey = 'd-router-alert-acknowledgements-v1';
   const defaultAlertPreferences = { quotaRemainingPercent: 20, budgetWarningPercent: 80, costSpikeMultiplier: 2 };
+  const clientApiEndpoints = [
+    { value: 'models_read', label: 'Model catalog · GET /v1/models' },
+    { value: 'chat_completions', label: 'Chat Completions · POST /v1/chat/completions' },
+    { value: 'legacy_completions', label: 'Legacy Completions · POST /v1/completions' },
+    { value: 'responses', label: 'Responses · POST /v1/responses' },
+    { value: 'anthropic_messages', label: 'Anthropic Messages · POST /v1/messages' },
+    { value: 'embeddings', label: 'Embeddings · POST /v1/embeddings' },
+    { value: 'audio_speech', label: 'Text-to-speech · POST /v1/audio/speech' },
+    { value: 'web_search', label: 'Web Search · POST /v1/search' },
+    { value: 'web_fetch', label: 'Web Fetch · POST /v1/web/fetch' },
+  ];
 
   function readAlertPreferences() {
     try {
@@ -115,11 +131,14 @@
   const shell = $('.shell');
   const sidebarToggle = $('#sidebar-toggle');
   const navLinks = [...document.querySelectorAll('.nav-link')];
+  const routeNavigation = window.DRouterNavigation;
+  const pageSections = [...document.querySelectorAll('[data-page]')];
+  const sidebarStorageKey = 'd-router-sidebar-collapsed';
   const commandPalette = $('#command-palette');
   const commandPaletteInput = $('#command-palette-input');
   const commandPaletteList = $('#command-palette-list');
   const commandPaletteTrigger = $('#command-palette-trigger');
-  const sidebarStorageKey = 'd-router-sidebar-collapsed';
+  let currentPage = 'overview';
 
   const commandPaletteActions = [
     { label: 'Add provider', hint: 'Providers', run: () => $('#add-provider-top')?.click() || $('#add-provider-inline')?.click() },
@@ -230,15 +249,57 @@
   setSidebarCollapsed(sidebarInitiallyCollapsed);
 
   function setActiveNav(link) {
+    if (!link) return;
     navLinks.forEach((item) => {
       const active = item === link;
       item.classList.toggle('active', active);
-      if (active) item.setAttribute('aria-current', 'location');
+      if (active) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
     const label = link.querySelector('.nav-text')?.textContent;
     if (label) $('.crumb strong').textContent = label;
   }
+
+  function renderRoute(pathname, { push = false, focus = false } = {}) {
+    const page = routeNavigation.pageForPath(pathname);
+    if (!page) return false;
+    const path = routeNavigation.pathForPage(page);
+    if (push && location.pathname !== path) history.pushState({ page }, '', path);
+    currentPage = page;
+    pageSections.forEach((section) => { section.hidden = section.dataset.page !== page; });
+    setActiveNav(navLinks.find((link) => new URL(link.href, location.origin).pathname === path));
+    document.title = `${$('.crumb strong').textContent} · D-router`;
+    if (focus) {
+      window.scrollTo(0, 0);
+      $('#main-content').focus({ preventScroll: true });
+    }
+    if (page === 'latency') loadLatency().catch((error) => toast(error.message));
+    if (window.matchMedia('(max-width: 600px)').matches && !shell.classList.contains('sidebar-collapsed')) {
+      setSidebarCollapsed(true, true);
+    }
+    return true;
+  }
+
+  function canonicalInitialPath() {
+    const legacyPath = location.pathname === '/' ? routeNavigation.pathForLegacyHash(location.hash) : null;
+    const requestedPath = legacyPath || (routeNavigation.pageForPath(location.pathname) ? location.pathname : '/overview');
+    const page = routeNavigation.pageForPath(requestedPath);
+    return routeNavigation.pathForPage(page || 'overview');
+  }
+
+  const initialPath = canonicalInitialPath();
+  if (location.pathname !== initialPath || location.hash) history.replaceState({ page: routeNavigation.pageForPath(initialPath) }, '', initialPath);
+  renderRoute(initialPath);
+
+  document.addEventListener('click', (event) => {
+    const link = event.target.closest('a[href]');
+    if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || (link.target && link.target !== '_self')) return;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || !routeNavigation.pageForPath(url.pathname)) return;
+    event.preventDefault();
+    renderRoute(url.pathname, { push: true, focus: true });
+  });
+  window.addEventListener('popstate', () => renderRoute(location.pathname, { focus: true }));
 
   sidebarToggle.addEventListener('click', () => {
     setSidebarCollapsed(!shell.classList.contains('sidebar-collapsed'), true);
@@ -284,21 +345,19 @@
     setMetric('#uptime', formatUptime(data.uptime_seconds));
     $('#compact-setting').checked = Boolean(data.compact_tool_output);
     $('#command-aware-setting').checked = Boolean(data.command_aware_tool_output);
-    $('#caveman-setting').checked = Boolean(data.caveman_enabled);
-    $('#ponytail-setting').value = String(data.ponytail_mode || 'off');
-    $('#headroom-setting').value = String(data.headroom_url || '');
     $('#attempts-setting').value = String(data.max_attempts || 4);
+    $('#request-timeout-setting').value = String(data.request_timeout_seconds || 300);
     $('#nav-provider-count').textContent = String(data.provider_count || 0);
     renderCleanupDependency();
   }
 
   function providerMarkup(provider) {
     const tier = escapeHtml(provider.tier);
-    const format = provider.format === 'anthropic' ? 'Anthropic Messages' : 'OpenAI-compatible';
+    const format = provider.format === 'anthropic' ? 'Anthropic Messages' : (provider.format === 'ollama' ? 'Ollama native' : 'OpenAI-compatible');
     const models = (provider.models || []).map((m) => `<span class="model-chip" title="${escapeHtml(m.alias)} → ${escapeHtml(m.upstream)}">${escapeHtml(m.alias)}</span>`).join('');
     const initials = escapeHtml((provider.name || 'P').slice(0, 1).toUpperCase());
-  const preset = (window.DRouterProviderPresets?.PROVIDER_PRESETS || []).find((item) => item.baseUrl === provider.base_url);
-  const avatar = preset?.icon ? `<img class="provider-avatar provider-avatar-icon" src="${escapeHtml(preset.icon)}" alt="" loading="lazy">` : `<span class="provider-avatar">${initials}</span>`;
+    const preset = (window.DRouterProviderPresets?.PROVIDER_PRESETS || []).find((item) => item.baseUrl === provider.base_url);
+    const avatar = preset?.icon ? `<img class="provider-avatar provider-avatar-icon" src="${escapeHtml(preset.icon)}" alt="" loading="lazy">` : `<span class="provider-avatar">${initials}</span>`;
     const configuredAuth = provider.has_api_key || provider.oauth_enabled || provider.oauth_configured;
     const authLabel = provider.oauth_enabled ? 'OAuth credentials set' : (provider.oauth_configured ? 'OAuth setup saved' : (provider.has_api_key ? 'credentials set' : 'no auth configured'));
     const cooldown = Number(provider.cooldown_remaining_seconds || 0);
@@ -311,7 +370,7 @@
       <div class="provider-models">${models || '<span class="model-chip">no models</span>'}</div>
       <div class="tier-cell"><span class="tier-mark ${tier}"></span>${tier} · priority ${Number(provider.priority || 0)}</div>
       <div class="provider-status ${statusClass}" title="${escapeHtml(statusTitle)}"><span>${escapeHtml(statusText)}</span>${quotaMarkup(provider.quota_status)}</div>
-      <div class="provider-actions"><button class="mini-button edit-provider" type="button" data-id="${escapeHtml(provider.id)}">Edit</button>${provider.oauth_configured ? `<button class="mini-button authorize-provider" type="button" data-id="${escapeHtml(provider.id)}">${provider.oauth_enabled ? 'Reconnect' : 'Authorize'}</button>` : ''}<button class="mini-button manage-accounts" type="button" data-id="${escapeHtml(provider.id)}">Accounts · ${(provider.accounts || []).length}</button>${provider.format !== 'anthropic' ? `<button class="mini-button discover-models" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Discover models for ${escapeHtml(provider.name)}">Discover</button>` : ''}<button class="mini-button test-provider" type="button" data-id="${escapeHtml(provider.id)}">Test</button><button class="mini-button danger remove-provider" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Remove ${escapeHtml(provider.name)}">Remove</button></div>
+      <div class="provider-actions"><button class="mini-button edit-provider" type="button" data-id="${escapeHtml(provider.id)}">Edit</button>${provider.oauth_configured ? `<button class="mini-button authorize-provider" type="button" data-id="${escapeHtml(provider.id)}">${provider.oauth_enabled ? 'Reconnect' : 'Authorize'}</button>` : ''}<button class="mini-button manage-accounts" type="button" data-id="${escapeHtml(provider.id)}">Accounts · ${(provider.accounts || []).length}</button>${provider.format === 'open_ai' ? `<button class="mini-button discover-models" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Discover models for ${escapeHtml(provider.name)}">Discover</button>` : ''}<button class="mini-button test-provider" type="button" data-id="${escapeHtml(provider.id)}">Test</button><button class="mini-button danger remove-provider" type="button" data-id="${escapeHtml(provider.id)}" aria-label="Remove ${escapeHtml(provider.name)}">Remove</button></div>
     </article>`;
   }
 
@@ -660,14 +719,21 @@
   function targetLabel(target) {
     const provider = providersCache.find((item) => item.id === target.provider_id);
     if (!provider) return `Missing provider · ${target.model_alias}`;
-    return `${provider.name}${provider.enabled ? '' : ' (disabled)'} · ${target.model_alias}`;
+    const targetState = target.enabled === false ? ' (paused)' : '';
+    return `${provider.name}${provider.enabled ? '' : ' (provider disabled)'}${targetState} · ${target.model_alias}`;
   }
 
   function comboMarkup(combo) {
-    const targets = combo.targets.map((target, index) => `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
-    const strategyLabel = combo.strategy === 'round_robin' ? 'round-robin start rotation' : 'sequential fallback';
+    const enabledTargets = combo.targets.filter((target) => target.enabled !== false).length;
+    const targets = combo.targets.map((target, index) => `<li class="${target.enabled === false ? 'paused-target' : ''}"><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span>${escapeHtml(targetLabel(target))}</span></li>`).join('');
+    const strategyLabel = combo.strategy === 'round_robin'
+      ? `round-robin · ${Number(combo.sticky_limit) || 1} request${Number(combo.sticky_limit) === 1 ? '' : 's'} per starting target`
+      : combo.strategy === 'smart' ? 'smart · recent performance'
+        : combo.strategy === 'session_sticky' ? 'session sticky · last successful target'
+          : combo.strategy === 'strict' ? 'strict · first target only'
+            : combo.strategy === 'fusion' ? 'fusion · parallel panel + judge' : 'sequential fallback';
     return `<article class="combo-row" data-id="${escapeHtml(combo.id)}">
-      <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${combo.targets.length} targets · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
+      <div class="combo-row-head"><div><strong>${escapeHtml(combo.name)}</strong><small>${enabledTargets}/${combo.targets.length} targets enabled · ${strategyLabel}</small></div><div class="combo-actions"><button class="mini-button edit-combo" type="button" data-id="${escapeHtml(combo.id)}">Edit</button><button class="mini-button danger remove-combo" type="button" data-id="${escapeHtml(combo.id)}" aria-label="Delete combo ${escapeHtml(combo.name)}">Delete</button></div></div>
       <ol class="combo-sequence">${targets}</ol>
     </article>`;
   }
@@ -703,6 +769,8 @@
       row.querySelector('.move-target-up').disabled = index === 0;
       row.querySelector('.move-target-down').disabled = index === rows.length - 1;
       row.querySelector('.remove-target').setAttribute('aria-label', `Remove fallback target ${index + 1}`);
+      row.querySelector('.combo-target-enabled').setAttribute('aria-label', `Enable combo target ${index + 1}`);
+      row.classList.toggle('paused-target-row', !row.querySelector('.combo-target-enabled').checked);
     });
     $('#add-combo-target').disabled = rows.length >= 12;
     renderComboPreview();
@@ -710,26 +778,56 @@
 
   function renderComboPreview() {
     const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
-    const targets = rows.map((row) => {
-      try { return JSON.parse(row.querySelector('select').value); } catch { return null; }
-    }).filter(Boolean).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
+    const targets = rows.map((row, index) => {
+      try {
+        const [provider_id, model_alias] = JSON.parse(row.querySelector('select').value);
+        return { provider_id, model_alias, enabled: row.querySelector('.combo-target-enabled').checked, position: index + 1 };
+      } catch { return null; }
+    }).filter(Boolean);
     const strategy = $('#combo-strategy').value;
+    const stickyLimit = Math.min(1000, Math.max(1, Number($('#combo-sticky-limit').value) || 1));
     const attempts = Math.max(1, Number($('#attempts-setting').value) || 4);
-    const previewTargets = targets.slice(0, attempts);
-    $('#combo-preview-cap').textContent = `${previewTargets.length} of ${targets.length} selected target${targets.length === 1 ? '' : 's'} · max ${attempts} attempts`;
+    const enabledTargets = targets.filter((target) => target.enabled);
+    const fusionJudgeTarget = enabledTargets[enabledTargets.length - 1] || null;
+    const previewTargets = strategy === 'strict'
+      ? targets.slice(0, 1)
+      : strategy === 'fusion'
+        ? (enabledTargets.length > attempts
+          ? enabledTargets.slice(0, Math.max(0, attempts - 1)).concat(fusionJudgeTarget ? [fusionJudgeTarget] : [])
+          : enabledTargets)
+        : enabledTargets.slice(0, attempts);
+    const attemptLabel = strategy === 'strict' ? 'strict · first target only' : strategy === 'fusion' ? `max ${attempts} slots · panel + judge` : `max ${attempts} attempts`;
+    const pausedCount = targets.filter((target) => !target.enabled).length;
+    const routableCount = strategy === 'strict' ? Number(Boolean(targets[0]?.enabled)) : enabledTargets.length;
+    $('#combo-preview-cap').textContent = `${routableCount} enabled · ${targets.length} configured${pausedCount ? ` · ${pausedCount} paused` : ''} · ${attemptLabel}`;
     $('#combo-preview-steps').innerHTML = previewTargets.length
       ? previewTargets.map((target, index) => {
         const provider = providersCache.find((item) => item.id === target.provider_id);
-        const unavailable = !provider || !provider.enabled;
+        const unavailable = !target.enabled || !provider || !provider.enabled;
         const cooldown = Number(provider?.cooldown_remaining_seconds || 0);
-        const label = `${provider?.name || 'Missing provider'} · ${target.model_alias}${unavailable ? ' · disabled / missing' : (cooldown > 0 ? ` · cooling ${cooldown}s` : '')}`;
-        return `<li><span class="target-number">${String(index + 1).padStart(2, '0')}</span><span class="${unavailable || cooldown > 0 ? 'preview-warning' : ''}">${escapeHtml(label)}</span></li>`;
+        const status = !target.enabled ? 'paused' : !provider ? 'missing provider' : !provider.enabled ? 'provider disabled' : cooldown > 0 ? `cooling ${cooldown}s` : '';
+        const label = `${provider?.name || 'Missing provider'} · ${target.model_alias}${status ? ` · ${status}` : ''}`;
+        const role = strategy === 'fusion' ? (target === fusionJudgeTarget ? 'judge' : 'panel') : '';
+        const roleLabel = role ? ` · ${role}` : '';
+        return `<li><span class="target-number">${String(target.position).padStart(2, '0')}</span><span class="${unavailable || cooldown > 0 ? 'preview-warning' : ''}">${escapeHtml(label)}${roleLabel ? `<small>${escapeHtml(roleLabel)}</small>` : ''}</span></li>`;
       }).join('')
-      : '<li>Choose provider/model targets to preview the route.</li>';
+      : '<li>No enabled target can be previewed. The combo will not route requests.</li>';
     const strategyNote = strategy === 'round_robin'
-      ? 'This preview starts at target 1; later requests rotate the starting target before falling through.'
-      : 'Each request starts at target 1 and follows the listed order.';
-    const runtimeNote = 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
+      ? `This preview starts at target 1 and holds each starting target for ${stickyLimit} request${stickyLimit === 1 ? '' : 's'} before rotating. If a target errors, normal fallback continues to the remaining targets in that same request.`
+      : strategy === 'smart'
+        ? 'This preview shows configured candidates. At runtime, smart routing ranks targets by seven-day success history, then successful-response p95 latency; without recent data it keeps this order.'
+        : strategy === 'session_sticky'
+          ? 'This preview shows configured candidates. At runtime, requests with the same X-D-Router-Session-ID prefer that session’s last successful provider/model; failures clear the preference and fall through to remaining targets.'
+        : strategy === 'strict'
+          ? 'Strict uses only target 1 and never switches to another provider/model. If target 1 is paused, it returns unavailable and does not promote target 2. Eligible accounts belonging to that provider may still be tried.'
+        : strategy === 'fusion'
+            ? 'Fusion runs enabled targets except the last enabled target in parallel as panels, then sends their results to that last enabled target as judge. It requires two enabled panels plus one enabled judge. Majority quorum uses a 150 ms grace window; if the judge fails, the first successful panel answer is used.'
+          : 'Each request starts at target 1 and follows the listed order.';
+    const runtimeNote = strategy === 'fusion'
+      ? `Fusion accepts only non-streaming text chat without tools, images, structured output, Anthropic Messages, or embeddings. One request can make several provider calls and increase cost. Runtime may skip disabled or cooling providers; this preview does not test upstream availability.${attempts < 3 ? ' Maximum provider attempts must be at least 3 for two panel calls plus the judge.' : ''}`
+      : strategy === 'session_sticky'
+        ? 'Session IDs are keyed before storage (never kept in plaintext); state is memory-only, expires after 2 hours, and is capped at 5,000 sessions. Without the session header, routing follows the configured order.'
+        : 'Runtime may skip disabled or cooling providers; this preview does not test upstream availability.';
     $('#combo-preview-note').textContent = `${strategyNote} ${runtimeNote}`;
   }
 
@@ -739,20 +837,26 @@
     const status = $('#command-aware-dependency');
     status.textContent = cleanupEnabled
       ? (commandAwareEnabled
-        ? 'Active when RTK receives eligible tool output; failures, unknown commands and unrecognized formats stay unchanged.'
-        : 'RTK is on, but command-aware filters and output detection are off.')
+        ? 'Active for eligible tool output. If matching call metadata is missing, selected formats can be detected from the first 1 KiB (up to 10 MiB total); full validation still applies. Unknown formats get no extra filter; base blank-line cleanup may still run.'
+        : 'Cleanup is on, but command-aware filters are off.')
       : (commandAwareEnabled
-        ? 'Saved as on, but paused: command-aware filters run only while RTK compression is enabled.'
-        : 'Command-aware filters run only while RTK compression is enabled.');
+        ? 'Saved as on, but paused: command-aware filters run only while tool output cleanup is enabled.'
+        : 'Command-aware filters run only while tool output cleanup is enabled.');
     status.classList.toggle('dependency-active', cleanupEnabled && commandAwareEnabled);
   }
 
   function addComboTargetRow(target = null) {
     const row = document.createElement('li');
     row.className = 'combo-target-row';
-    row.innerHTML = `<span class="target-number"></span><select class="combo-target-select" required>${targetOptionMarkup(target)}</select><div class="target-row-actions"><button class="mini-button move-target-up" type="button" aria-label="Move target up">↑</button><button class="mini-button move-target-down" type="button" aria-label="Move target down">↓</button><button class="mini-button danger remove-target" type="button" aria-label="Remove target">×</button></div>`;
+    row.innerHTML = `<span class="target-number"></span><select class="combo-target-select" required>${targetOptionMarkup(target)}</select><label class="combo-target-toggle"><input class="combo-target-enabled" type="checkbox"${target?.enabled === false ? '' : ' checked'}><span>Enabled</span></label><div class="target-row-actions"><button class="mini-button move-target-up" type="button" aria-label="Move target up">↑</button><button class="mini-button move-target-down" type="button" aria-label="Move target down">↓</button><button class="mini-button danger remove-target" type="button" aria-label="Remove target">×</button></div>`;
+    row.querySelector('.combo-target-select').addEventListener('change', updateComboTargetControls);
+    row.querySelector('.combo-target-enabled').addEventListener('change', updateComboTargetControls);
     comboTargetEditor.append(row);
     updateComboTargetControls();
+  }
+
+  function syncComboStickyLimitVisibility() {
+    $('#combo-sticky-limit-row').hidden = $('#combo-strategy').value !== 'round_robin';
   }
 
   function openComboDialog(combo = null) {
@@ -760,8 +864,10 @@
     $('#combo-dialog-title').textContent = combo ? 'Edit model combo' : 'Create a model combo';
     $('#combo-name').value = combo?.name || '';
     $('#combo-strategy').value = combo?.strategy || 'sequential';
+    $('#combo-sticky-limit').value = String(Math.min(1000, Math.max(1, Number(combo?.sticky_limit) || 1)));
     $('#combo-form-error').textContent = '';
     comboTargetEditor.replaceChildren();
+    syncComboStickyLimitVisibility();
     (combo?.targets || [null, null]).forEach((target) => addComboTargetRow(target));
     comboDialog.showModal();
   }
@@ -770,13 +876,30 @@
     event.preventDefault();
     $('#combo-form-error').textContent = '';
     const rows = [...comboTargetEditor.querySelectorAll('.combo-target-row')];
-    if (rows.length < 2 || rows.length > 12) {
-      $('#combo-form-error').textContent = 'A combo needs 2–12 ordered targets.';
+    const strategy = $('#combo-strategy').value;
+    const stickyLimit = Number($('#combo-sticky-limit').value);
+    if (strategy === 'round_robin' && (!Number.isInteger(stickyLimit) || stickyLimit < 1 || stickyLimit > 1000)) {
+      $('#combo-form-error').textContent = 'Round-robin sticky limit must be a whole number from 1 to 1,000.';
+      return;
+    }
+    const minimumTargets = strategy === 'fusion' ? 3 : 2;
+    const maxAttempts = Math.max(1, Number($('#attempts-setting').value) || 4);
+    if (strategy === 'fusion' && maxAttempts < 3) {
+      $('#combo-form-error').textContent = 'Fusion needs Maximum provider attempts set to at least 3: two panel calls and one judge call.';
+      return;
+    }
+    if (rows.length < minimumTargets || rows.length > 12) {
+      $('#combo-form-error').textContent = strategy === 'fusion'
+        ? 'Fusion needs 3–12 ordered targets: at least two panel targets and one final judge target.'
+        : 'A combo needs 2–12 ordered targets.';
       return;
     }
     let targets;
     try {
-      targets = rows.map((row) => JSON.parse(row.querySelector('select').value)).map(([provider_id, model_alias]) => ({ provider_id, model_alias }));
+      targets = rows.map((row) => {
+        const [provider_id, model_alias] = JSON.parse(row.querySelector('select').value);
+        return { provider_id, model_alias, enabled: row.querySelector('.combo-target-enabled').checked };
+      });
     } catch {
       $('#combo-form-error').textContent = 'Choose a provider/model for every target.';
       return;
@@ -785,7 +908,12 @@
       $('#combo-form-error').textContent = 'The same provider/model cannot appear twice.';
       return;
     }
-    const payload = { name: $('#combo-name').value, strategy: $('#combo-strategy').value, targets };
+    if (strategy === 'fusion' && targets.filter((target) => target.enabled).length < 3) {
+      $('#combo-form-error').textContent = 'Fusion requires at least two enabled panel targets and one enabled judge target.';
+      return;
+    }
+    const payload = { name: $('#combo-name').value, strategy, targets };
+    if (strategy === 'round_robin') payload.sticky_limit = stickyLimit;
     const path = editingComboId ? `/api/combos/${encodeURIComponent(editingComboId)}` : '/api/combos';
     try {
       await api(path, { method: editingComboId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -805,13 +933,32 @@
     } catch (error) { toast(error.message); }
   }
 
+  function tokenBreakdownMarkup(row) {
+    const details = window.DRouterRequestLog.tokenDetails(row).filter(({ value }) => value !== null);
+    if (!details.length) return '';
+    return `<small class="token-breakdown-line">${details.map(({ label, value }) => `${label} ${formatCount(value)}`).join(' · ')}</small>`;
+  }
+
+  function attemptTokenDetailsMarkup(attempt) {
+    const details = window.DRouterRequestLog.tokenDetails(attempt);
+    if (!details.some(({ value }) => value !== null)) return '';
+    const parts = details.map(({ label, value }) => `${label} ${value === null ? '—' : formatCount(value)}`);
+    return `<span class="trace-usage-details">Token detail: ${parts.join(' · ')}</span>`;
+  }
+
+  function renderTokenDetailSummary(summary) {
+    return window.DRouterRequestLog.tokenCoverage(summary).map(({ label, total, reported, attempts }) =>
+      `<span><span><small>${label}</small><strong>${formatCount(total)}</strong></span><small>${formatCount(reported)} of ${formatCount(attempts)} attempts reported</small></span>`
+    ).join('');
+  }
+
   function analyticsRows(rows, labelKey) {
     const query = $('#analytics-filter').value.trim().toLocaleLowerCase();
     const filtered = rows.filter((row) => !query || String(row[labelKey] || '').toLocaleLowerCase().includes(query));
     if (!filtered.length) return `<tr><td colspan="4" class="table-empty">${query ? 'No entries match this filter.' : 'No usage in this period.'}</td></tr>`;
     return filtered.map((row) => {
       const tokens = Number(row.input_tokens || 0) + Number(row.output_tokens || 0);
-      return `<tr><td title="${escapeHtml(row[labelKey])}">${escapeHtml(row[labelKey])}</td><td>${formatCount(row.requests)}</td><td class="token-cell">${formatCount(tokens)}</td><td class="cost-cell" title="Unavailable when price or complete reported usage is missing">${formatCost(row.estimated_cost_usd)}</td></tr>`;
+      return `<tr><td title="${escapeHtml(row[labelKey])}">${escapeHtml(row[labelKey])}</td><td>${formatCount(row.requests)}</td><td class="token-cell">${formatCount(tokens)}${tokenBreakdownMarkup(row)}</td><td class="cost-cell" title="Unavailable when price or complete reported usage is missing">${formatCost(row.estimated_cost_usd)}</td></tr>`;
     }).join('');
   }
 
@@ -821,12 +968,13 @@
     const summary = data.summary || {};
     const tokens = Number(summary.input_tokens || 0) + Number(summary.output_tokens || 0);
     $('#analytics-summary').innerHTML = `<span><small>UPSTREAM ATTEMPTS</small><strong>${formatCount(summary.requests)}</strong></span><span><small>SUCCESSFUL</small><strong class="good">${formatCount(summary.succeeded)}</strong></span><span><small>FAILED</small><strong class="warn">${formatCount(summary.failed)}</strong></span><span><small>REPORTED TOKENS</small><strong>${formatCount(tokens)}</strong></span><span><small>EST. COST · USD</small><strong class="cost-value" title="Requires a saved price and complete reported usage for every attempt">${formatCost(summary.estimated_cost_usd)}</strong></span>`;
+    $('#analytics-token-breakdown').innerHTML = renderTokenDetailSummary(summary);
     $('#analytics-model-rows').innerHTML = analyticsRows(data.by_model || [], 'model');
     $('#analytics-provider-rows').innerHTML = analyticsRows(data.by_provider || [], 'provider');
     const query = $('#analytics-filter').value.trim().toLocaleLowerCase();
     const days = (data.daily || []).filter((day) => !query || String(day.date || '').toLocaleLowerCase().includes(query));
     $('#analytics-daily-rows').innerHTML = days.length
-      ? days.map((day) => `<tr><td>${escapeHtml(day.date)}</td><td>${formatCount(day.requests)}</td><td class="token-cell">${formatCount(Number(day.input_tokens || 0) + Number(day.output_tokens || 0))}</td><td class="cost-cell">${formatCost(day.estimated_cost_usd)}</td></tr>`).join('')
+      ? days.map((day) => `<tr><td>${escapeHtml(day.date)}</td><td>${formatCount(day.requests)}</td><td class="token-cell">${formatCount(Number(day.input_tokens || 0) + Number(day.output_tokens || 0))}${tokenBreakdownMarkup(day)}</td><td class="cost-cell">${formatCost(day.estimated_cost_usd)}</td></tr>`).join('')
       : `<tr><td colspan="4" class="table-empty">${query ? 'No entries match this filter.' : 'No usage in this period.'}</td></tr>`;
   }
 
@@ -1089,11 +1237,15 @@
     if (!analyticsData) { toast('Analytics are still loading.'); return; }
     const filter = $('#analytics-filter').value.trim();
     const summary = analyticsData.summary || {};
-    const rows = [['section', 'period', 'filter', 'label', 'attempts', 'input_tokens', 'output_tokens', 'total_tokens', 'estimated_cost_usd']];
+    const rows = [['section', 'period', 'filter', 'label', 'attempts', 'input_tokens', 'output_tokens', 'total_tokens', 'cached_input_tokens', 'cached_input_reported_events', 'cache_creation_input_tokens', 'cache_creation_input_reported_events', 'reasoning_output_tokens', 'reasoning_output_reported_events', 'estimated_cost_usd']];
     const add = (section, label, item) => rows.push([
       section, analyticsData.period, filter, label, item.requests,
       item.input_tokens, item.output_tokens,
-      Number(item.input_tokens || 0) + Number(item.output_tokens || 0), item.estimated_cost_usd,
+      Number(item.input_tokens || 0) + Number(item.output_tokens || 0),
+      item.cached_input_tokens, item.cached_input_reported_events,
+      item.cache_creation_input_tokens, item.cache_creation_input_reported_events,
+      item.reasoning_output_tokens, item.reasoning_output_reported_events,
+      item.estimated_cost_usd,
     ]);
     add('summary', 'All usage', summary);
     const query = filter.toLocaleLowerCase();
@@ -1202,7 +1354,7 @@
             response_read_error: 'Response read failed',
             invalid_json: 'Invalid upstream response',
           }[attempt.failure_kind] || 'Failed');
-        return `<li><span class="trace-attempt-index">TRY ${Number(attempt.attempt_index) || index + 1}</span><div class="trace-attempt-copy"><strong>${escapeHtml(attempt.provider || attempt.provider_id || 'Provider')}</strong><span>Account: ${escapeHtml(attempt.account_name || '—')}</span><span>Upstream model: ${escapeHtml(attempt.upstream_model || '—')}</span></div><span class="trace-attempt-result ${attempt.outcome === 'success' ? 'success' : 'failure'}">${escapeHtml(attemptResult)}</span><span class="trace-attempt-latency">${formatCount(attempt.duration_ms)} ms</span></li>`;
+        return `<li><span class="trace-attempt-index">TRY ${Number(attempt.attempt_index) || index + 1}</span><div class="trace-attempt-copy"><strong>${escapeHtml(attempt.provider || attempt.provider_id || 'Provider')}</strong><span>Account: ${escapeHtml(attempt.account_name || '—')}</span><span>Upstream model: ${escapeHtml(attempt.upstream_model || '—')}</span>${attemptTokenDetailsMarkup(attempt)}</div><span class="trace-attempt-result ${attempt.outcome === 'success' ? 'success' : 'failure'}">${escapeHtml(attemptResult)}</span><span class="trace-attempt-latency">${formatCount(attempt.duration_ms)} ms</span></li>`;
       }).join('');
       return `<tr><td class="request-time" title="${escapeHtml(row.at)}">${escapeHtml(when)}</td><td class="request-id" title="${escapedId}"><button class="trace-toggle" type="button" data-trace-id="${escapedId}" aria-expanded="${expanded}" aria-controls="${traceId}"><span>${escapeHtml(shortId)}</span><span class="trace-attempt-count">${row.attempts.length} ${row.attempts.length === 1 ? 'attempt' : 'attempts'} ${expanded ? '▾' : '▸'}</span></button></td><td>${escapeHtml(row.model)}</td><td class="trace-route" title="${escapeHtml(row.provider)}">${escapeHtml(row.provider)}</td><td><span class="result-pill ${result === 'failed' ? 'failure' : ''}">${result}${row.http_status ? ` · ${Number(row.http_status)}` : ''}</span></td><td class="token-cell">${formatCount(tokens)}</td><td class="latency-cell">${formatCount(row.duration_ms)} ms</td></tr><tr class="trace-detail-row" ${expanded ? '' : 'hidden'}><td colspan="7"><ol id="${traceId}" class="trace-attempt-list">${attemptRows}</ol></td></tr>`;
     }).join('');
@@ -1227,34 +1379,72 @@
     toast(`Exported ${attempts.length} attempt records from ${filteredLogsCache.length} requests.`);
   }
 
+  function clientKeyIsExpired(key) {
+    if (key.expires_at === null || key.expires_at === undefined) return false;
+    const expiresAt = Date.parse(key.expires_at);
+    return !Number.isFinite(expiresAt) || expiresAt <= Date.now();
+  }
+
+  function localDateTimeInput(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  }
+
+  function readClientKeyExpiry(selector) {
+    const value = $(selector).value;
+    if (!value) return null;
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) throw new Error('Choose a valid expiry date and time.');
+    return date.toISOString();
+  }
+
   function clientKeyMarkup(key) {
     const created = new Date(key.created_at);
     const createdLabel = Number.isNaN(created.getTime()) ? '—' : created.toLocaleString();
+    const expired = clientKeyIsExpired(key);
+    const expiresAt = key.expires_at === null || key.expires_at === undefined ? null : new Date(key.expires_at);
+    const expiresLabel = !expiresAt ? 'Never' : Number.isNaN(expiresAt.getTime()) ? 'Invalid (blocked)' : expired ? 'Expired' : expiresAt.toLocaleString();
     const action = key.enabled ? 'Disable' : 'Enable';
-    return `<tr><td>${escapeHtml(key.name)}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td><span class="key-status ${key.enabled ? 'enabled' : 'disabled'}">${key.enabled ? 'enabled' : 'disabled'}</span></td><td><div class="key-row-actions"><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
+    const allowedModels = Array.isArray(key.allowed_models) ? key.allowed_models : [];
+    const allowedAccounts = key.allowed_accounts === null || key.allowed_accounts === undefined ? null : (Array.isArray(key.allowed_accounts) ? key.allowed_accounts : []);
+    const allowedEndpoints = key.allowed_endpoints === null || key.allowed_endpoints === undefined ? null : (Array.isArray(key.allowed_endpoints) ? key.allowed_endpoints : []);
+    const modelScope = allowedModels.length ? `${allowedModels.length} model${allowedModels.length === 1 ? '' : 's'}` : 'All models';
+    const accountScope = allowedAccounts === null ? 'all accounts' : `${allowedAccounts.length} account${allowedAccounts.length === 1 ? '' : 's'}`;
+    const endpointScope = allowedEndpoints === null ? 'all endpoints' : `${allowedEndpoints.length} endpoint${allowedEndpoints.length === 1 ? '' : 's'}`;
+    const scope = `${modelScope} · ${accountScope} · ${endpointScope}`;
+    const rateLimit = key.requests_per_minute == null ? 'Unlimited' : `${escapeHtml(key.requests_per_minute)}`;
+    const statusLabel = expired ? 'expired' : key.enabled ? 'enabled' : 'disabled';
+    const statusClass = key.enabled && !expired ? 'enabled' : 'disabled';
+    return `<tr><td>${escapeHtml(key.name)}</td><td>${escapeHtml(scope)}</td><td>${rateLimit}</td><td class="key-prefix"><code>${escapeHtml(key.prefix)}••••••</code></td><td>${escapeHtml(createdLabel)}</td><td>${escapeHtml(expiresLabel)}</td><td><span class="key-status ${statusClass}">${statusLabel}</span></td><td><div class="key-row-actions"><button class="mini-button edit-client-key-models" type="button" data-id="${escapeHtml(key.id)}" aria-label="Edit access controls for ${escapeHtml(key.name)}">Access</button><button class="mini-button rotate-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Rotate secret for ${escapeHtml(key.name)}">Rotate</button><button class="mini-button toggle-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="${action} key ${escapeHtml(key.name)}">${action}</button><button class="mini-button danger revoke-client-key" type="button" data-id="${escapeHtml(key.id)}" aria-label="Revoke key ${escapeHtml(key.name)}">Revoke</button></div></td></tr>`;
   }
 
   async function loadClientKeys() {
     const data = await api('/api/client-keys');
     clientKeysCache = data.keys || [];
-    const activeCount = clientKeysCache.filter((key) => key.enabled).length;
+    const activeCount = clientKeysCache.filter((key) => key.enabled && !clientKeyIsExpired(key)).length;
     $('#require-client-key').checked = Boolean(data.require_api_key);
     $('#nav-client-key-count').textContent = String(activeCount);
     $('#client-key-access-status').textContent = data.require_api_key
-      ? 'Every /v1 request needs an enabled client key or the configured D_ROUTER_API_KEY.'
+      ? 'Every /v1 request needs an enabled, unexpired client key or the configured D_ROUTER_API_KEY.'
       : 'Managed keys are optional. D_ROUTER_API_KEY stays enforced when configured; otherwise /v1 is open on this local instance.';
     const rows = $('#client-key-rows');
     rows.innerHTML = clientKeysCache.length
       ? clientKeysCache.map(clientKeyMarkup).join('')
-      : '<tr><td colspan="5" class="table-empty">No client keys created.</td></tr>';
+      : '<tr><td colspan="8" class="table-empty">No client keys created.</td></tr>';
     $('#client-key-empty').hidden = clientKeysCache.length !== 0;
+    rows.querySelectorAll('.edit-client-key-models').forEach((button) => button.addEventListener('click', () => openClientKeyModelsDialog(button.dataset.id)));
     rows.querySelectorAll('.toggle-client-key').forEach((button) => button.addEventListener('click', () => toggleClientKey(button.dataset.id)));
+    rows.querySelectorAll('.rotate-client-key').forEach((button) => button.addEventListener('click', () => rotateClientKey(button.dataset.id)));
     rows.querySelectorAll('.revoke-client-key').forEach((button) => button.addEventListener('click', () => revokeClientKey(button.dataset.id)));
   }
 
   function openClientKeyDialog() {
     $('#client-key-form-error').textContent = '';
     clientKeyForm.reset();
+    renderClientKeyAccountChoices('#new-client-key-accounts', null);
+    renderClientKeyEndpointChoices('#new-client-key-endpoints', null);
     clientKeyDialog.showModal();
   }
 
@@ -1263,8 +1453,14 @@
     $('#client-key-form-error').textContent = '';
     const name = String(new FormData(clientKeyForm).get('name') || '').trim();
     if (!name) { $('#client-key-form-error').textContent = 'Enter a name for this key.'; return; }
+    const allowed_models = parseAllowedModels($('#new-client-key-models').value);
+    const rpmInput = $('#new-client-key-requests-per-minute').value.trim();
+    const requests_per_minute = rpmInput ? Number(rpmInput) : null;
     try {
-      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      const allowed_accounts = readAllowedAccounts('#new-client-key-accounts-enabled', '#new-client-key-accounts');
+      const allowed_endpoints = readAllowedEndpoints('#new-client-key-endpoints-enabled', '#new-client-key-endpoints');
+      const expires_at = readClientKeyExpiry('#new-client-key-expires-at');
+      const result = await api('/api/client-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute, expires_at }) });
       createdClientKeyId = result.id;
       $('#created-client-key-value').textContent = result.key;
       $('#client-key-created').hidden = false;
@@ -1272,6 +1468,125 @@
       toast('Key created. Copy it now; it will not be shown again.');
       await refresh();
     } catch (error) { $('#client-key-form-error').textContent = error.message; }
+  }
+
+  function parseAllowedModels(value) {
+    return [...new Set(String(value || '').split(/\r?\n/).map((model) => model.trim()).filter(Boolean))];
+  }
+
+  function availableClientKeyAccounts() {
+    return providersCache.flatMap((provider) => (Array.isArray(provider.accounts) ? provider.accounts : []).map((account) => ({
+      provider_id: provider.id,
+      provider_name: provider.name,
+      provider_enabled: provider.enabled,
+      account_id: account.id,
+      account_name: account.name,
+      account_enabled: account.enabled,
+      credential_status: account.has_api_key && account.oauth_enabled
+        ? 'API key and OAuth set'
+        : account.has_api_key
+          ? 'API key configured'
+          : account.oauth_enabled
+            ? 'OAuth credentials configured'
+            : account.oauth_configured
+              ? 'OAuth configured; not authorized'
+              : 'no credentials',
+    })));
+  }
+
+  function renderClientKeyAccountChoices(listSelector, allowedAccounts) {
+    const list = $(listSelector);
+    if (!list) return;
+    const accounts = availableClientKeyAccounts();
+    const selectedAccounts = Array.isArray(allowedAccounts) ? allowedAccounts : [];
+    const selected = new Set(selectedAccounts.map((item) => `${item.provider_id}\u0000${item.account_id}`));
+    const current = new Set(accounts.map((account) => `${account.provider_id}\u0000${account.account_id}`));
+    const rows = accounts.map((account) => {
+      const key = `${account.provider_id}\u0000${account.account_id}`;
+      const isSelected = selected.has(key);
+      const unavailable = !account.provider_enabled || !account.account_enabled;
+      const state = [!account.provider_enabled && 'provider disabled', !account.account_enabled && 'account disabled', account.credential_status].filter(Boolean).join(' · ');
+      const label = `${account.provider_name} · ${account.account_name}${state ? ` (${state})` : ''}`;
+      return `<label class="client-key-account-option${unavailable ? ' is-unavailable' : ''}"><input type="checkbox" value="${escapeHtml(JSON.stringify({ provider_id: account.provider_id, account_id: account.account_id }))}"${isSelected ? ' checked' : ''}${unavailable ? ' data-unavailable="true"' : ''}${unavailable && !isSelected ? ' disabled' : ''}><span>${escapeHtml(label)}</span></label>`;
+    });
+    selectedAccounts.filter((item) => !current.has(`${item.provider_id}\u0000${item.account_id}`)).forEach((item) => {
+      const label = `${item.provider_id} · ${item.account_id} (saved account unavailable; uncheck to remove)`;
+      rows.push(`<label class="client-key-account-option is-unavailable"><input type="checkbox" checked data-unavailable="true" value="${escapeHtml(JSON.stringify({ provider_id: item.provider_id, account_id: item.account_id }))}"><span>${escapeHtml(label)}</span></label>`);
+    });
+    list.innerHTML = rows.length
+      ? rows.join('')
+      : '<p class="client-key-account-empty">No provider accounts are available. Add an account under Providers to restrict a key by account.</p>';
+    list.querySelectorAll('input[data-unavailable="true"]').forEach((input) => input.addEventListener('change', () => {
+      if (!input.checked) input.disabled = true;
+    }));
+  }
+
+  function readAllowedAccounts(toggleSelector, listSelector) {
+    if (!$(toggleSelector).checked) return null;
+    const list = $(listSelector);
+    if (list.querySelector('input[data-unavailable="true"]:checked')) {
+      throw new Error('Uncheck disabled or unavailable saved accounts before saving this restricted scope.');
+    }
+    return [...list.querySelectorAll('input[type="checkbox"]:checked')].map((input) => {
+      try { return JSON.parse(input.value); } catch { return null; }
+    }).filter(Boolean);
+  }
+
+  function renderClientKeyEndpointChoices(listSelector, allowedEndpoints) {
+    const list = $(listSelector);
+    if (!list) return;
+    const selected = new Set(Array.isArray(allowedEndpoints)
+      ? allowedEndpoints
+      : clientApiEndpoints.map((endpoint) => endpoint.value));
+    list.innerHTML = clientApiEndpoints.map((endpoint) => {
+      const checked = selected.has(endpoint.value) ? ' checked' : '';
+      return `<label class="client-key-account-option"><input type="checkbox" value="${endpoint.value}"${checked}><span>${escapeHtml(endpoint.label)}</span></label>`;
+    }).join('');
+  }
+
+  function readAllowedEndpoints(toggleSelector, listSelector) {
+    if (!$(toggleSelector).checked) return null;
+    const list = $(listSelector);
+    return [...list.querySelectorAll('input[type="checkbox"]:checked')].map((input) => input.value);
+  }
+
+  function openClientKeyModelsDialog(id) {
+    const key = clientKeysCache.find((item) => item.id === id);
+    if (!key) return;
+    editingClientKeyId = id;
+    $('#client-key-models-title').textContent = `Client access · ${key.name}`;
+    $('#client-key-models-editor').value = (key.allowed_models || []).join('\n');
+    const accountRestricted = Array.isArray(key.allowed_accounts);
+    $('#client-key-accounts-enabled').checked = accountRestricted;
+    renderClientKeyAccountChoices('#client-key-accounts', accountRestricted ? key.allowed_accounts : null);
+    const endpointRestricted = Array.isArray(key.allowed_endpoints);
+    $('#client-key-endpoints-enabled').checked = endpointRestricted;
+    renderClientKeyEndpointChoices('#client-key-endpoints', endpointRestricted ? key.allowed_endpoints : null);
+    $('#client-key-rpm-editor').value = key.requests_per_minute ?? '';
+    $('#client-key-expires-at-editor').value = localDateTimeInput(key.expires_at);
+    $('#client-key-models-error').textContent = '';
+    clientKeyModelsDialog.showModal();
+  }
+
+  async function saveClientKeyModels(event) {
+    event.preventDefault();
+    if (!editingClientKeyId) return;
+    $('#client-key-models-error').textContent = '';
+    const allowed_models = parseAllowedModels($('#client-key-models-editor').value);
+    const rpmInput = $('#client-key-rpm-editor').value.trim();
+    const requests_per_minute = rpmInput ? Number(rpmInput) : null;
+    try {
+      const allowed_accounts = readAllowedAccounts('#client-key-accounts-enabled', '#client-key-accounts');
+      const allowed_endpoints = readAllowedEndpoints('#client-key-endpoints-enabled', '#client-key-endpoints');
+      const expires_at = readClientKeyExpiry('#client-key-expires-at-editor');
+      await api(`/api/client-keys/${encodeURIComponent(editingClientKeyId)}/access`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ allowed_models, allowed_accounts, allowed_endpoints, requests_per_minute, expires_at }),
+      });
+      clientKeyModelsDialog.close();
+      editingClientKeyId = null;
+      toast('Client access controls updated.');
+      await loadClientKeys();
+    } catch (error) { $('#client-key-models-error').textContent = error.message; }
   }
 
   async function toggleClientKey(id) {
@@ -1291,6 +1606,20 @@
       await api(`/api/client-keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (createdClientKeyId === id) dismissCreatedClientKey();
       toast('Client key revoked.');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function rotateClientKey(id) {
+    const key = clientKeysCache.find((item) => item.id === id);
+    if (!key) return;
+    if (!window.confirm(`Rotate the secret for “${key.name}”? The current secret will stop working immediately. The new secret is shown once, so update the app or tool using this key.`)) return;
+    try {
+      const result = await api(`/api/client-keys/${encodeURIComponent(id)}/rotate`, { method: 'POST' });
+      createdClientKeyId = id;
+      $('#created-client-key-value').textContent = result.key;
+      $('#client-key-created').hidden = false;
+      toast('Key rotated. The old secret is invalid; copy the new key now.');
       await refresh();
     } catch (error) { toast(error.message); }
   }
@@ -1331,6 +1660,52 @@
     const failed = results.find((result) => result.status === 'rejected');
     if (failed) console.warn('D-router dashboard refresh failed:', failed.reason);
   }
+  const modelCapabilityNames = new Set(['tools', 'streaming', 'structured_output', 'embeddings', 'images', 'reasoning_continuity', 'text_to_speech']);
+  function parseModelMappings(value) {
+    return String(value || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+      const separator = line.indexOf('|');
+      const mappingText = (separator < 0 ? line : line.slice(0, separator)).trim();
+      const index = mappingText.indexOf('=');
+      const alias = (index < 0 ? mappingText : mappingText.slice(0, index)).trim();
+      const upstream = (index < 0 ? mappingText : mappingText.slice(index + 1)).trim();
+      const mapping = { alias, upstream };
+      if (separator >= 0) {
+        const declaration = line.slice(separator + 1).trim();
+        const declarations = declaration.split(',').map((name) => name.trim()).filter(Boolean);
+        const outputLimits = declarations.filter((name) => name.startsWith('max_output_tokens='));
+        if (outputLimits.length > 1) throw new Error('Declare max_output_tokens at most once per model.');
+        const outputLimit = outputLimits[0]?.slice('max_output_tokens='.length);
+        if (outputLimit !== undefined) {
+          if (!/^\d+$/.test(outputLimit) || !Number.isSafeInteger(Number(outputLimit)) || Number(outputLimit) < 1) {
+            throw new Error('max_output_tokens must be a positive safe integer.');
+          }
+          mapping.max_output_tokens = Number(outputLimit);
+        }
+        const capabilityNames = declarations.filter((name) => !name.startsWith('max_output_tokens='));
+        const capabilities = capabilityNames.length === 1 && capabilityNames[0] === '-'
+          ? []
+          : capabilityNames;
+        if (capabilities.includes('-') && !(capabilities.length === 1 && outputLimit !== undefined)) {
+          throw new Error('Use "-" alone for no declared capabilities, or combine it only with max_output_tokens.');
+        }
+        if (capabilities.some((name) => !modelCapabilityNames.has(name)) || new Set(capabilities).size !== capabilities.length) {
+          throw new Error('Use unique capabilities from: tools, streaming, structured_output, embeddings, images, reasoning_continuity, text_to_speech.');
+        }
+        if (capabilityNames.length) mapping.capabilities = capabilities;
+      }
+      return mapping;
+    });
+  }
+  function formatModelMapping(model) {
+    const declarations = [];
+    if (Array.isArray(model.capabilities)) declarations.push(model.capabilities.length ? model.capabilities.join(', ') : '-');
+    if (Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0) {
+      declarations.push(`max_output_tokens=${model.max_output_tokens}`);
+    }
+    const declaration = declarations.length ? ` | ${declarations.join(', ')}` : '';
+    return `${model.alias}=${model.upstream}${declaration}`;
+  }
+
   const PROVIDER_PRESET_NOTE = 'Choose a known gateway to fill its base URL and wire format. You can edit the values after.';
   function initProviderPresets() {
     const select = $('#provider-preset');
@@ -1376,7 +1751,10 @@
     form.elements.base_url.value = provider?.base_url || '';
     form.elements.format.value = provider?.format || 'open_ai';
     form.elements.tier.value = provider?.tier || 'subscription';
-    form.elements.models.value = (provider?.models || []).map((model) => `${model.alias}=${model.upstream}`).join('\n');
+    form.elements.models.value = (provider?.models || []).map(formatModelMapping).join('\n');
+    const authModes = provider?.auth?.modes;
+    form.elements.auth_modes.value = !provider?.auth ? 'legacy' : (authModes.length === 0 ? 'none' : authModes.join(','));
+    form.elements.auth_placement.value = provider?.auth?.placement || 'default';
     $('#provider-dialog-title').textContent = provider ? `Edit · ${provider.name}` : 'Add a provider lane';
     $('#provider-form-submit').textContent = provider ? 'Save changes' : 'Save provider';
     $('#provider-edit-note').hidden = !provider;
@@ -1391,22 +1769,42 @@
     $('#form-error').textContent = '';
     const isEditing = Boolean(editingProviderId);
     const data = new FormData(form);
-    const models = String(data.get('models') || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
-      const index = line.indexOf('=');
-      return index < 0 ? { alias: line, upstream: line } : { alias: line.slice(0, index).trim(), upstream: line.slice(index + 1).trim() };
-    });
+    let models;
+    try { models = parseModelMappings(data.get('models')); }
+    catch (error) { $('#form-error').textContent = error.message; return; }
     const payload = {
       name: data.get('name'), base_url: data.get('base_url'), format: data.get('format'),
       tier: data.get('tier'), priority: Number(data.get('priority') || 0),
       enabled: form.elements.enabled.checked, models,
     };
+    const authModeValue = String(data.get('auth_modes') || 'legacy');
+    if (authModeValue !== 'legacy') {
+      payload.auth = { modes: authModeValue === 'none' ? [] : authModeValue.split(','), placement: String(data.get('auth_placement') || 'default') };
+    } else if (isEditing) {
+      payload.auth = null;
+    }
     if (!isEditing) {
       const expiresValue = String(data.get('expires_at') || '').trim();
-      const oauthValues = ['authorization_url','access_token','refresh_token','token_url','client_id','client_secret','redirect_uri','scope'].map((key) => optional(data.get(key)));
-      const oauthUsed = oauthValues.some(Boolean) || expiresValue;
+      const oauthValues = ['authorization_url','device_authorization_url','access_token','refresh_token','token_url','client_id','client_secret','redirect_uri','scope'].map((key) => optional(data.get(key)));
+      const scopePolicyEnabled = form.elements.policy_scopes_enabled.checked;
+      const grantPolicyEnabled = form.elements.policy_grants_enabled.checked;
+      const oauthUsed = oauthValues.some(Boolean) || expiresValue || scopePolicyEnabled || grantPolicyEnabled;
+      const oauthPolicy = {};
+      if (scopePolicyEnabled) {
+        oauthPolicy.allowed_scopes = String(data.get('allowed_scopes') || '')
+          .split(/\r?\n/).map((scope) => scope.trim()).filter(Boolean);
+      }
+      if (grantPolicyEnabled) {
+        oauthPolicy.allowed_grants = [
+          ...(form.elements.policy_authorization_code.checked ? ['authorization_code'] : []),
+          ...(form.elements.policy_device_code.checked ? ['device_code'] : []),
+          ...(form.elements.policy_refresh_token.checked ? ['refresh_token'] : []),
+        ];
+      }
       payload.api_key = optional(data.get('api_key'));
       payload.oauth = oauthUsed ? {
         authorization_url: optional(data.get('authorization_url')),
+        device_authorization_url: optional(data.get('device_authorization_url')),
         access_token: optional(data.get('access_token')),
         refresh_token: optional(data.get('refresh_token')),
         token_url: optional(data.get('token_url')),
@@ -1414,6 +1812,7 @@
         client_secret: optional(data.get('client_secret')),
         redirect_uri: optional(data.get('redirect_uri')),
         scope: optional(data.get('scope')),
+        policy: Object.keys(oauthPolicy).length ? oauthPolicy : null,
         expires_at: expiresValue ? new Date(expiresValue).toISOString() : null,
       } : null;
     }
@@ -1439,7 +1838,7 @@
     const old = button.textContent;
     button.textContent = 'Loading…'; button.disabled = true;
     try {
-      const result = await api(`/api/providers/${encodeURIComponent(id)}/models/discover`, { method: 'POST' });
+      const result = await api(`/api/providers/${encodeURIComponent(id)}/models/discover?refresh=true`, { method: 'POST' });
       showDiscoveredModels(id, Array.isArray(result.models) ? result.models : []);
     } catch (error) { toast(error.message); }
     finally { button.textContent = old; button.disabled = false; }
@@ -1470,15 +1869,95 @@
     const old = button.textContent; button.textContent = 'Testing…'; button.disabled = true;
     try {
       const result = await api(`/api/providers/${encodeURIComponent(id)}/test`, { method: 'POST' });
-      toast(result.ok ? `Provider check passed · HTTP ${result.status}` : `Provider returned HTTP ${result.status || 'error'}`);
+      const timing = Number.isSafeInteger(result.receipt?.latency_ms) && result.receipt.latency_ms >= 0 ? ` · ${result.receipt.latency_ms} ms` : '';
+      toast(`${result.ok ? `Provider check passed · HTTP ${result.status}` : `Provider returned HTTP ${result.status || 'error'}`}${timing}`);
     } catch (error) { toast(error.message); }
     finally { button.textContent = old; button.disabled = false; }
   }
+  function updateDeviceOAuthStatus(message, state = 'pending') {
+    const status = $('#oauth-device-status');
+    status.textContent = message;
+    status.dataset.state = state;
+  }
+
+  function scheduleDeviceOAuthPoll(flow, seconds) {
+    if (activeDeviceOAuthFlow !== flow) return;
+    clearTimeout(flow.timer);
+    flow.timer = window.setTimeout(() => pollDeviceOAuth(flow), Math.max(1, seconds) * 1000);
+  }
+
+  function finishDeviceOAuth(status, state) {
+    activeDeviceOAuthFlow = null;
+    $('#oauth-device-cancel').textContent = 'Done';
+    updateDeviceOAuthStatus(status, state);
+  }
+
+  function openDeviceOAuth(result, providerId) {
+    const flow = {
+      providerId,
+      flowId: result.flow_id,
+      timer: null,
+      failures: 0,
+    };
+    activeDeviceOAuthFlow = flow;
+    const verificationUrl = result.verification_uri_complete || result.verification_uri;
+    const openLink = $('#oauth-device-open');
+    openLink.href = verificationUrl;
+    $('#oauth-device-user-code').textContent = result.user_code;
+    const expiresAt = new Date(Date.now() + Number(result.expires_in_seconds || 0) * 1000);
+    $('#oauth-device-expiry').textContent = `This code expires ${expiresAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. Keep D-router running until authorization finishes.`;
+    $('#oauth-device-cancel').textContent = 'Cancel';
+    updateDeviceOAuthStatus('Waiting for authorization…');
+    deviceOAuthDialog.showModal();
+    scheduleDeviceOAuthPoll(flow, Number(result.interval_seconds || 5));
+  }
+
+  async function pollDeviceOAuth(flow) {
+    if (activeDeviceOAuthFlow !== flow) return;
+    try {
+      const result = await api(`/api/providers/${encodeURIComponent(flow.providerId)}/oauth/device/${encodeURIComponent(flow.flowId)}/poll`, { method: 'POST' });
+      if (activeDeviceOAuthFlow !== flow) return;
+      flow.failures = 0;
+      if (result.status === 'authorized') {
+        finishDeviceOAuth('Authorization complete. The provider credentials were saved locally.', 'success');
+        await refresh();
+      } else if (result.status === 'denied') {
+        finishDeviceOAuth('Authorization was declined at the provider.', 'error');
+      } else if (result.status === 'expired') {
+        finishDeviceOAuth('This device code expired. Start authorization again to get a new code.', 'error');
+      } else if (result.status === 'failed') {
+        finishDeviceOAuth('The provider could not complete authorization. Check the OAuth settings and try again.', 'error');
+      } else {
+        const message = result.status === 'slow_down'
+          ? 'The provider asked D-router to slow down. Polling will continue at the longer interval.'
+          : result.status === 'temporarily_unavailable'
+            ? 'The provider is temporarily unavailable. D-router will retry.'
+            : 'Waiting for authorization…';
+        updateDeviceOAuthStatus(message);
+        scheduleDeviceOAuthPoll(flow, Number(result.poll_after_seconds || 5));
+      }
+    } catch {
+      if (activeDeviceOAuthFlow !== flow) return;
+      flow.failures += 1;
+      if (flow.failures >= 3) {
+        finishDeviceOAuth('Could not reach the local D-router endpoint. Close this dialog and start again.', 'error');
+        return;
+      }
+      updateDeviceOAuthStatus('Connection interrupted. Retrying the authorization check…');
+      scheduleDeviceOAuthPoll(flow, Math.min(15, 2 ** flow.failures));
+    }
+  }
+
   async function authorizeProvider(id, button) {
     const old = button.textContent; button.textContent = 'Starting…'; button.disabled = true;
     try {
       const result = await api(`/api/providers/${encodeURIComponent(id)}/oauth/start`, { method: 'POST' });
-      window.location.assign(result.authorization_url);
+      if (result.flow_id) {
+        openDeviceOAuth(result, id);
+        button.textContent = old; button.disabled = false;
+      } else {
+        window.location.assign(result.authorization_url);
+      }
     } catch (error) { toast(error.message); button.textContent = old; button.disabled = false; }
   }
   async function removeProvider(id) {
@@ -1491,7 +1970,10 @@
     const cooldown = Number(account.cooldown_remaining_seconds || 0);
     const auth = account.oauth_enabled ? 'OAuth credentials' : (account.oauth_configured ? 'OAuth setup' : (account.has_api_key ? 'API key saved' : 'No API key'));
     const state = cooldown > 0 ? `cooldown · ${cooldown}s` : (account.enabled ? 'enabled' : 'disabled');
-    return `<article class="account-row"><div class="account-row-copy"><strong>${escapeHtml(account.name)}</strong><small>${escapeHtml(auth)} · ${escapeHtml(state)} · priority ${Number(account.priority || 0)}</small></div><div class="account-row-actions"><button class="mini-button edit-account" type="button" data-id="${escapeHtml(account.id)}">Edit</button><button class="mini-button danger delete-account" type="button" data-id="${escapeHtml(account.id)}" aria-label="Delete account ${escapeHtml(account.name)}">Delete</button></div></article>`;
+    const admission = account.admission_requests_per_minute == null
+      ? 'no local limit'
+      : `local ${Number(account.admission_requests_per_minute)} rpm · burst ${Number(account.admission_burst || 1)}`;
+    return `<article class="account-row"><div class="account-row-copy"><strong>${escapeHtml(account.name)}</strong><small>${escapeHtml(auth)} · ${escapeHtml(state)} · priority ${Number(account.priority || 0)} · ${escapeHtml(admission)}</small>${quotaMarkup(account.quota_status)}</div><div class="account-row-actions"><button class="mini-button edit-account" type="button" data-id="${escapeHtml(account.id)}">Edit</button><button class="mini-button danger delete-account" type="button" data-id="${escapeHtml(account.id)}" aria-label="Delete account ${escapeHtml(account.name)}">Delete</button></div></article>`;
   }
 
   function resetAccountForm() {
@@ -1532,6 +2014,8 @@
     editingAccountId = id;
     accountForm.elements.name.value = account.name;
     accountForm.elements.priority.value = String(account.priority || 0);
+    accountForm.elements.admission_requests_per_minute.value = account.admission_requests_per_minute ?? '';
+    accountForm.elements.admission_burst.value = account.admission_burst ?? '';
     accountForm.elements.enabled.checked = Boolean(account.enabled);
     accountForm.elements.api_key.value = '';
     $('#account-form-title').textContent = `Edit · ${account.name}`;
@@ -1549,6 +2033,8 @@
       name: String(data.get('name') || '').trim(),
       enabled: accountForm.elements.enabled.checked,
       priority: Number(data.get('priority') || 0),
+      admission_requests_per_minute: String(data.get('admission_requests_per_minute') || '').trim() ? Number(data.get('admission_requests_per_minute')) : null,
+      admission_burst: String(data.get('admission_burst') || '').trim() ? Number(data.get('admission_burst')) : null,
     };
     const key = String(data.get('api_key') || '').trim();
     if (key) payload.api_key = key;
@@ -1588,7 +2074,7 @@
   async function saveSettings() {
     renderCleanupDependency();
     try {
-      await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ compact_tool_output: $('#compact-setting').checked, command_aware_tool_output: $('#command-aware-setting').checked, caveman_enabled: $('#caveman-setting').checked, ponytail_mode: $('#ponytail-setting').value, headroom_url: $('#headroom-setting').value.trim() || null, max_attempts: Number($('#attempts-setting').value) }) });
+      await api('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ compact_tool_output: $('#compact-setting').checked, command_aware_tool_output: $('#command-aware-setting').checked, max_attempts: Number($('#attempts-setting').value), request_timeout_seconds: Number($('#request-timeout-setting').value) }) });
       toast('Routing settings saved.');
     } catch (error) { toast(error.message); await loadOverview().catch(() => {}); }
   }
@@ -1621,9 +2107,30 @@
   comboTargetEditor.addEventListener('change', (event) => {
     if (event.target.matches('.combo-target-select')) renderComboPreview();
   });
-  $('#combo-strategy').addEventListener('change', renderComboPreview);
+  $('#combo-strategy').addEventListener('change', () => {
+    syncComboStickyLimitVisibility();
+    renderComboPreview();
+  });
+  $('#combo-sticky-limit').addEventListener('input', renderComboPreview);
   document.querySelectorAll('.close-dialog').forEach((button) => button.addEventListener('click', () => dialog.close()));
   document.querySelectorAll('.close-account-dialog').forEach((button) => button.addEventListener('click', () => accountDialog.close()));
+  $('#oauth-device-close').addEventListener('click', () => deviceOAuthDialog.close());
+  $('#oauth-device-cancel').addEventListener('click', () => deviceOAuthDialog.close());
+  $('#oauth-device-copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('#oauth-device-user-code').textContent);
+      toast('Device user code copied.');
+    } catch {
+      toast('Clipboard unavailable. Select the code in the dialog to copy it.');
+    }
+  });
+  deviceOAuthDialog.addEventListener('close', () => {
+    const flow = activeDeviceOAuthFlow;
+    if (!flow) return;
+    activeDeviceOAuthFlow = null;
+    clearTimeout(flow.timer);
+    void api(`/api/providers/${encodeURIComponent(flow.providerId)}/oauth/device/${encodeURIComponent(flow.flowId)}`, { method: 'DELETE' }).catch(() => {});
+  });
   $('#cancel-account-edit').addEventListener('click', resetAccountForm);
   $('#account-selection').addEventListener('change', saveAccountSelection);
   accountForm.addEventListener('submit', saveAccount);
@@ -1632,7 +2139,7 @@
   modelForm.addEventListener('submit', importDiscoveredModels);
   $('#refresh-btn').addEventListener('click', () => {
     refresh();
-    if (location.hash === '#latency') loadLatency();
+    if (currentPage === 'latency') loadLatency();
   });
   $('#analytics-period').addEventListener('change', () => loadAnalytics().catch((error) => toast(error.message)));
   $('#latency-period').addEventListener('change', loadLatency);
@@ -1730,13 +2237,16 @@
   });
   $('#compact-setting').addEventListener('change', saveSettings);
   $('#command-aware-setting').addEventListener('change', saveSettings);
-  $('#caveman-setting').addEventListener('change', saveSettings);
-  $('#ponytail-setting').addEventListener('change', saveSettings);
-  $('#headroom-setting').addEventListener('change', saveSettings);
   $('#attempts-setting').addEventListener('change', () => { renderComboPreview(); saveSettings(); });
+  $('#request-timeout-setting').addEventListener('change', saveSettings);
   ['#add-client-key','#add-client-key-empty'].forEach((selector) => $(selector).addEventListener('click', openClientKeyDialog));
   document.querySelectorAll('.close-client-key-dialog').forEach((button) => button.addEventListener('click', () => clientKeyDialog.close()));
+  document.querySelectorAll('.close-client-key-models-dialog').forEach((button) => button.addEventListener('click', () => {
+    clientKeyModelsDialog.close();
+    editingClientKeyId = null;
+  }));
   clientKeyForm.addEventListener('submit', createClientKey);
+  clientKeyModelsForm.addEventListener('submit', saveClientKeyModels);
   $('#require-client-key').addEventListener('change', saveClientKeyRequirement);
   $('#copy-client-key').addEventListener('click', async () => {
     const key = $('#created-client-key-value').textContent;
@@ -1744,27 +2254,6 @@
     catch { toast('Clipboard unavailable. Select and copy the key shown above.'); }
   });
   $('#dismiss-client-key').addEventListener('click', dismissCreatedClientKey);
-  navLinks.forEach((link) => link.addEventListener('click', () => {
-    setActiveNav(link);
-    if (link.getAttribute('href') === '#latency') loadLatency();
-  }));
-  const navigationSections = navLinks
-    .map((link) => document.querySelector(link.getAttribute('href')))
-    .filter(Boolean);
-  if ('IntersectionObserver' in window) {
-    const navigationObserver = new IntersectionObserver((entries) => {
-      const visible = entries
-        .filter((entry) => entry.isIntersecting)
-        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
-      if (!visible) return;
-      const link = navLinks.find((item) => item.getAttribute('href') === `#${visible.target.id}`);
-      if (link) setActiveNav(link);
-    }, { rootMargin: '-18% 0px -72% 0px', threshold: 0 });
-    navigationSections.forEach((section) => navigationObserver.observe(section));
-  }
-  const initialNavLink = navLinks.find((link) => link.getAttribute('href') === location.hash);
-  if (initialNavLink) setActiveNav(initialNavLink);
-  if (initialNavLink?.getAttribute('href') === '#latency') loadLatency();
   refresh();
   loadAlertWebhook();
   setInterval(refresh, 8000);

@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { filterEvents, filterGroups, groupEvents, toCsv } = require('./request-log.js');
+const { filterEvents, filterGroups, groupEvents, tokenCoverage, tokenDetails, toCsv } = require('./request-log.js');
 
 const now = Date.parse('2026-12-07T00:00:00.000Z');
 const records = [
@@ -44,11 +44,40 @@ test('groups failover attempts in order and filters by overall request outcome',
   assert.equal(filterGroups([group], { query: '', outcome: 'failed', period: 'all' }, now).length, 0);
 });
 
+test('preserves explicit zero token details separately from absent upstream fields', () => {
+  assert.deepEqual(tokenDetails({ cached_input_tokens: 0, cache_creation_input_tokens: null }), [
+    { label: 'Cached', value: 0 },
+    { label: 'Cache write', value: null },
+    { label: 'Reasoning', value: null },
+  ]);
+  assert.deepEqual(tokenDetails({}), [
+    { label: 'Cached', value: null },
+    { label: 'Cache write', value: null },
+    { label: 'Reasoning', value: null },
+  ]);
+});
+
+test('reports aggregate token coverage for each detail field', () => {
+  assert.deepEqual(tokenCoverage({
+    requests: 4,
+    cached_input_tokens: 27,
+    cached_input_reported_events: 3,
+    cache_creation_input_tokens: 0,
+    cache_creation_input_reported_events: 1,
+    reasoning_output_tokens: 11,
+    reasoning_output_reported_events: 2,
+  }), [
+    { label: 'Cached input', total: 27, reported: 3, attempts: 4 },
+    { label: 'Cache creation', total: 0, reported: 1, attempts: 4 },
+    { label: 'Reasoning output', total: 11, reported: 2, attempts: 4 },
+  ]);
+});
+
 test('exports metadata headers, token totals, quoted commas, and CRLF rows', () => {
-  const csv = toCsv([{ ...records[0], provider: 'Northstar, "Fast"' }]);
-  assert.ok(csv.startsWith('\uFEFF"attempt_index","timestamp","request_id","model","provider","provider_id","account_name","upstream_model","outcome","http_status","failure_kind","input_tokens","output_tokens","total_tokens","duration_ms"\r\n'));
+  const csv = toCsv([{ ...records[0], provider: 'Northstar, "Fast"', cached_input_tokens: 0, cache_creation_input_tokens: null, reasoning_output_tokens: 4 }]);
+  assert.ok(csv.startsWith('\uFEFF"attempt_index","timestamp","request_id","model","provider","provider_id","account_name","upstream_model","outcome","http_status","failure_kind","input_tokens","output_tokens","total_tokens","cached_input_tokens","cache_creation_input_tokens","reasoning_output_tokens","duration_ms"\r\n'));
   assert.ok(csv.includes('"Northstar, ""Fast"""'));
-  assert.ok(csv.includes('"12","8","20","340"'));
+  assert.ok(csv.includes('"12","8","20","0","","4","340"'));
   assert.equal(csv.split('\r\n').length, 2);
 });
 
@@ -60,5 +89,5 @@ test('prefixes spreadsheet formula-like metadata so exported CSV opens as plain 
 
 test('exports an empty result as a header-only CSV', () => {
   const csv = toCsv([]);
-  assert.match(csv, /^\uFEFF"attempt_index","timestamp","request_id","model","provider","provider_id","account_name","upstream_model","outcome","http_status","failure_kind","input_tokens","output_tokens","total_tokens","duration_ms"$/);
+  assert.match(csv, /^\uFEFF"attempt_index","timestamp","request_id","model","provider","provider_id","account_name","upstream_model","outcome","http_status","failure_kind","input_tokens","output_tokens","total_tokens","cached_input_tokens","cache_creation_input_tokens","reasoning_output_tokens","duration_ms"$/);
 });

@@ -5,4 +5,5 @@
 *d-router-config.json
 *.tmp
 *.sqlite*
+/release-assets/
 .DS_Store
