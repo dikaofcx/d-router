@@ -15,8 +15,10 @@ use crate::{
     },
     images, json_schema,
     native_media::{
-        MAX_AUDIO_BODY_BYTES, MAX_TTS_CHARACTERS, SpeechRequest, TtsOutputFormat,
-        output_content_type, validate_speech_request,
+        MAX_AUDIO_BODY_BYTES, MAX_TRANSCRIPTION_AUDIO_BYTES, MAX_TRANSCRIPTION_PROMPT_CHARS,
+        MAX_TRANSCRIPTION_RESPONSE_BYTES, MAX_TTS_CHARACTERS, SpeechRequest, TimestampGranularity,
+        TranscriptionOutputFormat, TranscriptionRequest, TtsOutputFormat, output_content_type,
+        validate_speech_request, validate_transcription_request,
     },
     native_prompt, native_token_count, network,
     oauth::{
@@ -42,7 +44,11 @@ use crate::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, RawQuery, State},
+    extract::multipart::MultipartRejection,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Extension, Multipart, OriginalUri, Path, Query, RawQuery,
+        State,
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -62,6 +68,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_STRUCTURED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TRANSCRIPTION_BODY_BYTES: usize = MAX_TRANSCRIPTION_AUDIO_BYTES + 2 * 1024 * 1024;
 const MAX_REQUEST_TIMEOUT_SECONDS: u64 = 1_800;
 const MAX_EMPTY_STREAM_PROBE_BYTES: usize = 64 * 1024;
 const EMPTY_STREAM_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
@@ -212,6 +219,12 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/v1/audio/speech",
             post(audio_speech).options(audio_speech_options),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcription)
+                .options(audio_transcription_options)
+                .layer(DefaultBodyLimit::max(MAX_TRANSCRIPTION_BODY_BYTES)),
         )
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
@@ -4941,6 +4954,817 @@ async fn execute_audio_speech_inner(
     response
 }
 
+fn parse_transcription_output_format(raw: Option<&str>) -> Option<TranscriptionOutputFormat> {
+    match raw.unwrap_or("json") {
+        "json" => Some(TranscriptionOutputFormat::Json),
+        "text" => Some(TranscriptionOutputFormat::Text),
+        "srt" => Some(TranscriptionOutputFormat::Srt),
+        "vtt" => Some(TranscriptionOutputFormat::Vtt),
+        "verbose_json" => Some(TranscriptionOutputFormat::VerboseJson),
+        _ => None,
+    }
+}
+
+fn parse_timestamp_granularity(raw: &str) -> Option<TimestampGranularity> {
+    match raw {
+        "word" => Some(TimestampGranularity::Word),
+        "segment" => Some(TimestampGranularity::Segment),
+        _ => None,
+    }
+}
+
+fn transcription_multipart_failure(failure: &axum::extract::multipart::MultipartError) -> Response {
+    if failure.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Transcription request exceeds the 25 MiB upload limit",
+            "invalid_request_error",
+        )
+    } else {
+        error(
+            StatusCode::BAD_REQUEST,
+            "Multipart transcription request is malformed",
+            "invalid_request_error",
+        )
+    }
+}
+
+async fn read_transcription_text_field(
+    field: axum::extract::multipart::Field<'_>,
+    max_bytes: usize,
+) -> Result<String, Response> {
+    let bytes = field
+        .bytes()
+        .await
+        .map_err(|failure| transcription_multipart_failure(&failure))?;
+    if bytes.len() > max_bytes {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "A transcription form field is too large",
+            "invalid_request_error",
+        ));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "Transcription form fields must be UTF-8",
+            "invalid_request_error",
+        )
+    })
+}
+
+fn sanitize_transcription_filename(raw: Option<&str>) -> String {
+    let base = raw
+        .unwrap_or_default()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let clean: String = base
+        .chars()
+        .filter(|character| !character.is_control() && !matches!(character, '"' | ';' | '\0'))
+        .take(128)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        "audio".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn sanitize_transcription_content_type(raw: Option<&str>) -> String {
+    raw.and_then(|value| {
+        let media = value.split(';').next()?.trim();
+        if !media.is_empty()
+            && media.len() <= 128
+            && media.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '/' | '+' | '-' | '.')
+            })
+        {
+            Some(media.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+    .unwrap_or_else(|| "application/octet-stream".to_owned())
+}
+
+struct TranscriptionUpload {
+    filename: String,
+    content_type: String,
+    bytes: bytes::Bytes,
+}
+
+fn build_transcription_multipart(
+    boundary: &str,
+    request: &TranscriptionRequest,
+    upstream_model: &str,
+    upload: &TranscriptionUpload,
+) -> Option<bytes::Bytes> {
+    if upstream_model.is_empty()
+        || upstream_model.len() > 256
+        || upstream_model
+            .chars()
+            .any(|character| matches!(character, '\r' | '\n'))
+    {
+        return None;
+    }
+    fn push_text(out: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+        out.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                .as_bytes(),
+        );
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    let mut out = Vec::with_capacity(upload.bytes.len().saturating_add(2_048));
+    push_text(&mut out, boundary, "model", upstream_model);
+    if let Some(prompt) = request.prompt.as_deref() {
+        push_text(&mut out, boundary, "prompt", prompt);
+    }
+    if let Some(language) = request.language.as_deref() {
+        push_text(&mut out, boundary, "language", language);
+    }
+    push_text(
+        &mut out,
+        boundary,
+        "response_format",
+        request.output_format.as_str(),
+    );
+    if let Some(temperature) = request.temperature {
+        push_text(&mut out, boundary, "temperature", &temperature.to_string());
+    }
+    for granularity in &request.timestamp_granularities {
+        push_text(
+            &mut out,
+            boundary,
+            "timestamp_granularities[]",
+            granularity.as_str(),
+        );
+    }
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            upload.filename, upload.content_type
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&upload.bytes);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Some(bytes::Bytes::from(out))
+}
+
+fn transcription_response_content_type(
+    format: TranscriptionOutputFormat,
+    upstream: Option<&str>,
+) -> HeaderValue {
+    if let Some(raw) = upstream
+        && let Ok(value) = HeaderValue::from_str(raw)
+    {
+        let media = raw
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if media == "application/json"
+            || media == "application/x-subrip"
+            || media.starts_with("text/")
+        {
+            return value;
+        }
+    }
+    HeaderValue::from_static(format.default_content_type())
+}
+
+async fn audio_transcription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Response {
+    let access = state.api_request_access(bearer_token(&headers)).await;
+    if access == ApiRequestAccess::Unauthorized {
+        return unauthorized("Provide a valid D-router API key");
+    }
+    if let Some(response) = denied_client_endpoint(&access, ClientApiEndpoint::AudioTranscription) {
+        return response;
+    }
+    let Ok(mut multipart) = multipart else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Request must be multipart/form-data with a valid boundary",
+            "invalid_request_error",
+        );
+    };
+    let mut file = None;
+    let mut model = None;
+    let mut prompt = None;
+    let mut language = None;
+    let mut response_format = None;
+    let mut temperature = None;
+    let mut timestamp_granularities = Vec::new();
+    let mut fields_seen = 0usize;
+    macro_rules! transcription_field {
+        ($field:expr, $max:expr) => {
+            match read_transcription_text_field($field, $max).await {
+                Ok(value) => value,
+                Err(response) => return response,
+            }
+        };
+    }
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(failure) => return transcription_multipart_failure(&failure),
+        };
+        fields_seen += 1;
+        if fields_seen > 32 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Transcription request contains too many form fields",
+                "invalid_request_error",
+            );
+        }
+        let name = field.name().unwrap_or_default().to_owned();
+        match name.as_str() {
+            "file" => {
+                if file.is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Transcription request contains more than one file field",
+                        "invalid_request_error",
+                    );
+                }
+                let filename = sanitize_transcription_filename(field.file_name());
+                let content_type = sanitize_transcription_content_type(field.content_type());
+                let bytes = match field.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(failure) => return transcription_multipart_failure(&failure),
+                };
+                if bytes.is_empty() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Transcription file must not be empty",
+                        "invalid_request_error",
+                    );
+                }
+                if bytes.len() > MAX_TRANSCRIPTION_AUDIO_BYTES {
+                    return error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Transcription file exceeds the 25 MiB limit",
+                        "invalid_request_error",
+                    );
+                }
+                file = Some(TranscriptionUpload {
+                    filename,
+                    content_type,
+                    bytes,
+                });
+            }
+            "model" => {
+                if model.is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Transcription request contains more than one model field",
+                        "invalid_request_error",
+                    );
+                }
+                model = Some(transcription_field!(field, 256));
+            }
+            "prompt" => {
+                if prompt.is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Transcription request contains more than one prompt field",
+                        "invalid_request_error",
+                    );
+                }
+                prompt = Some(transcription_field!(
+                    field,
+                    MAX_TRANSCRIPTION_PROMPT_CHARS.saturating_mul(4)
+                ));
+            }
+            "language" => {
+                if language.is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Transcription request contains more than one language field",
+                        "invalid_request_error",
+                    );
+                }
+                language = Some(transcription_field!(field, 256));
+            }
+            "response_format" => {
+                if response_format.is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Transcription request contains more than one response_format field",
+                        "invalid_request_error",
+                    );
+                }
+                response_format = Some(transcription_field!(field, 32));
+            }
+            "temperature" => {
+                if temperature.is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Transcription request contains more than one temperature field",
+                        "invalid_request_error",
+                    );
+                }
+                temperature = Some(transcription_field!(field, 32));
+            }
+            "timestamp_granularities[]" | "timestamp_granularities" => {
+                if timestamp_granularities.len() == 2 {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "At most two timestamp granularities are supported",
+                        "invalid_request_error",
+                    );
+                }
+                let raw = transcription_field!(field, 32);
+                let Some(granularity) = parse_timestamp_granularity(raw.trim()) else {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "timestamp_granularities must be 'word' or 'segment'",
+                        "invalid_request_error",
+                    );
+                };
+                timestamp_granularities.push(granularity);
+            }
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Transcription request contains an unsupported multipart field",
+                    "invalid_request_error",
+                );
+            }
+        }
+    }
+    let Some(upload) = file else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "A transcription file field is required",
+            "invalid_request_error",
+        );
+    };
+    let model = model.unwrap_or_default().trim().to_owned();
+    let Some(output_format) =
+        parse_transcription_output_format(response_format.as_deref().map(str::trim))
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "response_format must be json, text, srt, vtt, or verbose_json",
+            "invalid_request_error",
+        );
+    };
+    let temperature = match temperature.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "temperature must be a number between 0 and 1",
+                    "invalid_request_error",
+                );
+            }
+        },
+    };
+    let prompt = prompt.filter(|value| !value.is_empty());
+    let language = language
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let request = TranscriptionRequest {
+        model: model.clone(),
+        audio_bytes: upload.bytes.len(),
+        prompt,
+        language,
+        output_format,
+        temperature,
+        timestamp_granularities,
+    };
+    if validate_transcription_request(&request).is_err() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Transcription input must be 1–{MAX_TRANSCRIPTION_AUDIO_BYTES} bytes; model, language, prompt, temperature, format, and timestamp fields must be valid"
+            ),
+            "invalid_request_error",
+        );
+    }
+    if !access.allows_model(&model) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This API key is not allowed to use the requested model",
+            "permission_error",
+        );
+    }
+    if let Some(response) = enforce_client_rate_limit(&state, &access).await {
+        return response;
+    }
+    execute_audio_transcription(state, request, upload, access).await
+}
+
+async fn audio_transcription_options() -> Response {
+    with_count_tokens_cors(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn execute_audio_transcription(
+    state: AppState,
+    request: TranscriptionRequest,
+    upload: TranscriptionUpload,
+    access: ApiRequestAccess,
+) -> Response {
+    let deadline = request_deadline(&state.config_snapshot().await);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(
+        remaining,
+        execute_audio_transcription_inner(state, request, upload, access),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => request_timeout_response(),
+    }
+}
+
+async fn execute_audio_transcription_inner(
+    state: AppState,
+    request: TranscriptionRequest,
+    upload: TranscriptionUpload,
+    access: ApiRequestAccess,
+) -> Response {
+    const MAX_TRANSCRIPTION_ERROR_BYTES: usize = 64 * 1024;
+    let config = state.config_snapshot().await;
+    if config
+        .combos
+        .iter()
+        .any(|combo| combo.name == request.model && combo.strategy == ComboStrategy::Fusion)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Fusion supports text chat only; transcription is not supported",
+            "invalid_request_error",
+        );
+    }
+    let route = state
+        .candidates_for_request(&request.model, &[ModelCapability::SpeechToText])
+        .await;
+    let route_configured = route.configured;
+    let route_had_candidates = !route.candidates.is_empty();
+    let explicit_stt_mapping = route.candidates.iter().any(|(_, mapping)| {
+        mapping
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.contains(&ModelCapability::SpeechToText))
+    });
+    let quota_retry_after_seconds = route.quota_retry_after_seconds;
+    let mut retry_after_seconds = route.retry_after_seconds;
+    let budget_limited = route.budget_limited;
+    let budget_unknown = route.budget_unknown;
+    let mut candidates = Vec::new();
+    for (provider, mapping) in route.candidates {
+        if provider.format != ApiFormat::OpenAi
+            || !mapping
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| capabilities.contains(&ModelCapability::SpeechToText))
+        {
+            continue;
+        }
+        let (accounts, account_retry) = state
+            .account_candidates_for_model_and_access(&provider, &mapping.alias, &access)
+            .await;
+        if accounts.is_empty() {
+            if let Some(seconds) = account_retry {
+                retry_after_seconds =
+                    Some(retry_after_seconds.map_or(seconds, |old| old.min(seconds)));
+            }
+            continue;
+        }
+        candidates.extend(
+            accounts
+                .into_iter()
+                .map(|account| (provider.clone(), mapping.clone(), account)),
+        );
+    }
+    if candidates.is_empty() {
+        if !explicit_stt_mapping && (route_had_candidates || route.capability_excluded > 0) {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "No model mapping for '{}' explicitly declares speech_to_text support",
+                    request.model
+                ),
+                "unsupported_model_capability",
+            );
+        }
+        if explicit_stt_mapping {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Speech-to-text is currently supported only by OpenAI-compatible provider mappings",
+                "unsupported_model_capability",
+            );
+        }
+        if budget_unknown > 0 && retry_after_seconds.is_none() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "A configured provider cap cannot be checked because this month's estimated spend is unavailable",
+                "provider_budget_unavailable",
+            );
+        }
+        if budget_limited > 0 && retry_after_seconds.is_none() {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "All enabled providers for this model have reached their monthly spending caps",
+                "provider_budget_exceeded",
+            );
+        }
+        if let Some(seconds) = quota_retry_after_seconds {
+            return quota_exhausted_error(seconds);
+        }
+        if let Some(seconds) = retry_after_seconds {
+            return cooldown_error(seconds);
+        }
+        if route_configured && route_had_candidates && access.has_account_restriction() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "No allowed account can serve transcription model '{}'",
+                    request.model
+                ),
+                "provider_unavailable",
+            );
+        }
+        return error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "No enabled OpenAI-compatible transcription provider is configured for model '{}'",
+                request.model
+            ),
+            "model_not_found",
+        );
+    }
+    let request_id = Uuid::new_v4().to_string();
+    let max_attempts = config.max_attempts.clamp(1, 12);
+    let mut tried = 0usize;
+    let mut local_admission_retry_after = None;
+    let mut last_error = String::from("All configured transcription providers failed");
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    for (provider, mapping, account) in candidates {
+        if tried >= max_attempts {
+            break;
+        }
+        if let Some(seconds) = state
+            .local_admission_delay(&provider.id, &account, &mapping.alias)
+            .await
+        {
+            local_admission_retry_after =
+                Some(local_admission_retry_after.map_or(seconds, |old: u64| old.min(seconds)));
+            continue;
+        }
+        tried += 1;
+        let attempt_started = Instant::now();
+        let provider_name = provider.name.clone();
+        let account_id = account.id.clone();
+        let trace = AttemptTrace {
+            request_id: request_id.clone(),
+            model: request.model.clone(),
+            attempt_index: tried as u32,
+            provider_id: provider.id.clone(),
+            account_name: account.name.clone(),
+            upstream_model: mapping.upstream.clone(),
+        };
+        let (provider, account, token) =
+            match credential_for_account(&state, provider, account).await {
+                Ok(credentials) => credentials,
+                Err(_) => {
+                    state
+                        .mark_account_failure(&trace.provider_id, &account_id, None)
+                        .await;
+                    state
+                        .record(event(
+                            &provider_name,
+                            "failure",
+                            None,
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("credential_error"),
+                        ))
+                        .await;
+                    last_error = format!("Provider '{provider_name}' credentials are unavailable");
+                    continue;
+                }
+            };
+        let boundary = format!("d-router-{}", Uuid::new_v4().simple());
+        let Some(upstream_body) =
+            build_transcription_multipart(&boundary, &request, &mapping.upstream, &upload)
+        else {
+            last_error = format!(
+                "Provider '{}' transcription mapping contains an invalid upstream model",
+                provider.name
+            );
+            last_status = StatusCode::BAD_GATEWAY;
+            continue;
+        };
+        let outbound = OutboundBody::Multipart {
+            content_type: format!("multipart/form-data; boundary={boundary}"),
+            bytes: upstream_body,
+        };
+        let (upstream, account, _) = match send_with_endpoint_fallback_body(
+            &state,
+            &provider,
+            account,
+            token,
+            outbound,
+            InferenceEndpointKind::Transcription,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(EndpointRequestFailure::InvalidConfiguration) => {
+                last_error = format!(
+                    "Provider '{}' transcription endpoint configuration is invalid",
+                    provider.name
+                );
+                last_status = StatusCode::BAD_GATEWAY;
+                continue;
+            }
+            Err(EndpointRequestFailure::Network(failure)) if failure.is_policy_rejection() => {
+                last_error = format!(
+                    "Provider '{}' transcription endpoint is blocked by network policy",
+                    provider.name
+                );
+                last_status = StatusCode::BAD_GATEWAY;
+                continue;
+            }
+            Err(EndpointRequestFailure::Network(_)) | Err(EndpointRequestFailure::Transport) => {
+                state.mark_provider_failure(&provider.id, None).await;
+                state
+                    .record(event(
+                        &provider.name,
+                        "failure",
+                        None,
+                        (None, None),
+                        attempt_started.elapsed().as_millis() as u64,
+                        &trace,
+                        Some("transport_error"),
+                    ))
+                    .await;
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Provider '{}' transcription request failed; it was not retried to avoid duplicate transcription",
+                        provider.name
+                    ),
+                    "upstream_error",
+                );
+            }
+        };
+        let status = upstream.status();
+        state
+            .observe_provider_quota(&provider.id, upstream.headers())
+            .await;
+        state
+            .observe_account_quota(&provider.id, &account.id, upstream.headers())
+            .await;
+        if !status.is_success() {
+            let retry_after = retry_after_delay(upstream.headers());
+            let message = match read_bounded_response(upstream, MAX_TRANSCRIPTION_ERROR_BYTES).await
+            {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(BoundedReadError::TooLarge) => {
+                    "Upstream error response exceeded 64 KiB".to_owned()
+                }
+                Err(BoundedReadError::ReadFailed) => {
+                    "Could not read upstream error response".to_owned()
+                }
+            };
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::TOO_MANY_REQUESTS {
+                state
+                    .mark_account_failure(&provider.id, &account.id, retry_after)
+                    .await;
+                retry_after_seconds = state
+                    .account_runtime_status(&provider.id, &account.id)
+                    .await
+                    .cooldown_remaining_seconds;
+            }
+            last_status = status;
+            last_error = format!(
+                "Provider '{}' returned HTTP {}: {}",
+                provider.name,
+                status.as_u16(),
+                safe_upstream_text(&message, 450, &provider)
+            );
+            state
+                .record(event(
+                    &provider.name,
+                    "failure",
+                    Some(status.as_u16()),
+                    (None, None),
+                    attempt_started.elapsed().as_millis() as u64,
+                    &trace,
+                    Some("http_error"),
+                ))
+                .await;
+            if !matches!(
+                status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::TOO_MANY_REQUESTS
+            ) {
+                return error(status, last_error, "upstream_error");
+            }
+            continue;
+        }
+        let upstream_content_type = upstream
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let transcript =
+            match read_bounded_response(upstream, MAX_TRANSCRIPTION_RESPONSE_BYTES).await {
+                Ok(transcript) if !transcript.is_empty() => transcript,
+                Ok(_) => {
+                    state
+                        .record(event(
+                            &provider.name,
+                            "failure",
+                            Some(status.as_u16()),
+                            (None, None),
+                            attempt_started.elapsed().as_millis() as u64,
+                            &trace,
+                            Some("invalid_transcription_response"),
+                        ))
+                        .await;
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        "Provider returned an empty transcription response",
+                        "upstream_error",
+                    );
+                }
+                Err(BoundedReadError::TooLarge) => {
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        "Provider transcription response exceeded the 16 MiB limit",
+                        "response_too_large",
+                    );
+                }
+                Err(BoundedReadError::ReadFailed) => {
+                    return error(
+                        StatusCode::BAD_GATEWAY,
+                        "Could not read provider transcription response",
+                        "upstream_error",
+                    );
+                }
+            };
+        state.mark_provider_success(&provider.id).await;
+        state.mark_account_success(&provider.id, &account.id).await;
+        state
+            .record(event(
+                &provider.name,
+                "success",
+                Some(status.as_u16()),
+                (None, None),
+                attempt_started.elapsed().as_millis() as u64,
+                &trace,
+                None,
+            ))
+            .await;
+        let mut response = Response::new(Body::from(transcript));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            transcription_response_content_type(
+                request.output_format,
+                upstream_content_type.as_deref(),
+            ),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    if let Some(seconds) = local_admission_retry_after {
+        if tried == 0 {
+            return cooldown_error(seconds);
+        }
+        retry_after_seconds = Some(retry_after_seconds.map_or(seconds, |old| old.min(seconds)));
+    }
+    let mut response = error(last_status, last_error, "upstream_error");
+    if let Some(seconds) = retry_after_seconds {
+        set_retry_after(&mut response, seconds);
+    }
+    response
+}
+
 async fn embeddings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -7770,6 +8594,7 @@ fn endpoint_for_path(base: &str, path: &str) -> String {
     let trimmed = trimmed
         .strip_suffix("/chat/completions")
         .or_else(|| trimmed.strip_suffix("/audio/speech"))
+        .or_else(|| trimmed.strip_suffix("/audio/transcriptions"))
         .or_else(|| trimmed.strip_suffix("/messages"))
         .or_else(|| trimmed.strip_suffix("/models"))
         .or_else(|| trimmed.strip_suffix("/embeddings"))
@@ -7880,6 +8705,7 @@ enum InferenceEndpointKind {
     Chat,
     Embeddings,
     Speech,
+    Transcription,
 }
 
 #[derive(Debug)]
@@ -7943,6 +8769,9 @@ fn account_endpoint_candidates(
             InferenceEndpointKind::Chat => endpoint(&resolved, provider.format, false),
             InferenceEndpointKind::Embeddings => embeddings_endpoint(&resolved),
             InferenceEndpointKind::Speech => endpoint_for_path(&resolved, "audio/speech"),
+            InferenceEndpointKind::Transcription => {
+                endpoint_for_path(&resolved, "audio/transcriptions")
+            }
         };
         if seen.insert(url.clone()) {
             urls.push(url);
@@ -7961,12 +8790,57 @@ fn endpoint_fallback_status(status: StatusCode) -> bool {
     )
 }
 
+#[derive(Clone)]
+enum OutboundBody<'a> {
+    Json(&'a Value),
+    Multipart {
+        content_type: String,
+        bytes: bytes::Bytes,
+    },
+}
+
+fn outbound_request(
+    client: &reqwest::Client,
+    url: &url::Url,
+    body: &OutboundBody<'_>,
+) -> reqwest::RequestBuilder {
+    match body {
+        OutboundBody::Json(value) => client.post(url.clone()).json(value),
+        OutboundBody::Multipart {
+            content_type,
+            bytes,
+        } => client
+            .post(url.clone())
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes.clone()),
+    }
+}
+
 async fn send_with_endpoint_fallback(
     state: &AppState,
     provider: &Provider,
     account: CredentialAccount,
     token: String,
     body: &Value,
+    kind: InferenceEndpointKind,
+) -> Result<(reqwest::Response, CredentialAccount, String), EndpointRequestFailure> {
+    send_with_endpoint_fallback_body(
+        state,
+        provider,
+        account,
+        token,
+        OutboundBody::Json(body),
+        kind,
+    )
+    .await
+}
+
+async fn send_with_endpoint_fallback_body(
+    state: &AppState,
+    provider: &Provider,
+    account: CredentialAccount,
+    token: String,
+    body: OutboundBody<'_>,
     kind: InferenceEndpointKind,
 ) -> Result<(reqwest::Response, CredentialAccount, String), EndpointRequestFailure> {
     let auth_mode = selected_runtime_auth_mode(provider, &account, &token);
@@ -7982,7 +8856,7 @@ async fn send_with_endpoint_fallback(
             state,
             &client,
             &url,
-            body,
+            &body,
             provider,
             current_account.clone(),
             current_token.clone(),
@@ -8657,14 +9531,14 @@ async fn send_with_oauth_refresh(
     state: &AppState,
     client: &reqwest::Client,
     url: &url::Url,
-    body: &Value,
+    body: &OutboundBody<'_>,
     provider: &Provider,
     account: CredentialAccount,
     token: String,
 ) -> Result<(reqwest::Response, CredentialAccount, String), reqwest::Error> {
     let send = |token: &str| {
         auth_headers(
-            apply_runtime_transport_headers(client.post(url.clone()).json(body), &account),
+            apply_runtime_transport_headers(outbound_request(client, url, body), &account),
             provider.format,
             provider.auth.as_ref(),
             token,
@@ -13576,6 +14450,463 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct TranscriptionMockState {
+        statuses: Arc<Mutex<Vec<StatusCode>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+        response: Vec<u8>,
+        content_type: &'static str,
+        oversized: bool,
+    }
+
+    async fn mock_transcription(
+        State(mock): State<TranscriptionMockState>,
+        body: bytes::Bytes,
+    ) -> Response {
+        mock.requests
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&body).into_owned());
+        let status = {
+            let mut statuses = mock.statuses.lock().unwrap();
+            if statuses.len() > 1 {
+                statuses.remove(0)
+            } else {
+                statuses[0]
+            }
+        };
+        if !status.is_success() {
+            return (
+                status,
+                Json(json!({"error":{"message":"mock transcription provider error"}})),
+            )
+                .into_response();
+        }
+        let transcript = if mock.oversized {
+            vec![0_u8; MAX_TRANSCRIPTION_RESPONSE_BYTES + 1]
+        } else {
+            mock.response.clone()
+        };
+        let mut response = Response::new(Body::from(transcript));
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(mock.content_type),
+        );
+        response
+    }
+
+    async fn start_transcription_mock(
+        statuses: Vec<StatusCode>,
+        response: &[u8],
+        content_type: &'static str,
+        oversized: bool,
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = TranscriptionMockState {
+            statuses: Arc::new(Mutex::new(statuses)),
+            requests: requests.clone(),
+            response: response.to_vec(),
+            content_type,
+            oversized,
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/audio/transcriptions", post(mock_transcription))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}/v1"), server, requests)
+    }
+
+    const TRANSCRIPTION_TEST_BOUNDARY: &str = "d-router-test-boundary";
+
+    fn transcription_request_with_secret(
+        fields: &[(&str, &str)],
+        filename: &str,
+        content_type: &str,
+        audio: &[u8],
+        secret: Option<&str>,
+    ) -> axum::http::Request<Body> {
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!(
+                    "--{TRANSCRIPTION_TEST_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{TRANSCRIPTION_TEST_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(audio);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(format!("--{TRANSCRIPTION_TEST_BOUNDARY}--\r\n").as_bytes());
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/audio/transcriptions")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={TRANSCRIPTION_TEST_BOUNDARY}"),
+            );
+        if let Some(secret) = secret {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {secret}"));
+        }
+        request.body(Body::from(body)).unwrap()
+    }
+
+    fn transcription_request(
+        fields: &[(&str, &str)],
+        filename: &str,
+        content_type: &str,
+        audio: &[u8],
+    ) -> axum::http::Request<Body> {
+        transcription_request_with_secret(fields, filename, content_type, audio, None)
+    }
+
+    fn transcription_provider(id: &str, name: &str, base_url: &str, upstream: &str) -> Provider {
+        let mut provider =
+            combo_provider(id, name, base_url, ApiFormat::OpenAi, "narrator", upstream);
+        provider.api_key = Some(format!("{id}-secret"));
+        provider.models[0].capabilities = Some(vec![ModelCapability::SpeechToText]);
+        provider
+    }
+
+    fn transcription_fields<'a>() -> Vec<(&'a str, &'a str)> {
+        vec![
+            ("model", "narrator"),
+            ("language", "id"),
+            ("prompt", "Names: Dika"),
+            ("response_format", "verbose_json"),
+            ("temperature", "0.2"),
+            ("timestamp_granularities[]", "word"),
+            ("timestamp_granularities[]", "segment"),
+        ]
+    }
+
+    #[test]
+    fn transcription_helpers_sanitize_headers_and_preserve_safe_content_types() {
+        assert_eq!(
+            sanitize_transcription_filename(Some("../path\\meeting.wav")),
+            "meeting.wav"
+        );
+        assert_eq!(
+            sanitize_transcription_filename(Some("\"quoted\";name.wav")),
+            "quotedname.wav"
+        );
+        assert_eq!(sanitize_transcription_filename(Some("  ")), "audio");
+        assert_eq!(
+            sanitize_transcription_content_type(Some("audio/wav; charset=binary")),
+            "audio/wav"
+        );
+        assert_eq!(
+            sanitize_transcription_content_type(Some("not a type\r\n")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            transcription_response_content_type(
+                TranscriptionOutputFormat::Json,
+                Some("application/json; charset=utf-8")
+            ),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            transcription_response_content_type(
+                TranscriptionOutputFormat::Text,
+                Some("text/plain")
+            ),
+            "text/plain"
+        );
+        assert_eq!(
+            transcription_response_content_type(TranscriptionOutputFormat::Srt, Some("image/png")),
+            "application/x-subrip"
+        );
+        assert_eq!(
+            transcription_response_content_type(TranscriptionOutputFormat::Vtt, None),
+            "text/plain; charset=utf-8"
+        );
+
+        let request = TranscriptionRequest {
+            model: "narrator".into(),
+            audio_bytes: 4,
+            prompt: None,
+            language: None,
+            output_format: TranscriptionOutputFormat::Json,
+            temperature: None,
+            timestamp_granularities: Vec::new(),
+        };
+        let upload = TranscriptionUpload {
+            filename: "clip.mp3".into(),
+            content_type: "audio/mpeg".into(),
+            bytes: bytes::Bytes::from_static(b"data"),
+        };
+        assert!(build_transcription_multipart("boundary", &request, "upstream", &upload).is_some());
+        assert!(
+            build_transcription_multipart("boundary", &request, "bad\r\nmodel", &upload).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_transcription_maps_multipart_fields_and_returns_bounded_response() {
+        let transcript = br#"{"text":"halo dunia","language":"id"}"#;
+        let (base_url, upstream, calls) =
+            start_transcription_mock(vec![StatusCode::OK], transcript, "application/json", false)
+                .await;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![transcription_provider(
+                    "transcription-provider",
+                    "Transcription provider",
+                    &base_url,
+                    "provider-stt-v3",
+                )],
+                max_attempts: 2,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state.clone())
+            .oneshot(transcription_request(
+                &transcription_fields(),
+                "meeting.wav",
+                "audio/wav",
+                b"RIFF-transcription-data",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1_024)
+                .await
+                .unwrap(),
+            &transcript[..]
+        );
+
+        let sent = calls.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let body = &sent[0];
+        assert!(body.contains("name=\"model\"\r\n\r\nprovider-stt-v3"));
+        assert!(!body.contains("name=\"model\"\r\n\r\nnarrator"));
+        assert!(body.contains("name=\"language\"\r\n\r\nid"));
+        assert!(body.contains("name=\"prompt\"\r\n\r\nNames: Dika"));
+        assert!(body.contains("name=\"response_format\"\r\n\r\nverbose_json"));
+        assert!(body.contains("name=\"temperature\"\r\n\r\n0.2"));
+        assert!(body.contains("name=\"timestamp_granularities[]\"\r\n\r\nword"));
+        assert!(body.contains("name=\"timestamp_granularities[]\"\r\n\r\nsegment"));
+        assert!(body.contains("filename=\"meeting.wav\"\r\nContent-Type: audio/wav"));
+        assert!(body.contains("RIFF-transcription-data"));
+        let events = state.recent_events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].outcome, "success");
+        assert!(!events[0].input_tokens_reported);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_transcription_falls_back_on_429_but_never_retries_ambiguous_5xx() {
+        let (base_url, upstream, calls) = start_transcription_mock(
+            vec![StatusCode::TOO_MANY_REQUESTS, StatusCode::OK],
+            br#"{"text":"ok"}"#,
+            "application/json",
+            false,
+        )
+        .await;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![
+                    transcription_provider("stt-first", "First", &base_url, "stt-first-model"),
+                    transcription_provider("stt-second", "Second", &base_url, "stt-second-model"),
+                ],
+                max_attempts: 2,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(transcription_request(
+                &[("model", "narrator")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        upstream.abort();
+
+        let (base_url, upstream, calls) = start_transcription_mock(
+            vec![StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK],
+            br#"{"text":"ok"}"#,
+            "application/json",
+            false,
+        )
+        .await;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![
+                    transcription_provider("stt-5xx-first", "First", &base_url, "stt-first-model"),
+                    transcription_provider(
+                        "stt-5xx-second",
+                        "Second",
+                        &base_url,
+                        "stt-second-model",
+                    ),
+                ],
+                max_attempts: 2,
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(transcription_request(
+                &[("model", "narrator")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_transcription_rejects_invalid_requests_unmarked_models_and_unlisted_key_scopes()
+    {
+        let unmarked = combo_provider(
+            "stt-unknown",
+            "Speech capability unknown",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::OpenAi,
+            "narrator",
+            "stt-upstream",
+        );
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![unmarked.clone()],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        for request in [
+            transcription_request(&[("model", "narrator")], "clip.mp3", "audio/mpeg", b""),
+            transcription_request(&[], "clip.mp3", "audio/mpeg", b"mp3-bytes"),
+            transcription_request(
+                &[("model", "narrator"), ("unknown", "x")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+            ),
+            transcription_request(
+                &[("model", "narrator"), ("response_format", "pdf")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+            ),
+            transcription_request(
+                &[("model", "narrator"), ("timestamp_granularities[]", "word")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+            ),
+        ] {
+            let response = app(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let response = app(state.clone())
+            .oneshot(transcription_request(
+                &[("model", "narrator")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let secret = "audio-transcription-scope-secret";
+        let mut scoped_provider = unmarked;
+        scoped_provider.models[0].capabilities = Some(vec![ModelCapability::SpeechToText]);
+        let scoped_state = AppState::test_with_config(
+            AppConfig {
+                require_api_key: true,
+                providers: vec![scoped_provider],
+                client_api_keys: vec![ClientApiKey {
+                    id: "transcription-scope-key".to_owned(),
+                    name: "Transcription scope test".to_owned(),
+                    prefix: secret.chars().take(12).collect(),
+                    key_hash: hash_client_api_key(secret),
+                    enabled: true,
+                    created_at: now_iso(),
+                    allowed_models: vec!["narrator".to_owned()],
+                    requests_per_minute: None,
+                    allowed_accounts: None,
+                    allowed_endpoints: Some(vec![ClientApiEndpoint::ChatCompletions]),
+                    expires_at: None,
+                }],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(scoped_state)
+            .oneshot(transcription_request_with_secret(
+                &[("model", "narrator")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+                Some(secret),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn audio_transcription_rejects_upstream_response_over_16_mib() {
+        let (base_url, upstream, _) =
+            start_transcription_mock(vec![StatusCode::OK], b"", "text/plain", true).await;
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![transcription_provider(
+                    "stt-large",
+                    "Transcription large",
+                    &base_url,
+                    "stt",
+                )],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(transcription_request(
+                &[("model", "narrator")],
+                "clip.mp3",
+                "audio/mpeg",
+                b"mp3-bytes",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response_json(response).await["error"]["type"],
+            "response_too_large"
+        );
+        upstream.abort();
+    }
+
+    #[derive(Clone)]
     struct EmbeddingsMockState {
         status: StatusCode,
         requests: Arc<Mutex<Vec<Value>>>,
@@ -14008,6 +15339,17 @@ mod tests {
         assert_eq!(
             embeddings_endpoint("https://example.test/v1/chat/completions"),
             "https://example.test/v1/embeddings"
+        );
+        assert_eq!(
+            endpoint_for_path("https://example.test/v1", "audio/transcriptions"),
+            "https://example.test/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            endpoint_for_path(
+                "https://example.test/v1/audio/transcriptions",
+                "audio/transcriptions"
+            ),
+            "https://example.test/v1/audio/transcriptions"
         );
     }
 
@@ -15388,7 +16730,7 @@ mod tests {
     #[test]
     fn endpoint_scope_validation_accepts_all_supported_routes_and_bounds_extra_entries() {
         let all = ClientApiEndpoint::ALL.to_vec();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
         assert_eq!(
             validate_allowed_endpoints(Some(all.clone())).unwrap(),
             Some(all.clone())
@@ -15399,7 +16741,7 @@ mod tests {
         assert!(
             validate_allowed_endpoints(Some(too_many))
                 .unwrap_err()
-                .contains("At most 9")
+                .contains("At most 10")
         );
     }
 

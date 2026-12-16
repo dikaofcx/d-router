@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added native OpenAI-compatible `POST /v1/audio/transcriptions`, gated by explicit `speech_to_text` mapping capability and managed-key `audio_transcription` scope. Accepts bounded `multipart/form-data` uploads, validates known transcription fields, remaps the public model alias to the upstream model, and passes the provider response through with its safe content type.
+- Bounds: 25 MiB audio file, 16 MiB upstream response, 4,000-character prompt, 32 multipart fields, `temperature` 0–1, and up to two `timestamp_granularities[]` for `verbose_json`. Unsupported fields and formats are rejected before network access. Only OpenAI-compatible providers are eligible; Fusion is rejected. Endpoint/account/provider fallback only advances on HTTP 401/403/404/429; transport errors, HTTP 5xx, empty responses, and oversized responses are not retried to avoid duplicate transcription.
+- Verified offline/mock: 104 library tests, 434 binary tests, and 65 frontend tests; Rust formatting, strict all-target Clippy, JavaScript syntax, HTML parsing, and `git diff --check` passed. Mock coverage includes multipart field mapping, content-type preservation, capability and managed-key gating, invalid-input rejection, 429 fallback, non-retry of ambiguous 5xx, and oversized responses. No live speech-to-text provider request has been made.
+
 ## v0.1.23
 
 - Added native OpenAI-compatible `POST /v1/audio/speech`, gated by explicit `text_to_speech` mapping capability and managed-key `audio_speech` scope. Supports bounded raw audio or JSON/base64 output, request validation, model/account routing, endpoint fallback only on 401/403/404/429, a 50 MiB response cap, and no-store responses.

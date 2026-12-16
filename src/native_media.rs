@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration as StdDuration};
 
 pub const MAX_AUDIO_BODY_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_TRANSCRIPTION_AUDIO_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_TRANSCRIPTION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TRANSCRIPTION_PROMPT_CHARS: usize = 4_000;
+pub const MAX_TRANSCRIPTION_LANGUAGE_CHARS: usize = 32;
 pub const MAX_VIDEO_BODY_BYTES: usize = 500 * 1024 * 1024;
 pub const MAX_AUDIO_DURATION_SECONDS: u32 = 4 * 60 * 60;
 pub const MAX_VIDEO_DURATION_SECONDS: u32 = 2 * 60 * 60;
@@ -205,6 +209,116 @@ pub fn validate_transcription_response(response: &TranscriptionResponse) -> Resu
         .is_some_and(|x| x.len() > 32 || x.chars().any(|c| c.is_control()))
     {
         return Err(MediaError::InvalidResponse);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptionOutputFormat {
+    Json,
+    Text,
+    Srt,
+    Vtt,
+    #[serde(rename = "verbose_json")]
+    VerboseJson,
+}
+
+impl TranscriptionOutputFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Text => "text",
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+            Self::VerboseJson => "verbose_json",
+        }
+    }
+
+    pub const fn default_content_type(self) -> &'static str {
+        match self {
+            Self::Json | Self::VerboseJson => "application/json",
+            Self::Srt => "application/x-subrip",
+            Self::Text | Self::Vtt => "text/plain; charset=utf-8",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimestampGranularity {
+    Word,
+    Segment,
+}
+
+impl TimestampGranularity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Word => "word",
+            Self::Segment => "segment",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptionRequest {
+    pub model: String,
+    pub audio_bytes: usize,
+    pub prompt: Option<String>,
+    pub language: Option<String>,
+    pub output_format: TranscriptionOutputFormat,
+    pub temperature: Option<f64>,
+    pub timestamp_granularities: Vec<TimestampGranularity>,
+}
+
+pub fn validate_transcription_request(request: &TranscriptionRequest) -> Result<(), MediaError> {
+    if request.audio_bytes == 0 || request.audio_bytes > MAX_TRANSCRIPTION_AUDIO_BYTES {
+        return Err(if request.audio_bytes == 0 {
+            MediaError::Empty
+        } else {
+            MediaError::BodyTooLarge
+        });
+    }
+    if !valid_token(&request.model, 64) {
+        return Err(MediaError::InvalidModel);
+    }
+    if request.prompt.as_ref().is_some_and(|prompt| {
+        prompt.chars().count() > MAX_TRANSCRIPTION_PROMPT_CHARS
+            || prompt
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    }) {
+        return Err(MediaError::InvalidText);
+    }
+    if request
+        .language
+        .as_ref()
+        .is_some_and(|language| !valid_token(language, MAX_TRANSCRIPTION_LANGUAGE_CHARS))
+    {
+        return Err(MediaError::InvalidVoice);
+    }
+    if request
+        .temperature
+        .is_some_and(|temperature| !temperature.is_finite() || !(0.0..=1.0).contains(&temperature))
+    {
+        return Err(MediaError::InvalidDuration);
+    }
+    if request.timestamp_granularities.len() > 2
+        || request
+            .timestamp_granularities
+            .iter()
+            .enumerate()
+            .any(|(index, granularity)| {
+                request.timestamp_granularities[..index].contains(granularity)
+            })
+    {
+        return Err(MediaError::InvalidResponse);
+    }
+    if !request.timestamp_granularities.is_empty()
+        && request.output_format != TranscriptionOutputFormat::VerboseJson
+    {
+        return Err(MediaError::InvalidOutputFormat);
     }
     Ok(())
 }
@@ -555,6 +669,112 @@ mod tests {
         r.voice = "bad voice".into();
         assert!(validate_speech_request(&r).is_err());
     }
+    fn transcription_request() -> TranscriptionRequest {
+        TranscriptionRequest {
+            model: "whisper-large-v3".into(),
+            audio_bytes: 1_024,
+            prompt: Some("Names: Dika".into()),
+            language: Some("id".into()),
+            output_format: TranscriptionOutputFormat::VerboseJson,
+            temperature: Some(0.2),
+            timestamp_granularities: vec![
+                TimestampGranularity::Word,
+                TimestampGranularity::Segment,
+            ],
+        }
+    }
+
+    #[test]
+    fn transcription_request_bounds_and_consistency() {
+        let valid = transcription_request();
+        assert!(validate_transcription_request(&valid).is_ok());
+
+        let mut empty = valid.clone();
+        empty.audio_bytes = 0;
+        assert_eq!(
+            validate_transcription_request(&empty),
+            Err(MediaError::Empty)
+        );
+        let mut oversized = valid.clone();
+        oversized.audio_bytes = MAX_TRANSCRIPTION_AUDIO_BYTES + 1;
+        assert_eq!(
+            validate_transcription_request(&oversized),
+            Err(MediaError::BodyTooLarge)
+        );
+        let mut bad_model = valid.clone();
+        bad_model.model = "bad model".into();
+        assert_eq!(
+            validate_transcription_request(&bad_model),
+            Err(MediaError::InvalidModel)
+        );
+        let mut bad_prompt = valid.clone();
+        bad_prompt.prompt = Some("a\0".into());
+        assert_eq!(
+            validate_transcription_request(&bad_prompt),
+            Err(MediaError::InvalidText)
+        );
+        let mut bad_language = valid.clone();
+        bad_language.language = Some("en US".into());
+        assert_eq!(
+            validate_transcription_request(&bad_language),
+            Err(MediaError::InvalidVoice)
+        );
+        let mut bad_temperature = valid.clone();
+        bad_temperature.temperature = Some(f64::NAN);
+        assert_eq!(
+            validate_transcription_request(&bad_temperature),
+            Err(MediaError::InvalidDuration)
+        );
+        bad_temperature.temperature = Some(1.1);
+        assert_eq!(
+            validate_transcription_request(&bad_temperature),
+            Err(MediaError::InvalidDuration)
+        );
+
+        let mut non_verbose = valid.clone();
+        non_verbose.output_format = TranscriptionOutputFormat::Json;
+        assert_eq!(
+            validate_transcription_request(&non_verbose),
+            Err(MediaError::InvalidOutputFormat)
+        );
+        let mut duplicate = valid.clone();
+        duplicate.timestamp_granularities =
+            vec![TimestampGranularity::Word, TimestampGranularity::Word];
+        assert_eq!(
+            validate_transcription_request(&duplicate),
+            Err(MediaError::InvalidResponse)
+        );
+        let mut too_many = valid.clone();
+        too_many.timestamp_granularities = vec![
+            TimestampGranularity::Word,
+            TimestampGranularity::Segment,
+            TimestampGranularity::Word,
+        ];
+        assert_eq!(
+            validate_transcription_request(&too_many),
+            Err(MediaError::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn transcription_output_names_and_content_types_are_stable() {
+        assert_eq!(TranscriptionOutputFormat::Json.as_str(), "json");
+        assert_eq!(
+            TranscriptionOutputFormat::VerboseJson.as_str(),
+            "verbose_json"
+        );
+        assert_eq!(
+            TranscriptionOutputFormat::Text.default_content_type(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            TranscriptionOutputFormat::Srt.default_content_type(),
+            "application/x-subrip"
+        );
+        assert_eq!(TimestampGranularity::Word.as_str(), "word");
+        assert_eq!(TimestampGranularity::Segment.as_str(), "segment");
+    }
+
     #[test]
     fn filename_is_content_type_aware_and_safe() {
         assert_eq!(output_content_type(TtsOutputFormat::Wav), "audio/wav");
