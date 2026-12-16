@@ -362,6 +362,25 @@
       <div class="dialog-actions"><button class="button button-quiet close-dialog" type="button">Cancel</button><button class="button button-primary" id="provider-form-submit" type="submit">Save provider</button></div>
     </form>
   </dialog>
+  <dialog id="custom-model-dialog" class="provider-dialog custom-model-dialog">
+    <form id="custom-model-form" method="dialog">
+      <div class="dialog-head"><div><h2 id="custom-model-title">Add custom model</h2><p>Map one public model alias to a provider model. Test connection sends one tiny billed request; saving does not call the provider.</p></div><button class="icon-button close-custom-model-dialog" type="button" aria-label="Close custom model dialog">×</button></div>
+      <div class="form-grid">
+        <label>Public alias<input name="alias" required maxlength="80" autocomplete="off" placeholder="e.g. my-model"><small>This is the value clients send as <code>model</code>.</small></label>
+        <label>Upstream model ID<input name="upstream" required maxlength="256" autocomplete="off" placeholder="e.g. provider-model-id"><small>Exact ID accepted by the provider.</small></label>
+        <label>Max output tokens <span class="optional">OPTIONAL</span><input name="max_output_tokens" type="number" min="1" step="1" inputmode="numeric" placeholder="e.g. 8192"><small>Requests above this known cap skip the mapping.</small></label>
+        <fieldset class="span-two custom-model-caps-field"><legend>Capabilities</legend><div id="custom-model-caps" class="custom-model-caps" role="group" aria-label="Model capabilities"></div><small>Declare only what the upstream model supports. Unknown keeps legacy fallback behavior; no pills means explicitly no capabilities.</small></fieldset>
+      </div>
+      <div id="custom-model-test-status" class="model-test-status" role="status" aria-live="polite"></div>
+      <div id="custom-model-error" class="form-error" role="alert"></div>
+      <div class="dialog-actions custom-model-actions">
+        <button class="button button-quiet custom-model-delete" id="custom-model-delete" type="button" hidden>Remove model</button>
+        <button class="button button-quiet" id="custom-model-test" type="button">Test connection</button>
+        <button class="button button-quiet close-custom-model-dialog" type="button">Cancel</button>
+        <button class="button button-primary" id="custom-model-submit" type="submit">Save model</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="oauth-device-dialog" class="provider-dialog device-oauth-dialog" aria-labelledby="oauth-device-title">
     <div class="device-oauth-body">
       <div class="dialog-head"><div><h2 id="oauth-device-title">Authorize this provider</h2><p>Open the provider verification page and enter this one-time user code.</p></div><button class="icon-button" id="oauth-device-close" type="button" aria-label="Close authorization dialog">×</button></div>

@@ -183,6 +183,15 @@ pub fn app(state: AppState) -> Router {
             axum::routing::put(update_provider).delete(delete_provider),
         )
         .route(
+            "/api/providers/{id}/models",
+            post(add_provider_model).delete(delete_provider_model_query),
+        )
+        .route("/api/providers/{id}/models/test", post(test_provider_model))
+        .route(
+            "/api/providers/{id}/models/{alias}",
+            axum::routing::delete(delete_provider_model),
+        )
+        .route(
             "/api/providers/{id}/models/discover",
             post(discover_provider_models),
         )
@@ -1880,6 +1889,325 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<AuthCapability>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct ProviderModelInput {
+    alias: String,
+    upstream: String,
+    #[serde(default)]
+    capabilities: Option<Vec<ModelCapability>>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    original_alias: Option<String>,
+}
+
+fn normalize_provider_model(input: ProviderModelInput) -> Result<ModelMapping, String> {
+    let alias = input.alias.trim().to_owned();
+    let upstream = input.upstream.trim().to_owned();
+    if alias.is_empty()
+        || alias.len() > 80
+        || upstream.is_empty()
+        || upstream.len() > 256
+        || alias.chars().any(char::is_control)
+        || upstream.chars().any(char::is_control)
+    {
+        return Err(
+            "A model mapping needs a valid public alias (max 80) and upstream model ID (max 256)"
+                .to_owned(),
+        );
+    }
+    let mapping = ModelMapping {
+        alias,
+        upstream,
+        capabilities: input.capabilities,
+        max_output_tokens: input.max_output_tokens,
+    };
+    if !model_capabilities_are_unique(&mapping) {
+        return Err("Model capabilities must be unique".to_owned());
+    }
+    if !model_output_capacity_is_valid(&mapping) {
+        return Err("max_output_tokens must be a positive integer".to_owned());
+    }
+    Ok(mapping)
+}
+
+async fn add_provider_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+    Json(input): Json<ProviderModelInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let original_alias = input
+        .original_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .map(str::to_owned);
+    let mapping = match normalize_provider_model(input) {
+        Ok(mapping) => mapping,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    let config = state.config_snapshot().await;
+    let Some(mut provider) = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .cloned()
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    if config
+        .combos
+        .iter()
+        .any(|combo| combo.name == mapping.alias)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "A provider model alias cannot use an existing combo name",
+            "invalid_request_error",
+        );
+    }
+    if let Some(original_alias) = original_alias.as_deref() {
+        if original_alias != mapping.alias
+            && provider
+                .models
+                .iter()
+                .any(|model| model.alias == mapping.alias)
+        {
+            return error(
+                StatusCode::CONFLICT,
+                "Another model already uses this public alias",
+                "invalid_request_error",
+            );
+        }
+        if original_alias != mapping.alias
+            && config.combos.iter().any(|combo| {
+                combo.targets.iter().any(|target| {
+                    target.provider_id == provider_id && target.model_alias == original_alias
+                })
+            })
+        {
+            return error(
+                StatusCode::CONFLICT,
+                "This model alias is used by a combo; update the combo before renaming",
+                "invalid_request_error",
+            );
+        }
+        let Some(index) = provider
+            .models
+            .iter()
+            .position(|model| model.alias == original_alias)
+        else {
+            return error(
+                StatusCode::NOT_FOUND,
+                "Original model alias not found",
+                "not_found_error",
+            );
+        };
+        provider.models[index] = mapping.clone();
+    } else if let Some(existing) = provider
+        .models
+        .iter_mut()
+        .find(|model| model.alias == mapping.alias)
+    {
+        *existing = mapping.clone();
+    } else {
+        if provider.models.len() >= 512 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "A provider can hold at most 512 model mappings",
+                "invalid_request_error",
+            );
+        }
+        provider.models.push(mapping.clone());
+    }
+    match state.replace_provider(provider).await {
+        Ok(()) => Json(json!({"ok":true,"model":mapping})).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save provider model",
+            "server_error",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProviderModelAliasQuery {
+    alias: String,
+}
+
+async fn delete_provider_model_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+    Query(input): Query<ProviderModelAliasQuery>,
+) -> Response {
+    delete_provider_model_inner(&state, &headers, &provider_id, &input.alias).await
+}
+
+async fn delete_provider_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((provider_id, alias)): Path<(String, String)>,
+) -> Response {
+    delete_provider_model_inner(&state, &headers, &provider_id, &alias).await
+}
+
+async fn delete_provider_model_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    provider_id: &str,
+    alias: &str,
+) -> Response {
+    if !admin_allowed(state, headers) {
+        return unauthorized("Admin token required");
+    }
+    let config = state.config_snapshot().await;
+    let Some(mut provider) = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .cloned()
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    if config.combos.iter().any(|combo| {
+        combo
+            .targets
+            .iter()
+            .any(|target| target.provider_id == provider_id && target.model_alias == alias)
+    }) {
+        return error(
+            StatusCode::CONFLICT,
+            "This model alias is used by a combo; update the combo first",
+            "invalid_request_error",
+        );
+    }
+    let before = provider.models.len();
+    provider.models.retain(|model| model.alias != alias);
+    if provider.models.len() == before {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Model alias not found",
+            "not_found_error",
+        );
+    }
+    match state.replace_provider(provider).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not delete provider model",
+            "server_error",
+        ),
+    }
+}
+
+async fn test_provider_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+    Json(input): Json<ProviderModelInput>,
+) -> Response {
+    if !admin_allowed(&state, &headers) {
+        return unauthorized("Admin token required");
+    }
+    let mapping = match normalize_provider_model(input) {
+        Ok(mapping) => mapping,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message, "invalid_request_error"),
+    };
+    let Some(provider) = state.find_provider(&provider_id).await else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "Provider not found",
+            "not_found_error",
+        );
+    };
+    if provider.format != ApiFormat::OpenAi {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Live model tests are supported only for OpenAI-compatible providers",
+            "unsupported_model_capability",
+        );
+    }
+    let (provider, account, token) = match credential_for(&state, provider).await {
+        Ok(credentials) => credentials,
+        Err(message) => {
+            return error(StatusCode::BAD_GATEWAY, message, "upstream_error");
+        }
+    };
+    let body = json!({
+        "model": mapping.upstream,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 5,
+        "temperature": 0,
+        "stream": false
+    });
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        send_with_endpoint_fallback(
+            &state,
+            &provider,
+            account,
+            token,
+            &body,
+            InferenceEndpointKind::Chat,
+        ),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(Ok((upstream, _, _))) => {
+            let status = upstream.status().as_u16();
+            Json(json!({
+                "ok": upstream.status().is_success(),
+                "status": status,
+                "latency_ms": latency_ms,
+                "message": if upstream.status().is_success() {
+                    "Provider accepted a minimal test request".to_owned()
+                } else {
+                    format!("Provider returned HTTP {status}")
+                },
+            }))
+            .into_response()
+        }
+        Ok(Err(EndpointRequestFailure::InvalidConfiguration)) => error(
+            StatusCode::BAD_GATEWAY,
+            "Provider endpoint configuration is invalid",
+            "upstream_error",
+        ),
+        Ok(Err(EndpointRequestFailure::Network(failure))) if failure.is_policy_rejection() => {
+            error(
+                StatusCode::BAD_GATEWAY,
+                "Provider endpoint is blocked by network policy",
+                "unsafe_endpoint",
+            )
+        }
+        Ok(Err(EndpointRequestFailure::Network(_)))
+        | Ok(Err(EndpointRequestFailure::Transport)) => error(
+            StatusCode::BAD_GATEWAY,
+            "Could not reach provider for a model test",
+            "upstream_error",
+        ),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Model test exceeded 30 seconds",
+            "request_timeout",
+        ),
+    }
 }
 
 async fn update_provider(
@@ -25232,5 +25560,210 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(config_path);
+    }
+    #[tokio::test]
+    async fn provider_model_endpoints_add_rename_and_delete_single_mapping() {
+        let provider = combo_provider(
+            "model-crud",
+            "Model CRUD",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::OpenAi,
+            "alpha",
+            "upstream-alpha",
+        );
+        let config_path = std::env::temp_dir().join(format!(
+            "d-router-provider-model-{}.json",
+            Uuid::new_v4().simple()
+        ));
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            config_path.clone(),
+        );
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/model-crud/models",
+                &json!({
+                    "alias": "beta",
+                    "upstream": "upstream-beta",
+                    "capabilities": ["tools", "streaming"],
+                    "max_output_tokens": 4096
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["model"]["alias"], "beta");
+        let saved = state
+            .config_snapshot()
+            .await
+            .providers
+            .into_iter()
+            .find(|provider| provider.id == "model-crud")
+            .unwrap();
+        assert_eq!(saved.models.len(), 2);
+        assert!(
+            saved
+                .models
+                .iter()
+                .any(|model| { model.alias == "beta" && model.max_output_tokens == Some(4096) })
+        );
+
+        let response = app(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/model-crud/models",
+                &json!({
+                    "alias": "renamed",
+                    "original_alias": "beta",
+                    "upstream": "upstream-renamed",
+                    "capabilities": []
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = state
+            .config_snapshot()
+            .await
+            .providers
+            .into_iter()
+            .find(|provider| provider.id == "model-crud")
+            .unwrap();
+        assert!(!saved.models.iter().any(|model| model.alias == "beta"));
+        assert!(saved.models.iter().any(|model| {
+            model.alias == "renamed"
+                && model.upstream == "upstream-renamed"
+                && model.capabilities.as_deref() == Some(&[] as &[ModelCapability])
+        }));
+
+        let request = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/providers/model-crud/models?alias=renamed")
+            .body(Body::empty())
+            .unwrap();
+        let response = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = state
+            .config_snapshot()
+            .await
+            .providers
+            .into_iter()
+            .find(|provider| provider.id == "model-crud")
+            .unwrap();
+        assert_eq!(saved.models.len(), 1);
+        assert_eq!(saved.models[0].alias, "alpha");
+
+        let request = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/providers/model-crud/models?alias=missing")
+            .body(Body::empty())
+            .unwrap();
+        let response = app(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[derive(Clone)]
+    struct ModelTestMockState {
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_model_test(
+        State(mock): State<ModelTestMockState>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        mock.requests.lock().unwrap().push(body);
+        Json(json!({
+            "id": "chatcmpl-test",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        }))
+    }
+
+    #[tokio::test]
+    async fn provider_model_test_endpoint_makes_one_bounded_chat_request() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mock = ModelTestMockState {
+            requests: requests.clone(),
+        };
+        let upstream = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(mock_model_test))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+        let mut provider = combo_provider(
+            "model-test",
+            "Model test",
+            &format!("http://{address}/v1"),
+            ApiFormat::OpenAi,
+            "alpha",
+            "upstream-alpha",
+        );
+        provider.api_key = Some("test-secret".to_owned());
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/model-test/models/test",
+                &json!({"alias": "alpha", "upstream": "upstream-alpha"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["status"], 200);
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["model"], "upstream-alpha");
+        assert_eq!(sent[0]["max_tokens"], 5);
+        assert_eq!(sent[0]["stream"], false);
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_model_test_rejects_non_openai_provider_without_network() {
+        let provider = combo_provider(
+            "anthropic-model-test",
+            "Anthropic model test",
+            "http://127.0.0.1:1/v1",
+            ApiFormat::Anthropic,
+            "alpha",
+            "upstream-alpha",
+        );
+        let state = AppState::test_with_config(
+            AppConfig {
+                providers: vec![provider],
+                ..AppConfig::default()
+            },
+            std::path::PathBuf::new(),
+        );
+        let response = app(state)
+            .oneshot(json_request(
+                "POST",
+                "/api/providers/anthropic-model-test/models/test",
+                &json!({"alias": "alpha", "upstream": "upstream-alpha"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

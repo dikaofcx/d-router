@@ -940,3 +940,19 @@ fieldset legend { color: var(--muted); }
     width: min(300px, calc(100vw - 32px));
   }
 }
+
+/* ---------- Custom model dialog ---------- */
+.custom-model-dialog { width: min(640px, calc(100vw - 28px)); }
+.custom-model-caps { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.custom-model-caps .capability-pills { display: contents; }
+.custom-model-caps-field { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--glass-border); border-radius: 14px; background: var(--glass-inset); }
+.custom-model-caps-field legend { padding: 0 5px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.custom-model-caps-field > small { display: block; margin-top: 9px; color: var(--quiet); font-size: 11px; line-height: 1.5; }
+.model-test-status { min-height: 18px; margin: 4px 0 0; color: var(--quiet); font-size: 12px; line-height: 1.5; }
+.model-test-status.pending { color: var(--blue); }
+.model-test-status.success { color: var(--mint); }
+.model-test-status.error { color: var(--red); }
+.custom-model-actions { align-items: center; }
+.custom-model-delete { margin-right: auto; color: var(--red); }
+button.model-chip { cursor: pointer; font-family: var(--mono); }
+button.model-chip:hover { border-color: color-mix(in srgb, var(--blue) 35%, transparent); color: var(--blue); }

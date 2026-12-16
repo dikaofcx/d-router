@@ -15,6 +15,8 @@
   let toastTimer;
   let adminTokenPrompt = null;
   let editingProviderId = null;
+  let customModelProviderId = null;
+  let customModelOriginalAlias = null;
   let providersCache = [];
   let combosCache = [];
   let editingComboId = null;
@@ -37,6 +39,8 @@
   const clientKeyDialog = $('#client-key-dialog');
   const clientKeyForm = $('#client-key-form');
   const clientKeyModelsDialog = $('#client-key-models-dialog');
+  const customModelDialog = $('#custom-model-dialog');
+  const customModelForm = $('#custom-model-form');
   const clientKeyModelsForm = $('#client-key-models-form');
   let clientKeysCache = [];
   let createdClientKeyId = null;
@@ -409,7 +413,7 @@
   function providerMarkup(provider) {
     const tier = escapeHtml(provider.tier);
     const format = provider.format === 'anthropic' ? 'Anthropic Messages' : (provider.format === 'ollama' ? 'Ollama native' : 'OpenAI-compatible');
-    const models = (provider.models || []).map((m) => `<span class="model-chip" title="${escapeHtml(m.alias)} → ${escapeHtml(m.upstream)}">${escapeHtml(m.alias)}</span>`).join('');
+    const models = (provider.models || []).map((m) => `<button class="model-chip" type="button" data-provider-id="${escapeHtml(provider.id)}" data-alias="${escapeHtml(m.alias)}" title="${escapeHtml(m.alias)} → ${escapeHtml(m.upstream)} · click to edit">${escapeHtml(m.alias)}</button>`).join('');
     const initials = escapeHtml((provider.name || 'P').slice(0, 1).toUpperCase());
     const preset = (window.DRouterProviderPresets?.PROVIDER_PRESETS || []).find((item) => item.baseUrl === provider.base_url);
     const avatar = preset?.icon ? `<img class="provider-avatar provider-avatar-icon" src="${escapeHtml(preset.icon)}" alt="" loading="lazy">` : `<span class="provider-avatar">${initials}</span>`;
@@ -764,13 +768,11 @@
     providersReady = true;
     renderAlerts();
     list.querySelectorAll('.edit-provider').forEach((button) => button.addEventListener('click', () => openDialog(providersCache.find((provider) => provider.id === button.dataset.id))));
-    list.querySelectorAll('.add-provider-model').forEach((button) => button.addEventListener('click', () => {
-      const provider = providersCache.find((item) => item.id === button.dataset.id);
-      openDialog(provider);
-      setTimeout(() => {
-        const row = addModelMappingRow({ capabilities: [] }, true);
-        row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      }, 80);
+    list.querySelectorAll('.add-provider-model').forEach((button) => button.addEventListener('click', () => openCustomModelDialog(button.dataset.id)));
+    list.querySelectorAll('.model-chip[data-alias]').forEach((button) => button.addEventListener('click', () => {
+      const provider = providersCache.find((item) => item.id === button.dataset.providerId);
+      const model = provider?.models.find((item) => item.alias === button.dataset.alias);
+      openCustomModelDialog(button.dataset.providerId, model);
     }));
 
     list.querySelectorAll('.test-provider').forEach((button) => button.addEventListener('click', () => testProvider(button.dataset.id, button)));
@@ -1860,6 +1862,126 @@
       if (title) title.textContent = alias || 'Model route';
     });
   }
+
+  function collectCustomModel() {
+    const alias = customModelForm.elements.alias.value.trim();
+    const upstream = customModelForm.elements.upstream.value.trim();
+    const model = { alias, upstream };
+    if (!customModelForm.querySelector('.model-unknown')?.checked) {
+      model.capabilities = [...customModelForm.querySelectorAll('#custom-model-caps .capability-pills input:not(.model-unknown)')]
+        .filter((input) => input.checked)
+        .map((input) => input.value);
+    }
+    const maxOutput = Number(customModelForm.elements.max_output_tokens.value);
+    if (Number.isSafeInteger(maxOutput) && maxOutput > 0) model.max_output_tokens = maxOutput;
+    if (customModelOriginalAlias) model.original_alias = customModelOriginalAlias;
+    return model;
+  }
+
+  function openCustomModelDialog(providerId, model = null) {
+    const provider = providersCache.find((item) => item.id === providerId);
+    if (!provider || !customModelDialog || !customModelForm) return;
+    customModelProviderId = providerId;
+    customModelOriginalAlias = model?.alias || null;
+    customModelForm.reset();
+    customModelForm.elements.alias.value = model?.alias || '';
+    customModelForm.elements.upstream.value = model?.upstream || '';
+    customModelForm.elements.max_output_tokens.value = Number.isSafeInteger(model?.max_output_tokens) && model.max_output_tokens > 0 ? String(model.max_output_tokens) : '';
+    $('#custom-model-caps').innerHTML = modelCapabilityMarkup(model || { capabilities: [] });
+    $('#custom-model-title').textContent = model ? `Edit model · ${provider.name}` : `Add custom model · ${provider.name}`;
+    $('#custom-model-submit').textContent = model ? 'Save changes' : 'Save model';
+    $('#custom-model-delete').hidden = !model;
+    const status = $('#custom-model-test-status');
+    status.textContent = '';
+    status.className = 'model-test-status';
+    $('#custom-model-error').textContent = '';
+    customModelDialog.showModal();
+    customModelForm.elements.alias.focus();
+  }
+
+  async function testCustomModelConnection() {
+    if (!customModelProviderId) return;
+    const body = collectCustomModel();
+    const status = $('#custom-model-test-status');
+    const button = $('#custom-model-test');
+    if (!body.alias || !body.upstream) {
+      status.textContent = 'Public alias and upstream model ID are required.';
+      status.className = 'model-test-status error';
+      return;
+    }
+    if (Array.isArray(body.capabilities) && body.capabilities.some((capability) => ['text_to_speech', 'speech_to_text'].includes(capability))) {
+      status.textContent = 'Live test is available for chat models only; TTS/STT mappings are validated when saved.';
+      status.className = 'model-test-status error';
+      return;
+    }
+    button.disabled = true;
+    status.textContent = 'Sending one minimal test request…';
+    status.className = 'model-test-status pending';
+    try {
+      const result = await api(`/api/providers/${encodeURIComponent(customModelProviderId)}/models/test`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      status.textContent = `${result.message} · HTTP ${result.status} · ${result.latency_ms} ms`;
+      status.className = `model-test-status ${result.ok ? 'success' : 'error'}`;
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = 'model-test-status error';
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  $('#custom-model-test')?.addEventListener('click', testCustomModelConnection);
+  document.querySelectorAll('.close-custom-model-dialog').forEach((button) => button.addEventListener('click', () => customModelDialog?.close()));
+  $('#custom-model-caps')?.addEventListener('change', (event) => {
+    const target = event.target;
+    if (target.matches('.model-unknown')) {
+      if (target.checked) {
+        target.closest('#custom-model-caps')?.querySelectorAll('.capability-pills input:not(.model-unknown)').forEach((input) => { input.checked = false; });
+      }
+    } else if (target.matches('.capability-pills input')) {
+      if (target.checked) {
+        const unknown = target.closest('#custom-model-caps')?.querySelector('.model-unknown');
+        if (unknown) unknown.checked = false;
+      }
+    }
+  });
+  customModelForm?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const body = collectCustomModel();
+    const error = $('#custom-model-error');
+    error.textContent = '';
+    if (!body.alias || !body.upstream) {
+      error.textContent = 'Public alias and upstream model ID are required.';
+      return;
+    }
+    const submit = $('#custom-model-submit');
+    submit.disabled = true;
+    try {
+      await api(`/api/providers/${encodeURIComponent(customModelProviderId)}/models`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      customModelDialog.close();
+      toast(customModelOriginalAlias ? 'Model updated.' : 'Custom model added.');
+      await refresh();
+    } catch (failure) {
+      error.textContent = failure.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  $('#custom-model-delete')?.addEventListener('click', async () => {
+    if (!customModelOriginalAlias || !customModelProviderId) return;
+    if (!window.confirm(`Remove model “${customModelOriginalAlias}” from this provider?`)) return;
+    try {
+      await api(`/api/providers/${encodeURIComponent(customModelProviderId)}/models?alias=${encodeURIComponent(customModelOriginalAlias)}`, { method: 'DELETE' });
+      customModelDialog.close();
+      toast('Model removed.');
+      await refresh();
+    } catch (error) {
+      $('#custom-model-error').textContent = error.message;
+    }
+  });
 
   const PROVIDER_PRESET_NOTE = 'Choose a known gateway to fill its base URL and wire format. You can edit the values after.';
   function initProviderPresets() {
